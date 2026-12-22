@@ -9,7 +9,7 @@ mod style;
 mod tests;
 pub(crate) use data::Source;
 use data::*;
-use diskdelta::model::local;
+use diskdelta::{config::Config, model::local};
 use eframe::egui::*;
 use std::sync::mpsc;
 use style::*;
@@ -23,11 +23,15 @@ pub(crate) fn options() -> eframe::NativeOptions {
     }
 }
 
-type ReadResult = Result<Page, String>;
+pub(crate) struct ReadResult {
+    pub(crate) page: Result<Page, String>,
+    config: Option<anyhow::Result<Config>>,
+}
+
 pub(crate) struct Desktop {
     source: Source,
     filter: Filter,
-    pub(crate) page: Option<ReadResult>,
+    pub(crate) loaded: Option<ReadResult>,
     reader: Option<mpsc::Receiver<ReadResult>>,
     reload_pending: bool,
     edit_dir: Option<String>,
@@ -49,7 +53,7 @@ impl Desktop {
         let mut app = Self {
             source,
             filter: Default::default(),
-            page: None,
+            loaded: None,
             reader: None,
             reload_pending: false,
             edit_dir: None,
@@ -62,7 +66,7 @@ impl Desktop {
         app
     }
     fn reload(&mut self, ctx: &Context) {
-        self.page = None;
+        self.loaded = None;
         // Coalesce clicks and navigation into one read of the latest selection.
         // Never show a reply from an earlier directory or filter.
         self.reload_pending = self.reader.is_some();
@@ -73,7 +77,11 @@ impl Desktop {
         self.reader = Some(rx);
         let (source, filter, ctx) = (self.source.clone(), self.filter.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = load(&source, &filter).map_err(|e| format!("{e:#}"));
+            // Settings stay usable even before the first database exists.
+            // Read outside the SQLite transaction, on the same bounded worker.
+            let page = load(&source, &filter).map_err(|e| format!("{e:#}"));
+            let config = (filter.tab == Tab::Settings).then(|| Config::read(&source.dir));
+            let result = ReadResult { page, config };
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
             }
@@ -100,9 +108,9 @@ impl Desktop {
                 for (tab, name, symbol) in MENU {
                     if nav(ui, name, symbol, self.filter.tab == tab) {
                         let disk = if tab == Tab::History {
-                            self.page
+                            self.loaded
                                 .as_ref()
-                                .and_then(|res| res.as_ref().ok())
+                                .and_then(|res| res.page.as_ref().ok())
                                 .and_then(|p| p.selected)
                         } else {
                             None
@@ -178,13 +186,12 @@ impl Desktop {
                     self.tasks.check(ui, &self.source);
                 }
                 if action(ui, "刷新", false).clicked() {
-                    self.tasks.invalidate_config();
                     self.reload(ui.ctx());
                 }
             });
         });
         self.tasks.feedback(ui);
-        let Some(page) = &self.page else {
+        let Some(ReadResult { page, config }) = &self.loaded else {
             ui.label(muted("正在读取本机记录…"));
             return;
         };
@@ -230,11 +237,16 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if tab == Tab::Settings {
-                    self.tasks.settings(
-                        ui,
-                        &self.source,
-                        page.as_ref().ok().map(|p| p.home.pending),
-                    );
+                    if let Some(config) = config {
+                        self.tasks.settings(
+                            ui,
+                            &self.source,
+                            page.as_ref().ok().map(|p| p.home.pending),
+                            config,
+                        );
+                    } else if let Err(message) = page {
+                        ui.colored_label(WARN, message);
+                    }
                     return;
                 }
                 match page {
@@ -291,12 +303,15 @@ impl Desktop {
     fn draw(&mut self, ctx: &Context) {
         if let Some(rx) = &self.reader {
             match rx.try_recv() {
-                Ok(page) => {
-                    self.page = Some(page);
+                Ok(result) => {
+                    self.loaded = Some(result);
                     self.reader = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.page = Some(Err("读取线程中断，请刷新".into()));
+                    self.loaded = Some(ReadResult {
+                        page: Err("读取线程中断，请刷新".into()),
+                        config: None,
+                    });
                     self.reader = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -315,7 +330,7 @@ impl Desktop {
         CentralPanel::default()
             .frame(Frame::new().fill(CANVAS).inner_margin(margin))
             .show(ctx, |ui| self.body(ui));
-        if let Some(Ok(p)) = &self.page
+        if let Some(Ok(p)) = self.loaded.as_ref().map(|res| &res.page)
             && let Some(content) = &p.evidence
             && evidence::raw(ctx, content, &mut self.raw_offset)
         {

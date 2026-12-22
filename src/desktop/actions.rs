@@ -116,7 +116,6 @@ pub struct Actions {
     busy: Option<(Task, mpsc::Receiver<Result<Reply>>)>,
     result: Option<(Task, Reply)>,
     confirm: Option<Task>,
-    config: Option<Result<Config>>,
 }
 impl Actions {
     pub fn busy(&self) -> bool {
@@ -215,7 +214,13 @@ impl Actions {
             self.result = None;
         }
     }
-    pub fn settings(&mut self, ui: &mut Ui, source: &Source, pending: Option<i64>) {
+    pub fn settings(
+        &mut self,
+        ui: &mut Ui,
+        source: &Source,
+        pending: Option<i64>,
+        config: &Result<Config>,
+    ) {
         card(ui, |ui| {
             ui.label(heading("系统计划", 18.));
             ui.label(muted("定时检查由操作系统运行，关闭窗口后仍然生效。"));
@@ -261,7 +266,7 @@ impl Actions {
             ui.label(muted(
                 "配置来自所选目录的 config.toml。未配置的项目使用默认值。",
             ));
-            match self.config.get_or_insert_with(|| Config::read(&source.dir)) {
+            match config {
                 Ok(cfg) => {
                     Grid::new("config")
                         .num_columns(2)
@@ -318,9 +323,6 @@ impl Actions {
                 });
             });
         }
-    }
-    pub fn invalidate_config(&mut self) {
-        self.config = None;
     }
     pub fn confirmation(&mut self, ctx: &Context, source: &Source) {
         let Some(task) = self.confirm else { return };

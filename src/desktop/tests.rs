@@ -40,7 +40,7 @@ fn frame(app: &mut Desktop, ctx: &Context, w: f32, events: Vec<Event>) -> String
 }
 fn wait(app: &mut Desktop, ctx: &Context) {
     if let Some(rx) = app.reader.take() {
-        app.page = Some(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+        app.loaded = Some(rx.recv_timeout(Duration::from_secs(8)).unwrap());
     }
     frame(app, ctx, 1120., vec![]);
 }
@@ -213,10 +213,54 @@ fn rapid_navigation_coalesces_pending_reads_and_drops_stale_data() {
     }
     app.filter.show(Tab::Events, None);
     app.reload(&ctx);
-    assert!(app.reload_pending && app.page.is_none());
-    assert!(sender.send(Err("stale".into())).is_ok());
+    assert!(app.reload_pending && app.loaded.is_none());
+    assert!(
+        sender
+            .send(ReadResult {
+                page: Err("stale".into()),
+                config: None
+            })
+            .is_ok()
+    );
     frame(&mut app, &ctx, 1120., vec![]);
-    assert!(!app.reload_pending && app.page.is_none());
+    assert!(!app.reload_pending && app.loaded.is_none());
     wait(&mut app, &ctx);
-    assert_eq!(app.page.unwrap().unwrap().events.len(), 3);
+    assert_eq!(app.loaded.unwrap().page.unwrap().events.len(), 3);
+}
+
+#[test]
+fn settings_read_config_off_the_ui_thread_even_before_the_first_check() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let path = first.path().join("config.toml");
+    fs::write(&path, "normal_minutes = 123").unwrap();
+    let ctx = Context::default();
+    let mut app = Desktop::new(&ctx, source(&first));
+    wait(&mut app, &ctx);
+    assert!(app.loaded.as_ref().unwrap().config.is_none());
+    app.filter.show(Tab::Settings, None);
+    app.reload(&ctx);
+    // Change the file after worker completion but before the first draw.
+    // Rendering must only consume the result delivered by the worker.
+    app.loaded = Some(
+        app.reader
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap(),
+    );
+    fs::write(&path, "invalid = true").unwrap();
+    assert!(frame(&mut app, &ctx, 1120., vec![]).contains("每 123 分钟"));
+    app.reload(&ctx);
+    wait(&mut app, &ctx);
+    assert!(frame(&mut app, &ctx, 1120., vec![]).contains("配置错误"));
+    fs::write(second.path().join("config.toml"), "normal_minutes = 456").unwrap();
+    app.source = source(&second);
+    app.reload(&ctx);
+    wait(&mut app, &ctx);
+    let text = frame(&mut app, &ctx, 1120., vec![]);
+    assert!(text.contains("每 456 分钟") && !text.contains("配置错误"));
+    for dir in [&first, &second] {
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

@@ -19,11 +19,11 @@ impl eframe::App for Smoke {
         self.window.update(ctx, frame);
         assert!(ctx.input(|i| i.time) < 30., "window did not finish loading");
         ctx.request_repaint_after(Duration::from_secs(1));
-        let Some(page) = &self.window.page else {
+        let Some(loaded) = &self.window.loaded else {
             return;
         };
         if !self.requested {
-            let page = page.as_ref().expect("read-only replay");
+            let page = loaded.page.as_ref().expect("read-only replay");
             assert_eq!(page.history.len(), 3);
             assert!(page.history[0].reason.contains("增长加快"));
             ctx.fonts_mut(|fonts| {
