@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod windows;
+
 #[derive(Clone, Default, Debug, serde::Deserialize)]
 #[serde(default)]
 pub struct Output {
@@ -101,22 +104,35 @@ pub fn run(cmd: &mut Command, seconds: u64) -> Result<Output> {
 /// SMART callers retain partial evidence and report truncation. Other callers
 /// reject oversized replies via run() to avoid acting on incomplete results.
 pub fn capture(cmd: &mut Command, seconds: u64) -> Result<Output> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("无法启动 {:?}，请检查安装和权限", cmd.get_program()))?;
+        .stderr(Stdio::piped());
+    #[cfg(not(windows))]
+    let spawned = cmd.spawn();
+    #[cfg(windows)]
+    let spawned = windows::spawn(cmd);
+    let child =
+        spawned.with_context(|| format!("无法启动 {:?}，请检查安装和权限", cmd.get_program()))?;
+    #[cfg(windows)]
+    let (child, job) = child;
+    wait_for_output(
+        child,
+        seconds,
+        #[cfg(windows)]
+        job,
+    )
+}
+
+fn wait_for_output(
+    mut child: std::process::Child,
+    seconds: u64,
+    #[cfg(windows)] job: std::os::windows::io::OwnedHandle,
+) -> Result<Output> {
     let stdout = Pipe::start(child.stdout.take().unwrap());
     let stderr = Pipe::start(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -140,6 +156,10 @@ pub fn capture(cmd: &mut Command, seconds: u64) -> Result<Output> {
                     libc::kill(-(child.id() as i32), libc::SIGKILL);
                 }
             }
+            // The job is independent of the original child, which may have
+            // exited already while descendants still hold inherited pipes.
+            #[cfg(windows)]
+            drop(job);
             let _ = child.kill();
             let exit = child.wait()?.code().unwrap_or(-1);
             let cleanup = Instant::now() + Duration::from_millis(100);
