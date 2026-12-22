@@ -1,5 +1,5 @@
 //! Launch only the replay CLI. The process lock and SQLite commits are real.
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{
@@ -65,8 +65,11 @@ fn boot_waiting_for_manual_only_reads_the_remaining_disk() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let db = diskdelta::db::open(&dir.join("replay.sqlite"))?;
+        let lock = dir.join("replay.lock");
         if rollback {
             finish(start(dir, "manual", 119, &["A"])?, true)?;
+            // Observe only the next child's file creation, not the fixture's.
+            fs::remove_file(&lock)?;
             db.execute_batch(
                 "CREATE TRIGGER reject_sample AFTER INSERT ON snapshots
                 WHEN NEW.at=120 BEGIN SELECT raise(ABORT,'rollback manual'); END;",
@@ -75,19 +78,26 @@ fn boot_waiting_for_manual_only_reads_the_remaining_disk() -> Result<()> {
         db.execute_batch("BEGIN EXCLUSIVE")?;
         let mut manual = start(dir, "manual", 120, &["A"])?;
         let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
+        // Probing with try_lock can acquire the file just before the manual
+        // process, causing the CLI to correctly skip its check. Observe file
+        // creation without competing with either process for the lock.
+        while !lock.is_file() && manual.try_wait()?.is_none() {
+            ensure!(Instant::now() < deadline, "manual lock file not created");
             thread::sleep(Duration::from_millis(10));
-            if let Ok(probe) = fs::File::open(dir.join("replay.lock"))
-                && matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock))
-            {
-                break;
-            }
-            ensure!(
-                manual.try_wait()?.is_none() && Instant::now() < deadline,
-                "manual did not start"
+        }
+        thread::sleep(Duration::from_millis(50));
+        if let Some(status) = manual.try_wait()? {
+            let out = manual.wait_with_output()?;
+            bail!(
+                "manual exited before boot ({status}, rollback={rollback}): {}",
+                String::from_utf8_lossy(&out.stderr)
             );
         }
         let boot = queued_boot(dir)?;
+        ensure!(
+            manual.try_wait()?.is_none(),
+            "manual exited while boot queued"
+        );
         db.execute_batch("COMMIT")?;
         finish(manual, !rollback)?;
         finish(boot, true)?;
