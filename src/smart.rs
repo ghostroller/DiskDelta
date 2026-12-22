@@ -13,27 +13,39 @@ fn messages(json: &Value) -> String {
         .join(" / ")
 }
 
-pub fn scan(raw: &str) -> Result<Vec<Device>> {
+pub fn scan(raw: &str) -> Result<(Vec<Device>, Option<String>)> {
     let json: Value = serde_json::from_str(raw).context("smartctl 枚举 JSON 无效")?;
     let status = json["smartctl"]["exit_status"].as_u64();
-    ensure!(
-        status.unwrap_or(0) == 0,
-        "smartctl 枚举失败：{}",
-        messages(&json)
-    );
+    let mut warnings = Vec::new();
+    if let Some(code) = status.filter(|s| *s != 0) {
+        warnings.push(format!("smartctl exit={code}"));
+    }
+    let msg = messages(&json);
+    if !msg.is_empty() {
+        warnings.push(msg);
+    }
     // With no disks, smartctl omits the devices array altogether.
-    if json.get("devices").is_none() && status == Some(0) {
-        return Ok(Vec::new());
+    if json.get("devices").is_none() && status == Some(0) && warnings.is_empty() {
+        return Ok((Vec::new(), None));
     }
     let mut devices: Vec<Device> = Vec::new();
     let list = json["devices"]
         .as_array()
-        .context("枚举结果缺少 devices 列表")?;
+        .with_context(|| format!("枚举结果缺少 devices 列表 {}", warnings.join(" / ")))?;
+    let mut skipped = 0;
     for item in list {
-        let Some(path) = item["name"].as_str().filter(|s| !s.trim().is_empty()) else {
+        let Some(path) = item["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+        else {
+            skipped += 1;
             continue;
         };
         let kind = item["type"].as_str().unwrap_or("auto");
+        if kind.contains('\0') {
+            skipped += 1;
+            continue;
+        }
         if !devices.iter().any(|d| d.path == path && d.kind == kind) {
             devices.push(Device {
                 path: path.into(),
@@ -41,11 +53,18 @@ pub fn scan(raw: &str) -> Result<Vec<Device>> {
             });
         }
     }
+    if skipped > 0 {
+        warnings.push(format!("{skipped} 条设备路径或类型无效"));
+    }
     ensure!(
-        list.is_empty() || !devices.is_empty(),
-        "枚举结果缺少设备路径"
+        !devices.is_empty() || warnings.is_empty(),
+        "smartctl 枚举失败 {}",
+        warnings.join(" / ")
     );
-    Ok(devices)
+    Ok((
+        devices,
+        (!warnings.is_empty()).then(|| warnings.join(" / ")),
+    ))
 }
 
 pub fn args(device: &Device) -> Vec<String> {
@@ -149,7 +168,10 @@ fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) 
         if a["when_failed"] == "now" {
             warnings.push(format!("ATA #{id} {name} 已达厂商失败阈值"));
         }
-        let Some(raw) = number(&a["raw"]["value"]).filter(|v| *v >= 0) else {
+        let Some(raw) = number(&a["raw"]["value"])
+            .or_else(|| number(&a["raw"]["string"]))
+            .filter(|v| *v >= 0)
+        else {
             continue;
         };
         // IDs are not standardized. Keep unrecognized/vendor encodings opaque.
@@ -161,7 +183,11 @@ fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) 
             (198, "Offline_Uncorrectable" | "Offline_Uncorrectable_Sector_Ct") => {
                 ("offline_uncorrectable", "sectors")
             }
-            (199, "UDMA_CRC_Error_Count" | "CRC_Error_Count") => ("crc_errors", "count"),
+            (199, "UDMA_CRC_Error_Count" | "CRC_Error_Count" | "SATA_CRC_Error_Count") => {
+                ("crc_errors", "count")
+            }
+            (241, "Total_LBAs_Written") => ("lbas_written", "LBA"),
+            (242, "Total_LBAs_Read") => ("lbas_read", "LBA"),
             // Packed multiword values on some models are not one cumulative count.
             (188, "Command_Timeout") if raw <= 65535 => ("command_timeout", "count"),
             _ => {
@@ -178,7 +204,7 @@ fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) 
     }
 }
 
-fn metrics(json: &Value) -> Metrics {
+fn metrics(json: &Value, notes: &mut Vec<String>) -> Metrics {
     let mut out = Metrics::new();
     if let Some(passed) = json["smart_status"]["passed"].as_bool() {
         add(&mut out, "health_passed", "bool", passed.into());
@@ -192,29 +218,52 @@ fn metrics(json: &Value) -> Metrics {
         ("data_units_read", "data_units_read", "512000 B"),
         ("data_units_written", "data_units_written", "512000 B"),
         ("unsafe_shutdowns", "unsafe_shutdowns", "count"),
+        ("power_on_hours", "power_on_hours", "h"),
     ] {
-        // smartctl emits an exact *_s string alongside oversized 128-bit counters.
-        if let Some(value) = number(&nv[format!("{src}_s")])
-            .or_else(|| number(&nv[src]))
-            .filter(|v| *v >= 0)
-        {
+        // Prefer exact *_s. Never fall back to a rounded/truncated number when
+        // a 128-bit counter exceeds our signed range; retain its raw JSON.
+        let field = nv.get(format!("{src}_s")).unwrap_or(&nv[src]);
+        let max = match key {
+            "available_spare" | "spare_threshold" => 100,
+            "percentage_used" => 255,
+            _ => i128::MAX,
+        };
+        if let Some(value) = number(field).filter(|v| (0..=max).contains(v)) {
             add(&mut out, key, unit, value);
+        } else if !field.is_null() {
+            notes.push(format!("{key} 数值无效或超出范围，保留原始值"));
         }
     }
-    if let Some(bits) = number(&nv["critical_warning"])
-        .or_else(|| number(&json["smart_status"]["nvme"]["value"]))
-        .filter(|v| (0..=255).contains(v))
-    {
+    // Some outputs contain the warning in both -H and -A. Preserve set bits
+    // even if only one of those commands succeeded or the reports disagree.
+    if let Some(bits) = [
+        &nv["critical_warning"],
+        &json["smart_status"]["nvme"]["value"],
+    ]
+    .into_iter()
+    .filter_map(number)
+    .filter(|v| (0..=255).contains(v))
+    .reduce(|a, b| {
+        if a != b {
+            notes.push(format!(
+                "NVMe 警告位不一致 (0x{a:02x}, 0x{b:02x})，保留两者"
+            ));
+        }
+        a | b
+    }) {
         add(&mut out, "critical_warning", "bits", bits);
     }
-    if let Some(h) = number(&json["power_on_time"]["hours"])
-        .or_else(|| number(&nv["power_on_hours"]))
-        .filter(|h| *h >= 0)
+    if nv.get("power_on_hours_s").is_none()
+        && nv.get("power_on_hours").is_none()
+        && let Some(h) = number(&json["power_on_time"]["hours"]).filter(|h| *h >= 0)
     {
         add(&mut out, "power_on_hours", "h", h);
     }
     let temp = &json["temperature"];
-    if let Some(t) = number(&temp["current"]).or_else(|| number(&nv["temperature"])) {
+    if let Some(t) = number(&temp["current"])
+        .or_else(|| number(&nv["temperature"]))
+        .filter(|v| i16::try_from(*v).is_ok())
+    {
         add(&mut out, "temperature", "°C", t);
     }
     let limits = &json["nvme_composite_temperature_threshold"];
@@ -227,7 +276,8 @@ fn metrics(json: &Value) -> Metrics {
     ]
     .into_iter()
     .filter_map(number)
-    .find(|v| *v > 0)
+    .filter(|v| *v > 0 && i16::try_from(*v).is_ok())
+    .min()
     {
         add(&mut out, "temperature_limit", "°C", limit);
     }
@@ -272,15 +322,20 @@ fn health_warnings(metrics: &Metrics, status: u8, warnings: &mut Vec<String>) {
     }
 }
 
-fn unreadable(json: &Value, detail: &str, status: u8) -> State {
+fn unreadable(json: &Value, detail: &str, standby_exit: bool) -> State {
     let lower = detail.to_lowercase();
     let contains = |keys: &[&str]| keys.iter().any(|k| lower.contains(k));
     let mode = &json["power_mode"];
-    if status == 3
-        || matches!(
-            mode.as_str().or_else(|| mode["string"].as_str()),
-            Some("SLEEP" | "STANDBY")
-        )
+    if standby_exit
+        || mode
+            .as_str()
+            .or_else(|| mode["string"].as_str())
+            .is_some_and(|m| {
+                matches!(
+                    m.to_ascii_uppercase().as_str(),
+                    "SLEEP" | "STANDBY" | "STANDBY_Y"
+                )
+            })
         || contains(&["in standby", "in sleep mode"])
     {
         State::Standby
@@ -289,6 +344,7 @@ fn unreadable(json: &Value, detail: &str, status: u8) -> State {
         "operation not permitted",
         "access is denied",
         "access denied",
+        "insufficient permissions",
         "requires administrator",
         "root privileges",
         "拒绝访问",
@@ -310,6 +366,7 @@ fn unreadable(json: &Value, detail: &str, status: u8) -> State {
             "unsupported",
             "unknown usb bridge",
             "smart disabled",
+            "smart support is: disabled",
             "unable to detect device type",
             "smart support is: unavailable",
         ])
@@ -334,8 +391,16 @@ pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
         .as_u64()
         .and_then(|s| u8::try_from(s).ok())
         .unwrap_or_default();
-    let status = reported | u8::try_from(exit).unwrap_or_default();
-    let mut metrics = metrics(&json);
+    // 126/127 are also standard launcher failures. Without smartctl JSON
+    // there is no basis for treating these as multiple health-warning bits.
+    let status = if !json.is_object() && matches!(exit, 126 | 127) {
+        notes.push(format!("无法执行 smartctl，exit={exit}"));
+        0
+    } else {
+        reported | u8::try_from(exit).unwrap_or_default()
+    };
+    let mut metrics = metrics(&json, &mut notes);
+    let incomplete = !notes.is_empty();
     let mut warnings = Vec::new();
     ata_metrics(&json, &mut metrics, &mut warnings);
     health_warnings(&metrics, status, &mut warnings);
@@ -358,15 +423,35 @@ pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
             notes.push(note.into());
         }
     }
-    let state = if metrics.is_empty() {
+    // A controller can report static limits even when reading SMART failed.
+    // A low-power skip, permission error or timeout must not replace a valid
+    // baseline just because some incidental values were returned.
+    let detail = notes.join(" / ");
+    let problem = unreadable(&json, &detail, exit == 3 || reported == 3);
+    let measured = metrics
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "temperature_limit" | "spare_threshold"))
+        .count();
+    let disabled =
+        json["smart_support"]["available"] == false || json["smart_support"]["enabled"] == false;
+    let state = if measured == 0
+        || matches!(
+            problem,
+            State::Standby | State::Denied | State::Missing | State::Timeout
+        )
+        || problem == State::Unsupported
+            && (disabled || status & 2 != 0 || !metrics.contains_key("health_passed"))
+    {
         if notes.is_empty() {
             notes.push("未读到 SMART 健康数据".into());
         }
-        unreadable(&json, &notes.join(" "), status)
+        problem
     } else if exit < 0
+        || incomplete
+        || problem == State::Unsupported && !detail.contains("ignoring -n option")
         || status & 7 != 0
         || !metrics.contains_key("health_passed")
-        || metrics.len() == 1
+        || measured == 1
     {
         notes.push("SMART 数据不完整".into());
         State::Partial
@@ -389,7 +474,8 @@ mod tests {
 
     #[test]
     fn scan_and_read_only_args() {
-        let list = scan(r#"{"devices":[{"name":"IOService:/disk@1","type":"nvme"},{"name":"/dev/sda","type":"sat"}]}"#).unwrap();
+        let (list, warning) = scan(r#"{"devices":[{"name":"IOService:/disk@1","type":"nvme"},{"name":"/dev/sda","type":"sat"}]}"#).unwrap();
+        assert!(warning.is_none());
         assert_eq!(
             args(&list[0]),
             [
@@ -422,14 +508,21 @@ mod tests {
         assert!(
             scan(r#"{"smartctl":{"exit_status":0}}"#)
                 .unwrap()
+                .0
                 .is_empty()
         );
         assert!(scan(r#"{"smartctl":{"exit_status":2}}"#).is_err());
         assert!(scan("{}").is_err());
-        assert_eq!(
-            scan(r#"{"devices":[{},{"name":"/dev/b"}]}"#).unwrap().len(),
-            1
+        let (list, warning) = scan(r#"{"smartctl":{"exit_status":2,"messages":[{"string":"Permission denied"}]},"devices":[{},{"name":"/dev/b"},{"name":"/dev/b"}]}"#).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, "/dev/b");
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("Permission denied")
+                && warning.contains("exit=2")
+                && warning.contains("无效")
         );
+        assert!(scan(r#"{"smartctl":{"exit_status":2},"devices":[]}"#).is_err());
     }
 
     #[test]
@@ -491,6 +584,86 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_reads_with_telemetry_do_not_replace_the_baseline() {
+        for (mut raw, error, exit, expected) in [
+            (
+                json!({"power_mode":{"string":"standby"}}),
+                "",
+                3,
+                State::Standby,
+            ),
+            (
+                json!({"smart_support":{"available":false}}),
+                "",
+                0,
+                State::Unsupported,
+            ),
+            (json!({}), "Permission denied", 2, State::Denied),
+            (json!({}), "command timed out", 4, State::Timeout),
+            (json!({}), "Unknown USB bridge", 2, State::Unsupported),
+        ] {
+            raw["temperature"] = json!({"current":32});
+            raw["smart_status"] = json!({"passed":true});
+            let reading = parse(&raw.to_string(), error, exit);
+            assert_eq!(reading.state, expected);
+            assert!(!reading.valid());
+            assert_eq!(reading.metrics["temperature"].value, 32);
+        }
+        let only_limit = parse(r#"{"temperature":{"op_limit_max":75}}"#, "", 4);
+        assert_eq!(only_limit.state, State::Failed);
+        let partial = parse(
+            r#"{"smart_status":{"passed":false},"temperature":{"current":40}}"#,
+            "optional log not supported",
+            4,
+        );
+        assert_eq!(partial.state, State::Partial);
+        assert!(!partial.warnings.is_empty());
+    }
+
+    #[test]
+    fn never_round_or_wrap_large_counters_and_keep_both_warning_sources() {
+        let raw = json!({
+            "smart_status":{"passed":false,"nvme":{"value":8}},
+            "nvme_smart_health_information_log":{
+                "critical_warning":4,"power_on_hours_s":"18446744073709551617",
+                "media_errors":0,"media_errors_s":"340282366920938463463374607431768211455",
+                "available_spare":255,"percentage_used":110
+            },
+            "temperature":{"current":63,"op_limit_max":65,"critical_limit_max":75},
+            "nvme_composite_temperature_threshold":{"warning":0}
+        });
+        let r = parse(&raw.to_string(), "", 8);
+        assert_eq!(r.state, State::Partial);
+        assert_eq!(r.metrics["critical_warning"].value, 12);
+        assert_eq!(r.metrics["percentage_used"].value, 110);
+        assert_eq!(r.metrics["temperature_limit"].value, 65);
+        assert!(!r.metrics.contains_key("media_errors"));
+        assert!(!r.metrics.contains_key("available_spare"));
+        assert!(r.detail.contains("media_errors"));
+        let restored: Reading = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(
+            restored.metrics["power_on_hours"].value,
+            18446744073709551617
+        );
+    }
+
+    #[test]
+    fn sata_alias_and_lba_units_do_not_reinterpret_vendor_specific_ids() {
+        let raw = json!({"smart_status":{"passed":true},"ata_smart_attributes":{"table":[
+            {"id":199,"name":"SATA_CRC_Error_Count","raw":{"string":"12"}},
+            {"id":241,"name":"Total_LBAs_Written","raw":{"value":345}},
+            {"id":242,"name":"Host_Reads_32MiB","raw":{"value":30}},
+            {"id":198,"name":"Offline_Uncorrectable","when_failed":"now","raw":{"value":2}}
+        ]}});
+        let r = parse(&raw.to_string(), "", 0);
+        assert_eq!(r.metrics["crc_errors"].value, 12);
+        assert_eq!(r.metrics["lbas_written"].unit, "LBA");
+        assert!(!r.metrics.contains_key("lbas_read"));
+        assert_eq!(r.metrics["ata_raw_242"].value, 30);
+        assert!(r.warnings.join(" ").contains("#198"));
+    }
+
+    #[test]
     fn collection_errors_are_not_health_assessments() {
         for (code, message, state) in [
             (2, "Permission denied", State::Denied),
@@ -508,6 +681,9 @@ mod tests {
         let failed = parse("invalid", "", 8);
         assert_eq!(failed.state, State::Failed);
         assert!(!failed.warnings.is_empty());
+        let launcher = parse("", "not found", 127);
+        assert!(launcher.warnings.is_empty());
+        assert_eq!(launcher.state, State::Failed);
         assert_eq!(parse("permission denied", "", 2).state, State::Denied);
     }
 }

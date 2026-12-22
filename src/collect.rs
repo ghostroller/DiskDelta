@@ -4,7 +4,7 @@ use crate::{
     process::{self, Output},
     smart,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{path::Path, process::Command};
 
@@ -38,6 +38,7 @@ impl Replay {
 }
 
 pub struct Capture {
+    pub enumerated: bool,
     pub device: Device,
     pub at: i64,
     pub reading: Reading,
@@ -45,24 +46,56 @@ pub struct Capture {
     pub event_path: Option<String>,
 }
 
-pub fn scan(cfg: &Config, replay: Option<&Replay>) -> Result<(Vec<Device>, String)> {
+pub struct Scan {
+    pub devices: Vec<Device>,
+    pub raw: String,
+    pub warning: Option<String>,
+}
+
+pub fn scan(cfg: &Config, replay: Option<&Replay>) -> Result<Scan> {
     if let Some(replay) = replay {
         let devices: Vec<_> = replay.devices.iter().map(|f| f.device.clone()).collect();
-        return Ok((devices.clone(), serde_json::to_string(&devices)?));
+        return Ok(Scan {
+            raw: serde_json::to_string(&devices)?,
+            devices,
+            warning: None,
+        });
     }
-    let out = process::run(
+    parse_scan(process::run(
         Command::new(&cfg.smartctl).args(["--scan", "-j"]),
         cfg.timeout_seconds,
-    )?;
-    ensure!(!out.timeout, "smartctl 扫描超时");
+    )?)
+}
+
+fn parse_scan(out: Output) -> Result<Scan> {
+    let mut notes = Vec::new();
+    if out.timeout {
+        notes.push("smartctl 扫描超时".to_string());
+    }
+    if out.exit != 0 {
+        notes.push(format!("smartctl exit={}", out.exit));
+    }
+    if !out.stderr.trim().is_empty() {
+        notes.push(out.stderr.trim().chars().take(512).collect());
+    }
+    let (devices, warning) = smart::scan(&out.stdout)
+        .with_context(|| format!("smartctl 扫描失败 {}", notes.join(" / ")))?;
+    if let Some(text) = warning
+        && !notes.contains(&text)
+    {
+        notes.push(text);
+    }
     ensure!(
-        out.exit == 0,
-        "smartctl 扫描失败 {} {} {}",
-        out.exit,
-        out.stderr,
-        out.stdout
+        !devices.is_empty() || notes.is_empty(),
+        "smartctl 扫描失败 {}",
+        notes.join(" / ")
     );
-    Ok((smart::scan(&out.stdout)?, out.stdout))
+    let warning = (!notes.is_empty()).then(|| format!("扫描可能不完整 {}", notes.join(" / ")));
+    Ok(Scan {
+        devices,
+        raw: out.stdout,
+        warning,
+    })
 }
 
 pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
@@ -118,6 +151,7 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
         reading.detail = "smartctl 查询超时".into();
     }
     Capture {
+        enumerated: true,
         event_path,
         device,
         at: replay.map_or_else(|| chrono::Utc::now().timestamp(), |r| r.at),
@@ -172,4 +206,25 @@ fn mac_missing_capacity_requires_unique_match() {
     assert_eq!(mac_media(node, "m", "s"), Some((512, None)));
     assert_eq!(mac_media(node, "m", "other"), None);
     assert_eq!(mac_media(&node.repeat(2), "m", "s"), None);
+}
+
+#[test]
+fn partial_enumeration_preserves_accessible_devices() {
+    let scan = parse_scan(Output {
+        stdout: r#"{"devices":[{"name":"/dev/sda"}]}"#.into(),
+        exit: 2,
+        stderr: "permission denied".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(scan.devices[0].path, "/dev/sda");
+    assert!(scan.warning.unwrap().contains("permission denied"));
+    assert!(
+        parse_scan(Output {
+            stdout: r#"{"devices":[]}"#.into(),
+            timeout: true,
+            ..Default::default()
+        })
+        .is_err()
+    );
 }

@@ -117,7 +117,8 @@ pub fn record(
         )?;
     }
     let problem = match r.state {
-        State::Standby | State::Missing => return Ok(()),
+        State::Standby => return Ok(()),
+        State::Missing if !c.enumerated => return Ok(()),
         State::Read if disk.is_some() => String::new(),
         State::Read => "身份缺失或冲突，待确认".into(),
         _ => format!(

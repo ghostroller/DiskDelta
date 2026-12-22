@@ -128,10 +128,13 @@ pub fn doctor(cfg: &Config, dir: &Path) -> Result<()> {
         cfg.smartctl.display(),
         version.lines().next().unwrap_or_default()
     );
-    let (devices, _) = crate::collect::scan(cfg, None)?;
+    let scan = crate::collect::scan(cfg, None)?;
+    if let Some(warning) = scan.warning {
+        eprintln!("{warning}");
+    }
     println!(
         "扫描发现 {} 个设备路径，读取权限和桥接支持需通过 check 验证",
-        devices.len()
+        scan.devices.len()
     );
     Ok(())
 }

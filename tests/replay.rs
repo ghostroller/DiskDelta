@@ -388,3 +388,20 @@ fn first_nonzero_pending_and_crc_growth_allow_different_advice() {
     assert!(out.contains("检查线缆") && !out.contains("介质错误"));
     assert!(l.run(&["history", "--disk", "1"]).contains("不能认定修复"));
 }
+
+#[test]
+fn enumerated_but_missing_device_respects_retry_deadline() {
+    let l = Lab::new();
+    let ghost = json!({"path":"gone","raw":{},"exit":2,"stderr":"No such device"});
+    assert!(l.tick(0, "timer", vec![ghost.clone()]).contains("未发现"));
+    l.tick(1800, "timer", vec![ghost.clone()]);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 1);
+    l.tick(3600, "timer", vec![ghost]);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 2);
+    l.tick(3700, "timer", vec![]);
+    l.tick(3800, "timer", vec![drive("gone", "A", 0)]);
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE valid"),
+        1
+    );
+}

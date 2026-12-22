@@ -3,7 +3,7 @@ use crate::{
     collect::{self, Capture, Replay},
     config::Config,
     db, events,
-    model::{Device, Reading, State, local},
+    model::{Reading, State, local},
 };
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -20,14 +20,14 @@ pub fn check(
     }
     let scanned = collect::scan(cfg, replay);
     let (captures, scan, problem) = match &scanned {
-        Ok((devices, raw)) => {
-            let captures = gather(db, cfg, trigger, replay, now, devices)?;
-            let note = if devices.is_empty() {
+        Ok(scan) => {
+            let captures = gather(db, cfg, trigger, replay, now, scan)?;
+            let note = if scan.devices.is_empty() {
                 "未发现设备"
             } else {
-                ""
+                scan.warning.as_deref().unwrap_or_default()
             };
-            (captures, raw.as_str(), note.to_string())
+            (captures, scan.raw.as_str(), note.to_string())
         }
         Err(e) => (vec![], "", format!("{e:#}")),
     };
@@ -97,8 +97,9 @@ fn gather(
     trigger: &str,
     replay: Option<&Replay>,
     now: i64,
-    devices: &[Device],
+    scan: &collect::Scan,
 ) -> Result<Vec<Capture>> {
+    let devices = &scan.devices;
     let mut captures = Vec::new();
     let known = db::disks(db)?;
     let mut queue = std::collections::VecDeque::new();
@@ -135,10 +136,15 @@ fn gather(
         }
         captures.push(c);
     }
+    // A partial scan cannot prove that an omitted disk was unplugged.
+    if scan.warning.is_some() {
+        return Ok(captures);
+    }
     let absent = db::present(db)?
         .into_iter()
         .filter(|p| !devices.iter().any(|d| d.path == p.path && d.kind == p.kind));
     captures.extend(absent.map(|device| Capture {
+        enumerated: false,
         device,
         at: now,
         output: Default::default(),
@@ -198,7 +204,7 @@ fn save(
     )?;
     let id = db.last_insert_rowid();
     crate::alerts::record(db, cfg, c, disk, id, &report)?;
-    let present = r.state != State::Missing;
+    let present = c.enumerated;
     let retry = if !present {
         None
     } else if !r.valid() {
@@ -221,5 +227,26 @@ fn save(
         retry_at=excluded.retry_at,last_snapshot=excluded.last_snapshot,event_path=excluded.event_path",
         params![d.path, d.kind, present, disk, retry, id,events::path(c)],
     )?;
+    Ok(())
+}
+
+#[test]
+fn partial_scan_does_not_turn_omitted_slots_into_disconnections() -> Result<()> {
+    let db = db::open(std::path::Path::new(":memory:"))?;
+    db.execute(
+        "INSERT INTO slots(path,kind,present) VALUES('unlisted','nvme',1)",
+        [],
+    )?;
+    let mut scan = collect::Scan {
+        devices: vec![],
+        raw: String::new(),
+        warning: Some("incomplete".into()),
+    };
+    let cfg = Config::default();
+    assert!(gather(&db, &cfg, "timer", None, 0, &scan)?.is_empty());
+    scan.warning = None;
+    let missing = gather(&db, &cfg, "timer", None, 0, &scan)?;
+    assert_eq!(missing[0].reading.state, State::Missing);
+    assert!(!missing[0].enumerated);
     Ok(())
 }
