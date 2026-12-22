@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 #[derive(Parser)]
@@ -91,7 +92,47 @@ fn open(file: &Path) -> Result<rusqlite::Connection> {
     db::open(file).with_context(|| format!("无法打开 {}，请检查权限及数据库版本", file.display()))
 }
 
-fn lock(file: &Path, boot: bool) -> Result<Option<fs::File>> {
+// Only an ordinary, empty, singly linked lock file can mark a manual commit.
+// A missing or unreliable timestamp always leaves the boot check independent.
+fn lock_time(lock: &fs::File, path: &Path) -> Option<SystemTime> {
+    let meta = lock.metadata().ok()?;
+    let entry = fs::symlink_metadata(path).ok()?;
+    if !entry.is_file() || !meta.is_file() || meta.len() != 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 || (meta.dev(), meta.ino()) != (entry.dev(), entry.ino()) {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the guard owns a live handle and info is writable.
+        let ok = unsafe { GetFileInformationByHandle(lock.as_raw_handle(), &mut info) };
+        if ok == 0
+            || info.nNumberOfLinks != 1
+            || entry.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return None;
+        }
+    }
+    meta.modified().ok()
+}
+
+fn mark_manual(lock: &fs::File, file: &Path) {
+    if lock_time(lock, &file.with_extension("lock")).is_some() {
+        let _ = lock.set_modified(SystemTime::now());
+    }
+}
+
+fn lock(file: &Path, boot: bool) -> Result<Option<(fs::File, bool)>> {
     let path = file.with_extension("lock");
     let lock = fs::File::options()
         .read(true)
@@ -100,17 +141,19 @@ fn lock(file: &Path, boot: bool) -> Result<Option<fs::File>> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("无法打开检查锁，请确认 {} 的读写权限", path.display()))?;
-    // A boot arriving during a timer must still get a chance to check the other disks.
-    if boot {
-        lock.lock()?;
-    } else {
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    let before = boot.then(|| lock_time(&lock, &path)).flatten();
+    let began = SystemTime::now();
+    let manual_committed = match lock.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) if boot => {
+            lock.lock()?;
+            matches!((before,lock_time(&lock,&path)), (Some(old),Some(new))
+                if old != new && (began..=SystemTime::now()).contains(&new))
         }
-    }
-    Ok(Some(lock))
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    };
+    Ok(Some((lock, manual_committed)))
 }
 
 fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> {
@@ -129,7 +172,7 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
     let lines = match op {
         Some("check" | "flush") => {
             let file = data_file(dir, false)?;
-            let Some(_guard) = lock(&file, false)? else {
+            let Some((guard, _)) = lock(&file, false)? else {
                 return Ok(Reply::new(
                     Outcome::Skipped,
                     vec!["已有检查或通知补发正在运行，本次已跳过".into()],
@@ -142,7 +185,11 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
             let cfg = config::Config::read(dir)?;
             return control::check(
                 &mut db,
-                |db| engine::check(db, &cfg, "manual", None),
+                |db| {
+                    engine::check(db, &cfg, "manual", None)?;
+                    mark_manual(&guard, &file);
+                    Ok(())
+                },
                 notify::send,
             );
         }
@@ -216,7 +263,7 @@ fn main() -> Result<()> {
     let file = data_file(&dir, cli.offline || replay)?;
     let boot = matches!(&cli.action, Action::Check { trigger, .. } if trigger == "boot");
     let requested_at = (boot && !replay).then(|| chrono::Utc::now().timestamp());
-    let _guard = if matches!(cli.action, Action::Check { .. } | Action::Flush) {
+    let guard = if matches!(cli.action, Action::Check { .. } | Action::Flush) {
         let Some(lock) = lock(&file, boot)? else {
             return Ok(());
         };
@@ -235,8 +282,19 @@ fn main() -> Result<()> {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let result =
-                engine::check_requested(&mut db, &cfg, &trigger, input.as_ref(), requested_at);
+            let request = diskdelta::cadence::BootRequest {
+                requested_at,
+                manual_run: guard
+                    .as_ref()
+                    .and_then(|(_, completed)| completed.then_some(previous.0)),
+            };
+            let result = engine::check_requested(&mut db, &cfg, &trigger, input.as_ref(), request);
+            if trigger == "manual"
+                && result.is_ok()
+                && let Some((lock, _)) = &guard
+            {
+                mark_manual(lock, &file);
+            }
             let messages = diagnostics(&db, previous);
             if input.is_none()
                 && let Err(e) = alerts::flush(&db, notify::send)

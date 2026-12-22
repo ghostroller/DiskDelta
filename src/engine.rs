@@ -24,7 +24,7 @@ pub fn check_requested(
     cfg: &Config,
     trigger: &str,
     replay: Option<&Replay>,
-    requested_at: Option<i64>,
+    request: impl Into<crate::cadence::BootRequest>,
 ) -> Result<()> {
     let clock = || replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
     let now = clock();
@@ -38,8 +38,7 @@ pub fn check_requested(
     let out = collect::scan_output(&scanned);
     let (captures, problem) = match &scanned {
         Ok(scan) => {
-            let requested_at = requested_at.unwrap_or(now);
-            let captures = gather(db, cfg, trigger, replay, now, requested_at, scan)?;
+            let captures = gather(db, cfg, trigger, replay, now, request.into(), scan)?;
             let note = if scan.devices.is_empty() {
                 "未发现设备"
             } else {
@@ -104,7 +103,7 @@ fn gather(
     trigger: &str,
     replay: Option<&Replay>,
     now: i64,
-    requested_at: i64,
+    request: crate::cadence::BootRequest,
     scan: &collect::Scan,
 ) -> Result<Vec<Capture>> {
     let devices = &scan.devices;
@@ -118,7 +117,7 @@ fn gather(
         None
     };
     for (i, d) in devices.iter().enumerate() {
-        if crate::cadence::due(db, d, trigger, now, requested_at, boot)? {
+        if crate::cadence::due(db, d, trigger, now, request, boot)? {
             queue.push_back(i);
         }
     }
@@ -306,9 +305,9 @@ fn partial_scan_does_not_turn_omitted_slots_into_disconnections() -> Result<()> 
         warning: Some("incomplete".into()),
     };
     let cfg = Config::default();
-    assert!(gather(&db, &cfg, "timer", None, 0, 0, &scan)?.is_empty());
+    assert!(gather(&db, &cfg, "timer", None, 0, 0.into(), &scan)?.is_empty());
     scan.warning = None;
-    let missing = gather(&db, &cfg, "timer", None, 0, 0, &scan)?;
+    let missing = gather(&db, &cfg, "timer", None, 0, 0.into(), &scan)?;
     assert_eq!(missing[0].reading.state, State::Missing);
     assert!(!missing[0].enumerated);
     Ok(())

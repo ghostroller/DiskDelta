@@ -60,12 +60,34 @@ pub(crate) fn effective_due(due: i64, retry_at: Option<i64>) -> i64 {
     retry_at.unwrap_or(due)
 }
 
+#[derive(Copy, Clone, Default)]
+pub struct BootRequest {
+    pub requested_at: Option<i64>,
+    /// Last run when a manual check committed during an actual lock wait.
+    pub manual_run: Option<i64>,
+}
+
+impl From<Option<i64>> for BootRequest {
+    fn from(requested_at: Option<i64>) -> Self {
+        Self {
+            requested_at,
+            manual_run: None,
+        }
+    }
+}
+
+impl From<i64> for BootRequest {
+    fn from(at: i64) -> Self {
+        Self::from(Some(at))
+    }
+}
+
 pub fn due(
     db: &Connection,
     d: &Device,
     trigger: &str,
     now: i64,
-    requested_at: i64,
+    request: impl Into<BootRequest>,
     boot: Option<i64>,
 ) -> Result<bool> {
     if trigger == "manual" {
@@ -73,7 +95,7 @@ pub fn due(
     }
     let last = db
         .query_row(
-            "SELECT coalesce(d.due,0),s.retry_at,n.at,r.trigger
+            "SELECT coalesce(d.due,0),s.retry_at,n.at,r.trigger,r.id
          FROM slots s JOIN snapshots n ON n.id=s.last_snapshot JOIN runs r ON r.id=n.run
          LEFT JOIN disks d ON d.id=s.last_disk WHERE s.present AND s.path=? AND s.kind=?",
             params![d.path, d.kind],
@@ -82,15 +104,23 @@ pub fn due(
                     effective_due(r.get(0)?, r.get(1)?),
                     r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((due, at, source)) = last else {
+    let Some((due, at, source, run)) = last else {
         return Ok(true);
     };
     if trigger == "boot" {
-        return Ok(!recent_in_this_boot(&source, at, now, requested_at, boot));
+        return Ok(!recent_in_this_boot(
+            &source,
+            at,
+            now,
+            request.into(),
+            boot,
+            run,
+        ));
     }
     Ok(now >= due || now < at - 150)
 }
@@ -205,13 +235,19 @@ fn recent_in_this_boot(
     source: &str,
     at: i64,
     now: i64,
-    requested_at: i64,
+    request: BootRequest,
     boot: Option<i64>,
+    run: i64,
 ) -> bool {
-    matches!(source, "timer" | "boot")
-        && boot.is_none_or(|start| at >= start)
-        && requested_at <= now
-        && (requested_at.saturating_sub(150)..=now).contains(&at)
+    let requested_at = request.requested_at.unwrap_or(now);
+    if at > now || requested_at > now || boot.is_some_and(|start| at < start) {
+        return false;
+    }
+    match source {
+        "timer" | "boot" => at >= requested_at.saturating_sub(150),
+        "manual" => request.manual_run == Some(run),
+        _ => false,
+    }
 }
 
 pub fn boot_time(now: i64) -> Option<i64> {
@@ -269,16 +305,16 @@ fn timer_defers_first_two_minutes_after_boot() {
 
 #[test]
 fn quick_restart_does_not_suppress_the_independent_boot_check() {
-    let recent = |source, at| recent_in_this_boot(source, at, 270, 270, Some(150));
+    let recent = |source, at| recent_in_this_boot(source, at, 270, 270.into(), Some(150), 1);
     assert!(!recent("timer", 149));
     assert!(recent("timer", 269));
     assert!(!recent("manual", 269));
-    assert!(recent_in_this_boot("boot", 269, 270, 270, None));
+    assert!(recent_in_this_boot("boot", 269, 270, 270.into(), None, 1));
 }
 
 #[test]
 fn boot_window_includes_lock_wait_but_excludes_unrelated_samples() {
-    let recent = |at, boot| recent_in_this_boot("timer", at, 501, 321, boot);
+    let recent = |at, boot| recent_in_this_boot("timer", at, 501, 321.into(), boot, 1);
     assert!(!recent(170, Some(0)));
     assert!(recent(171, Some(0)));
     assert!(!recent(200, Some(201)));
@@ -286,5 +322,25 @@ fn boot_window_includes_lock_wait_but_excludes_unrelated_samples() {
     assert!(recent(400, Some(201)));
     assert!(recent(501, Some(201)));
     assert!(!recent(502, Some(201)));
-    assert!(!recent_in_this_boot("timer", 300, 300, 321, Some(201)));
+    assert!(!recent_in_this_boot(
+        "timer",
+        300,
+        300,
+        321.into(),
+        Some(201),
+        1
+    ));
+}
+
+#[test]
+fn queued_manual_requires_a_new_commit_and_the_same_boot() {
+    let request = BootRequest {
+        requested_at: Some(120),
+        manual_run: Some(5),
+    };
+    let recent = |at, run| recent_in_this_boot("manual", at, 300, request, Some(100), run);
+    assert!(recent(119, 5));
+    assert!(!recent(119, 4));
+    assert!(!recent(99, 5));
+    assert!(!recent(301, 5));
 }
