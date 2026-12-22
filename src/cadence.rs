@@ -8,13 +8,15 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
-// Through schema v5, individual ATA faults were preserved only in the raw
-// snapshot and reason. Reconstruct the open observation without changing the
-// historical reading or reinterpreting already closed observations.
+// Through v5, named faults were preserved only in raw data and reasons.
+// Through v6, an exit-bit-only fault did not require evidence of clearance.
+// Restore open observations without rewriting history or reopening closed ones.
 pub(crate) fn restore_ata_watch(db: &Connection) -> Result<()> {
     let mut disks = db.prepare("SELECT id,watch_fields FROM disks WHERE watch=1")?;
     let mut faults = db.prepare(
-        "SELECT raw FROM snapshots WHERE disk=?1 AND reason LIKE '%ATA #%'
+        "SELECT raw,exit FROM snapshots WHERE disk=?1
+         AND (reason LIKE '%ATA #%' OR reason LIKE '%ATA 预故障属性%'
+              OR (exit BETWEEN 0 AND 255 AND (exit & 16) != 0))
          AND id > coalesce((SELECT max(id) FROM snapshots WHERE disk=?1
                            AND reason LIKE '%恢复每 %分钟检查%'),0)",
     )?;
@@ -26,7 +28,7 @@ pub(crate) fn restore_ata_watch(db: &Connection) -> Result<()> {
         let before = required.len();
         let mut snapshots = faults.query([id])?;
         while let Some(record) = snapshots.next()? {
-            let reading = crate::smart::parse(&record.get::<_, String>(0)?, "", 0);
+            let reading = crate::smart::parse(&record.get::<_, String>(0)?, "", record.get(1)?);
             for (key, m) in reading.metrics {
                 if key.starts_with("ata_failure_") && m.value == 1 {
                     required.insert(key, m.unit);

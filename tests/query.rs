@@ -179,7 +179,7 @@ fn sample_views_and_cli_agree_without_writes_or_config_dependency() -> Result<()
     assert!(
         errors
             .iter()
-            .all(|e| e.run == 3 && e.found_at > e.at && e.kind == "Timeout")
+            .all(|e| e.run == 3 && e.found_at.is_some_and(|t| t > e.at) && e.kind == "Timeout")
     );
     let host = query::events(&db, None, 0, 25)?;
     assert!(host.iter().any(|e| e.kind == "Reset" && e.disk.is_none()));
@@ -442,5 +442,65 @@ fn changed_only_hides_unchanged_warnings_in_both_clients() -> Result<()> {
         assert_eq!(cli.contains("健康警告"), show);
     }
     assert!(query::compare(&db, 1, Some(1), Some(2), false, false)?.show_warnings);
+    Ok(())
+}
+
+#[test]
+fn event_discovery_uses_log_completion_and_keeps_legacy_times_unknown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = db::open(&dir.path().join("replay.sqlite"))?;
+    db.execute_batch(
+        "INSERT INTO runs(at,trigger,scan,problem,log_at) VALUES
+        (100,'manual','','',NULL), (150,'manual','','',240), (240,'manual','','',260);
+        INSERT INTO events(source,event_key,at,kind,summary,run) VALUES
+        ('test','legacy',120,'Io','',1), ('test','during',180,'Timeout','',2),
+        ('test','skew',270,'Io','',3)",
+    )?;
+    let events = query::events(&db, None, 0, 10)?;
+    assert!(events[0].discovery().contains("时钟"));
+    assert_eq!(events[1].found_at, Some(240));
+    assert!(events[1].discovery().contains(&local(240)));
+    assert!(events[2].found_at.is_none());
+    let output = text(dir.path(), &["events"]);
+    for e in events {
+        assert!(output.contains(&e.discovery()));
+    }
+    Ok(())
+}
+
+#[test]
+fn many_disks_and_old_paths_keep_recent_removals_and_history_accessible() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fixture(root, sample(), true);
+    let writer = Connection::open(root.join("replay.sqlite"))?;
+    writer.execute_batch("BEGIN;
+        WITH RECURSIVE n(v) AS (VALUES(2) UNION ALL SELECT v+1 FROM n WHERE v<256)
+        INSERT INTO disks(id,identity,due) SELECT v,json_object('hardware','id-'||v),0 FROM n;
+        INSERT INTO snapshots(run,disk,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+        SELECT 1,d.id,s.at,'slot-'||d.id,s.kind,zeroblob(8),'',0,s.reading,1,s.rule,'' FROM snapshots s,disks d WHERE s.id=1 AND d.id>1;
+        INSERT INTO slots(path,kind,present,last_disk,last_snapshot)
+        SELECT path,kind,disk<=16,disk,id FROM snapshots WHERE id>1;
+        WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+1 FROM n WHERE v<10000)
+        INSERT INTO snapshots(run,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+        SELECT 1,10,'removed-'||v,'sat',zeroblob(8),'',0,reading,0,rule,'removed' FROM snapshots,n WHERE id=1;
+        INSERT INTO slots(path,kind,present,last_snapshot)
+        SELECT path,kind,0,id FROM snapshots WHERE disk IS NULL;
+        INSERT INTO runs(at,trigger,scan,problem) VALUES(100,'manual','','');
+        UPDATE snapshots SET run=2 WHERE id=257;
+        COMMIT")?;
+    let db = query::open(root, true)?;
+    let t = Instant::now();
+    let home = query::overview(&db)?;
+    eprintln!("256 disks, 10000 old slots, overview {:?}", t.elapsed());
+    assert_eq!(home.disks.len(), 256);
+    assert_eq!(home.disks.iter().filter(|d| d.present).count(), 16);
+    assert_eq!(home.slots.len(), 17);
+    assert!(
+        home.slots
+            .iter()
+            .any(|s| !s.present && s.snapshot.id == 257)
+    );
+    assert_eq!(query::history(&db, None, 9975, 25)?.len(), 25);
     Ok(())
 }

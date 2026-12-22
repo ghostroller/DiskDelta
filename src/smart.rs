@@ -68,10 +68,9 @@ pub fn scan(raw: &str) -> Result<(Vec<Device>, Option<String>)> {
 }
 
 pub fn args(device: &Device) -> Vec<String> {
-    let mut args = vec!["-j", "-i", "-H", "-A"];
-    if device.kind.starts_with("nvme") || device.kind.starts_with("snt") {
-        args.push("-c"); // Includes the controller temperature thresholds.
-    } else {
+    // -c reports NVMe temperature thresholds and ATA SCT capabilities.
+    let mut args = vec!["-j", "-i", "-H", "-A", "-c"];
+    if !device.kind.starts_with("nvme") && !device.kind.starts_with("snt") {
         // 2 would also mean open failed. The dedicated code avoids guessing from it.
         args.extend(["-n", "standby,3"]);
     }
@@ -157,13 +156,28 @@ fn add(metrics: &mut Metrics, key: &str, unit: &str, value: i128) {
     );
 }
 
-fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) {
+fn ata_metrics(json: &Value, status: u8, metrics: &mut Metrics, warnings: &mut Vec<String>) {
+    let mut has_prefailure = false;
+    let mut all_clear = true;
+    let mut named_failure = false;
     for a in json["ata_smart_attributes"]["table"]
         .as_array()
         .into_iter()
         .flatten()
     {
-        let Some(id) = a["id"].as_u64() else { continue };
+        let Some(id) = a["id"].as_u64() else {
+            all_clear = false;
+            continue;
+        };
+        let prefailure = a["flags"]["prefailure"].as_bool();
+        match prefailure {
+            Some(true) => {
+                has_prefailure = true;
+                all_clear &= matches!(a["when_failed"].as_str(), Some("" | "past"));
+            }
+            Some(false) => {}
+            None => all_clear = false,
+        }
         let name = a["name"].as_str().unwrap_or("unknown");
         // smartctl emits "" (never failed), "past" or "now" when the
         // threshold state is known. An omitted state is not a clearance.
@@ -189,6 +203,7 @@ fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) 
             );
         }
         if a["when_failed"] == "now" {
+            named_failure |= prefailure != Some(false);
             let threshold = limit.map_or_else(String::new, |v| format!(" {v}"));
             warnings.push(format!("ATA #{id} {name} 已达厂商失败阈值{threshold}"));
         }
@@ -225,6 +240,13 @@ fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) 
             }
         };
         add(metrics, key, unit, raw);
+    }
+    // Exit bit 4 can survive a missing attribute table. A later healthy -H
+    // alone cannot clear it: require explicit states for pre-failure attributes.
+    if status & 16 != 0 && !named_failure {
+        add(metrics, "ata_failure_unspecified", "bool", 1);
+    } else if status & 16 == 0 && has_prefailure && all_clear {
+        add(metrics, "ata_failure_unspecified", "bool", 0);
     }
 }
 
@@ -319,11 +341,20 @@ fn metrics(json: &Value, notes: &mut Vec<String>) -> Metrics {
     {
         add(&mut out, "temperature", "°C", t);
     }
+    temperature_limits(json, &mut out, notes);
+    out
+}
+
+fn temperature_limits(json: &Value, out: &mut Metrics, notes: &mut Vec<String>) {
+    let temp = &json["temperature"];
+    let sct = &json["ata_sct_temperature_history"]["temperature"];
     let limits = &json["nvme_composite_temperature_threshold"];
     if let Some(limit) = [
         &limits["warning"],
         &temp["op_limit_max"],
         &temp["limit_max"],
+        &sct["op_limit_max"],
+        &sct["limit_max"],
         &limits["critical"],
         &temp["critical_limit_max"],
     ]
@@ -332,11 +363,13 @@ fn metrics(json: &Value, notes: &mut Vec<String>) -> Metrics {
     .filter(|v| *v > 0 && i16::try_from(*v).is_ok())
     .min()
     {
-        add(&mut out, "temperature_limit", "°C", limit);
+        add(out, "temperature_limit", "°C", limit);
     }
     if let Some(minimum) = [
         &temp["op_limit_min"],
         &temp["limit_min"],
+        &sct["op_limit_min"],
+        &sct["limit_min"],
         &temp["critical_limit_min"],
     ]
     .into_iter()
@@ -350,10 +383,9 @@ fn metrics(json: &Value, notes: &mut Vec<String>) -> Metrics {
         {
             notes.push("设备温度下限不低于上限，忽略下限".into());
         } else {
-            add(&mut out, "temperature_min", "°C", minimum);
+            add(out, "temperature_min", "°C", minimum);
         }
     }
-    out
 }
 
 fn health_warnings(metrics: &Metrics, status: u8, warnings: &mut Vec<String>) {
@@ -450,6 +482,11 @@ fn unreadable(json: &Value, detail: &str, standby_exit: bool) -> State {
 }
 
 pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
+    parse_with_sct(raw, stderr, exit).0
+}
+
+/// Also return the resolved ATA device type if a separate SCT read is useful.
+pub(crate) fn parse_with_sct(raw: &str, stderr: &str, exit: i32) -> (Reading, Option<String>) {
     let mut notes = Vec::new();
     let json: Value = serde_json::from_str(raw).unwrap_or_else(|err| {
         notes.push(format!("smartctl JSON 无效：{err}"));
@@ -474,7 +511,7 @@ pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
     let mut metrics = metrics(&json, &mut notes);
     let incomplete = !notes.is_empty();
     let mut warnings = Vec::new();
-    ata_metrics(&json, &mut metrics, &mut warnings);
+    ata_metrics(&json, status, &mut metrics, &mut warnings);
     health_warnings(&metrics, status, &mut warnings);
     if !stderr.trim().is_empty() {
         notes.push(stderr.trim().to_string());
@@ -509,6 +546,7 @@ pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
                     | "temperature_min"
                     | "spare_threshold"
                     | "percentage_used_threshold"
+                    | "ata_failure_unspecified"
             )
         })
         .count();
@@ -538,13 +576,60 @@ pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
     } else {
         State::Read
     };
-    Reading {
+    let reading = Reading {
         identity: identity(&json),
         state,
         detail: notes.join(" / "),
         metrics,
         warnings,
+    };
+    let sct = json["device"]["type"]
+        .as_str()
+        .filter(|kind| {
+            !matches!(*kind, "" | "scsi")
+                && !kind.split(',').any(|part| part == "auto")
+                && json["device"]["protocol"] == "ATA"
+                && json["ata_sct_capabilities"]["data_table_supported"] == true
+                && reading.valid()
+                && reading.identity.reliable()
+                && reading.metrics.contains_key("temperature")
+                && !(reading.metrics.contains_key("temperature_min")
+                    && reading.metrics.contains_key("temperature_limit"))
+        })
+        .map(str::to_owned);
+    (reading, sct)
+}
+
+/// A path may change occupants between the two commands. Only supplement the
+/// thresholds, never the temperature, health status or identity from the first read.
+pub(crate) fn apply_sct(reading: &mut Reading, raw: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let other = identity(&json);
+    if json["smartctl"]["exit_status"] != 0
+        || json["device"]["protocol"] != "ATA"
+        || !reading.identity.overlaps(&other)
+        || reading.identity.merge(&other).is_none()
+    {
+        return false;
     }
+    let mut limits = Metrics::new();
+    let mut notes = Vec::new();
+    temperature_limits(&json, &mut limits, &mut notes);
+    let get = |key: &str| reading.metrics.get(key).or_else(|| limits.get(key));
+    if !notes.is_empty()
+        || get("temperature_min")
+            .zip(get("temperature_limit"))
+            .is_some_and(|(low, high)| low.value >= high.value)
+    {
+        return false;
+    }
+    let before = reading.metrics.len();
+    for (key, value) in limits {
+        reading.metrics.entry(key).or_insert(value);
+    }
+    reading.metrics.len() > before
 }
 
 #[cfg(test)]
@@ -577,6 +662,7 @@ mod tests {
                 "-i",
                 "-H",
                 "-A",
+                "-c",
                 "-n",
                 "standby,3",
                 "-d",

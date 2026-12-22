@@ -1,6 +1,9 @@
 mod linux;
 mod macos;
+mod paths;
 mod windows;
+pub use paths::Observation;
+pub(crate) use paths::restore_watch;
 
 use crate::model::Identity;
 use crate::{
@@ -98,11 +101,21 @@ pub fn ingest(
     run: i64,
     now: i64,
     mut batch: Batch,
-    confirmed: &[(String, i64)],
+    confirmed: &[Observation],
     ambiguous: &HashSet<&str>,
     cfg: &crate::config::Config,
 ) -> Result<Evidence> {
+    if paths::clock_rollback(db, run, now)? && !batch.events.is_empty() {
+        batch
+            .gaps
+            .push("系统时间倒退，重叠时段的路径事件无法可靠归盘".into());
+    }
+    let mut disputed = HashSet::new();
     let disks = if batch.events.iter().any(|e| e.serial.is_some()) {
+        disputed = db
+            .prepare("SELECT serial FROM identity_conflicts WHERE serial IS NOT NULL")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
         db::disks(db)?
     } else {
         vec![]
@@ -117,16 +130,17 @@ pub fn ingest(
         let disk = event
             .serial
             .as_ref()
-            .filter(|s| !ambiguous.contains(s.as_str()))
+            .filter(|s| !ambiguous.contains(s.as_str()) && !disputed.contains(s.as_str()))
             .and_then(|s| {
                 let mut hits = disks
                     .iter()
                     .filter(|d| d.identity.serial.as_ref() == Some(s));
                 let id = hits.next()?.id;
-                let conflict = event
-                    .hint
-                    .as_ref()
-                    .is_some_and(|hint| confirmed.iter().any(|(p, d)| p == hint && *d != id));
+                let conflict = event.hint.as_ref().is_some_and(|hint| {
+                    confirmed
+                        .iter()
+                        .any(|p| &p.hint == hint && p.disk.is_some_and(|d| d != id))
+                });
                 (hits.next().is_none() && !conflict && event.kind != Kind::Reset).then_some(id)
             });
         let added = db.execute(
@@ -176,32 +190,7 @@ pub fn ingest(
             fresh.entry(id).or_default().insert(event.at);
         }
     }
-    // Resolve path-only evidence between two matching observations. This also
-    // picks up events logged during timer wakes with no SMART queries due.
-    for (hint, id) in confirmed {
-        if confirmed.iter().filter(|(p, _)| p == hint).count() != 1 {
-            continue;
-        }
-        let lower: Option<i64> = db.query_row(
-            "SELECT CASE WHEN count(*)=1 AND max(s.last_disk)=? THEN max(s.verified_since) END
-            FROM slots s WHERE s.present AND s.event_path=?",
-            params![id, hint],
-            |r| r.get(0),
-        )?;
-        let Some(lower) = lower else { continue };
-        // Save the closest pair of observations surrounding each event.
-        // A disconnect in a different interval must not erase this match.
-        let mut resolve=db.prepare("UPDATE events SET disk=?1,assigned_run=?5,
-            path_from=coalesce((SELECT max(at) FROM snapshots WHERE disk=?1 AND at BETWEEN ?3 AND events.at),?3),
-            path_to=coalesce((SELECT min(at) FROM snapshots WHERE disk=?1 AND at BETWEEN events.at AND ?4),?4)
-            WHERE hint=?2 AND disk IS NULL AND serial IS NULL AND corrected_run IS NULL
-            AND at BETWEEN ?3 AND ?4 AND kind IN ('Io','Timeout')
-            AND NOT EXISTS(SELECT 1 FROM events WHERE hint=?2 AND kind='Disconnect' AND at BETWEEN ?3 AND ?4) RETURNING at")?;
-        let mut times = resolve.query(params![id, hint, lower, now, run])?;
-        while let Some(row) = times.next()? {
-            fresh.entry(*id).or_default().insert(row.get(0)?);
-        }
-    }
+    paths::resolve(db, run, confirmed, &mut fresh)?;
     for id in corrected {
         reconcile_watch(db, id, now, cfg.normal_minutes)?;
     }
@@ -353,7 +342,7 @@ fn list_to(db: &Connection, disk: Option<i64>, out: &mut impl std::io::Write) ->
             };
             writeln!(
                 out,
-                "{}  事件 #{}  {target}  {}  {}  {}  {}  {}  发现于运行 #{}  {}  {}{advice}",
+                "{}  事件 #{}  {target}  {}  {}  {}  {}  {}  {}  {}{advice}",
                 local(e.at),
                 e.id,
                 e.source,
@@ -361,8 +350,7 @@ fn list_to(db: &Connection, disk: Option<i64>, out: &mut impl std::io::Write) ->
                 e.kind,
                 e.hint.as_deref().unwrap_or_default(),
                 e.serial.as_deref().unwrap_or_default(),
-                e.run,
-                local(e.found_at),
+                e.discovery(),
                 e.summary
             )?;
             if !e.correction.is_empty() {
@@ -409,7 +397,7 @@ pub fn cached_paths(
     db: &Connection,
     batch: &Batch,
     captures: &[Capture],
-) -> Result<Vec<(String, i64)>> {
+) -> Result<Vec<Observation>> {
     cached_with(db, batch, captures, cache_matches)
 }
 
@@ -418,7 +406,7 @@ fn cached_with(
     batch: &Batch,
     captures: &[Capture],
     verify: impl Fn(&str, &str, &Identity) -> Option<bool>,
-) -> Result<Vec<(String, i64)>> {
+) -> Result<Vec<Observation>> {
     let hints: HashSet<_> = batch
         .events
         .iter()
@@ -453,11 +441,18 @@ fn cached_with(
             .filter(|d| d.identity.serial.as_deref() == Some(serial))
             .count()
             != 1
+            || db
+                .prepare("SELECT 1 FROM identity_conflicts WHERE serial=?")?
+                .exists([serial])?
         {
             continue;
         }
-        if verify(hint, &path, &disk.identity) == Some(true) {
-            verified.push((hint.to_string(), id));
+        if let Some(matches) = verify(hint, &path, &disk.identity) {
+            verified.push(Observation {
+                hint: hint.to_string(),
+                disk: matches.then_some(id),
+                at: chrono::Utc::now().timestamp(),
+            });
         }
     }
     Ok(verified)
@@ -484,7 +479,9 @@ fn cache_matches(hint: &str, path: &str, identity: &Identity) -> Option<bool> {
         }
         "linux" => {
             if hint != path {
-                return Some(linux_nvme_path(path, identity)? == hint);
+                // A controller alias that became ambiguous must break the
+                // interval even if it reappears by the next SMART sample.
+                return Some(linux_nvme_path(path, identity).as_deref() == Some(hint));
             }
             let block = hint.strip_prefix("/dev/")?;
             if !block.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -539,11 +536,14 @@ fn cached_metadata_confirms_a_path_only_when_identity_matches() -> Result<()> {
         cached_with(&db, &logs, &[], |_, _, id| Some(
             id.serial.as_deref() == Some("other")
         ))?
-        .is_empty()
+        .iter()
+        .all(|observation| observation.disk.is_none())
     );
     let found = cached_with(&db, &logs, &[], |p, path, id| {
         Some(p == "/dev/sda" && path == "x" && id == &identity)
     })?;
-    assert_eq!(found, vec![("/dev/sda".into(), id)]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].hint, "/dev/sda");
+    assert_eq!(found[0].disk, Some(id));
     Ok(())
 }

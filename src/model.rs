@@ -29,7 +29,7 @@ impl Identity {
         )
     }
 
-    fn tuple(&self) -> Option<(&str, &str, u64)> {
+    pub(crate) fn tuple(&self) -> Option<(&str, &str, u64)> {
         Some((
             self.model.as_deref()?,
             self.serial.as_deref()?,

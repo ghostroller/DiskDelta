@@ -93,20 +93,16 @@ pub fn record(
             "DELETE FROM issues WHERE subject=? AND kind='health'",
             [&slot],
         )?;
-    } else if let Some(previous) = db
-        .query_row(
-            "SELECT n.reading FROM slots s JOIN snapshots n ON n.id=s.last_snapshot
-         WHERE s.path=? AND s.kind=? AND EXISTS(SELECT 1 FROM issues WHERE subject=?)",
-            params![path, c.device.kind, slot],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        let last: crate::model::Reading = serde_json::from_str(&previous)?;
-        if last.state == State::Missing || last.identity.merge(&r.identity).is_none() {
-            db.execute("DELETE FROM issues WHERE subject=?", [&slot])?;
-        }
     }
+    // Scope the signatures themselves to the available identity. An intervening
+    // standby or failed read need not carry any of the previous identity fields.
+    let signature = |text: String| -> Result<String> {
+        if text.is_empty() || disk.is_some() {
+            Ok(text)
+        } else {
+            Ok(serde_json::to_string(&(&r.identity, text))?)
+        }
+    };
     let subject = disk
         .map(|d| format!("disk:{d}"))
         .unwrap_or_else(|| slot.clone());
@@ -116,7 +112,7 @@ pub fn record(
         path.clone()
     };
     let mut new = report.growth.clone();
-    let warnings = report.warnings.join("，");
+    let warnings = signature(report.warnings.join("，"))?;
     if (!warnings.is_empty() || (r.state == State::Read && !report.interrupted))
         && changed(db, &subject, "health", &warnings, c.at, cfg)?
     {
@@ -170,7 +166,7 @@ pub fn record(
             if disk.is_none() { "待确认" } else { "" }
         ),
     };
-    if changed(db, &slot, "access", &problem, c.at, cfg)? {
+    if changed(db, &slot, "access", &signature(problem.clone())?, c.at, cfg)? {
         enqueue(
             db,
             c.at,

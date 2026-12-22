@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use std::path::Path;
 
-pub const VERSION: i64 = 6;
+pub const VERSION: i64 = 7;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path)?;
@@ -28,7 +28,12 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if version < 6 {
         tx.execute_batch(include_str!("006.sql"))?;
+    }
+    if version < 7 {
+        tx.execute_batch(include_str!("007.sql"))?;
         crate::cadence::restore_ata_watch(&tx)?;
+        crate::events::restore_watch(&tx, path)?;
+        restore_conflicts(&tx)?;
     }
     tx.commit()?;
     Ok(db)
@@ -59,40 +64,116 @@ pub fn disks(db: &Connection) -> Result<Vec<Disk>> {
     Ok(disks)
 }
 
+// A duplicated identifier is no longer independent evidence, even when the
+// other device is asleep, no longer present, or not due for a SMART read.
+fn record_duplicates(db: &Connection, keys: &[&Identity]) -> Result<()> {
+    for (i, key) in keys.iter().enumerate() {
+        for other in keys[..i].iter().filter(|k| key.overlaps(k)) {
+            if let Some(hw) = &key.hardware
+                && other.hardware.as_ref() == Some(hw)
+            {
+                db.execute(
+                    "INSERT OR IGNORE INTO identity_conflicts VALUES(?,?)",
+                    params![hw, key.serial],
+                )?;
+            }
+            if let Some(tuple) = key.tuple()
+                && other.tuple() == Some(tuple)
+            {
+                db.execute(
+                    "INSERT OR IGNORE INTO identity_conflicts VALUES(?,?)",
+                    params![serde_json::to_string(&tuple)?, key.serial],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_conflicts(db: &Connection) -> Result<()> {
+    // Prior versions already left simultaneous duplicates unassigned.
+    // Examine one run at a time, without loading raw SMART output.
+    let mut stmt =
+        db.prepare("SELECT run,reading FROM snapshots WHERE disk IS NULL ORDER BY run")?;
+    let mut rows = stmt.query([])?;
+    let mut run = None;
+    let mut group: Vec<Identity> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        if run != Some(id) {
+            record_duplicates(db, &group.iter().collect::<Vec<_>>())?;
+            group.clear();
+            run = Some(id);
+        }
+        let reading: Reading = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if reading.identity.reliable() {
+            group.push(reading.identity);
+        }
+    }
+    record_duplicates(db, &group.iter().collect::<Vec<_>>())
+}
+
 // Use one immutable view of the catalog. A new match must not change the
 // interpretation of a later device in the same run. No catalog read on idle ticks.
 pub fn identify(db: &Connection, keys: &[&Identity]) -> Result<Vec<Option<i64>>> {
     if !keys.iter().any(|k| k.reliable()) {
         return Ok(vec![None; keys.len()]);
     }
+    record_duplicates(db, keys)?;
+    let conflicts = db
+        .prepare("SELECT key FROM identity_conflicts")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
     let known = disks(db)?;
     let mut claims = std::collections::HashMap::new();
-    let candidates: Vec<Vec<&Disk>> = keys
+    let candidates: Vec<Option<Vec<&Disk>>> = keys
         .iter()
-        .map(|key| {
-            let hits: Vec<_> = known.iter().filter(|d| key.overlaps(&d.identity)).collect();
+        .map(|key| -> Result<_> {
+            let tuple_conflict = !conflicts.is_empty()
+                && key.tuple().is_some()
+                && conflicts.contains(&serde_json::to_string(&key.tuple())?);
+            if key
+                .hardware
+                .as_ref()
+                .is_some_and(|hw| conflicts.contains(hw))
+                || (tuple_conflict && key.hardware.is_none())
+            {
+                return Ok(None);
+            }
+            // Never attach a newly learned WWN to an ambiguous tuple's old history.
+            let hits: Vec<_> = known
+                .iter()
+                .filter(|d| {
+                    if tuple_conflict {
+                        key.hardware == d.identity.hardware
+                    } else {
+                        key.overlaps(&d.identity)
+                    }
+                })
+                .collect();
             for d in &hits {
                 *claims.entry(d.id).or_insert(0usize) += 1;
             }
-            hits
+            Ok(Some(hits))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let mut result = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
         let duplicate = keys
             .iter()
             .enumerate()
             .any(|(j, k)| j != i && key.overlaps(k));
-        let id = match candidates[i].as_slice() {
+        let id = match candidates[i].as_deref() {
+            None => None,
             _ if !key.reliable() || duplicate => None,
-            [] => {
+            Some([]) => {
                 db.execute(
                     "INSERT INTO disks(identity,due) VALUES(?1,0)",
                     [serde_json::to_string(key)?],
                 )?;
                 Some(db.last_insert_rowid())
             }
-            [disk] if claims[&disk.id] == 1 => {
+            Some([disk]) if claims[&disk.id] == 1 => {
                 if let Some(merged) = disk.identity.merge(key) {
                     if disk.identity != merged {
                         db.execute(
@@ -255,5 +336,55 @@ fn repeated_identity_only_writes_when_learning_a_new_field() -> Result<()> {
     key.serial = Some("A".into());
     assert_eq!(identify(&db, &[&key])?, first);
     assert_eq!(db.total_changes(), writes + 1);
+    Ok(())
+}
+
+#[test]
+fn migration_remembers_only_simultaneous_collisions_without_rewriting_snapshots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("replay.sqlite");
+    let v6 = Connection::open(&path)?;
+    for sql in [
+        include_str!("001.sql"),
+        include_str!("002.sql"),
+        include_str!("003.sql"),
+        include_str!("004.sql"),
+        include_str!("005.sql"),
+        include_str!("006.sql"),
+    ] {
+        v6.execute_batch(sql)?;
+    }
+    v6.execute_batch(
+        "INSERT INTO runs(at,trigger,scan,problem) VALUES(1,'manual','',''),(2,'manual','','')",
+    )?;
+    let mut r = Reading::default();
+    for (run, path, hw) in [
+        (1, "a", "dup"),
+        (1, "b", "dup"),
+        (1, "c", "unique"),
+        (2, "d", "unique"),
+    ] {
+        r.identity.hardware = Some(hw.into());
+        v6.execute(
+            "INSERT INTO snapshots(run,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+          VALUES(?,1,?,'','original','',0,?,0,'v3','pending')",
+            params![run, path, serde_json::to_string(&r)?],
+        )?;
+    }
+    drop(v6);
+    let db = open(&path)?;
+    let dup = Identity {
+        hardware: Some("dup".into()),
+        ..Default::default()
+    };
+    assert_eq!(identify(&db, &[&dup, &r.identity])?, [None, Some(1)]);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM snapshots WHERE disk IS NULL AND rule='v3' AND raw='original'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        4
+    );
     Ok(())
 }

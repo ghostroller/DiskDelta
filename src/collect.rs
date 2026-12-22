@@ -178,12 +178,27 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
             cfg.timeout_seconds,
         )
     };
-    let output = result.unwrap_or_else(|e| Output {
+    let mut output = result.unwrap_or_else(|e| Output {
         stderr: format!("{e:#}"),
         exit: -1,
         ..Output::default()
     });
-    let mut reading = smart::parse(&output.stdout, &output.stderr, output.exit);
+    let at = replay.map_or_else(|| chrono::Utc::now().timestamp(), |r| r.at);
+    let (mut reading, sct) = smart::parse_with_sct(&output.stdout, &output.stderr, output.exit);
+    if replay.is_none()
+        && !output.timeout
+        && !output.truncated
+        && let Some(kind) = sct
+    {
+        // Preserve explicit bridge/port parameters. For auto-detected SATA
+        // use the resolved type, so autodetection cannot wake a sleeping disk.
+        let kind = match device.kind.as_str() {
+            "" | "scsi" => &kind,
+            auto if auto.split(',').any(|part| part == "auto") => &kind,
+            explicit => explicit,
+        };
+        supplement_sct(cfg, &device.path, kind, &mut reading, &mut output.stderr);
+    }
     let mut event_path = None;
     if cfg!(target_os = "macos")
         && replay.is_none()
@@ -208,6 +223,9 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
     }
     if output.truncated {
         reading.state = State::Failed;
+    } else {
+        // Bound appended diagnostics only after classifying the primary stream.
+        output = output.bounded();
     }
     if output.timeout {
         reading.state = State::Timeout;
@@ -218,9 +236,55 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
         enumerated: true,
         event_path,
         device,
-        at: replay.map_or_else(|| chrono::Utc::now().timestamp(), |r| r.at),
+        at,
         reading,
         output,
+    }
+}
+
+// Keep this optional log separate: bridge errors set the same exit bit as a
+// failed SMART read and a hung SCT query must not lose the completed snapshot.
+fn supplement_sct(
+    cfg: &Config,
+    path: &str,
+    kind: &str,
+    reading: &mut Reading,
+    diagnostic: &mut String,
+) {
+    use std::fmt::Write;
+    // The second no-check status also stops on unknown/unsupported power mode.
+    let args = [
+        "-j",
+        "-i",
+        "-n",
+        "standby,3,5",
+        "-l",
+        "scttemphist",
+        "-d",
+        kind,
+        "--",
+        path,
+    ];
+    let result = process::capture(
+        Command::new(&cfg.smartctl).args(args),
+        cfg.timeout_seconds.min(5),
+    );
+    let _ = writeln!(diagnostic, "\n[smartctl -l scttemphist]");
+    match result {
+        Ok(out) => {
+            let used = out.exit == 0
+                && !out.timeout
+                && !out.truncated
+                && smart::apply_sct(reading, &out.stdout);
+            let _ = writeln!(
+                diagnostic,
+                "exit={} timeout={} used={}\nstderr\n{}\nstdout\n{}",
+                out.exit, out.timeout, used, out.stderr, out.stdout
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(diagnostic, "{e:#}");
+        }
     }
 }
 

@@ -125,7 +125,7 @@ pub struct Event {
     pub id: i64,
     pub at: i64,
     pub run: i64,
-    pub found_at: i64,
+    pub found_at: Option<i64>,
     pub source: String,
     pub key: String,
     pub kind: String,
@@ -136,6 +136,20 @@ pub struct Event {
     pub original_disk: Option<i64>,
     pub corrected_run: Option<i64>,
     pub correction: String,
+}
+
+impl Event {
+    pub fn discovery(&self) -> String {
+        let when = match self.found_at {
+            Some(t) if t >= self.at => crate::model::local(t),
+            Some(t) => format!(
+                "{}（日志时间晚于采集时间，请核对时钟）",
+                crate::model::local(t)
+            ),
+            None => "旧记录未保存日志读取时间".into(),
+        };
+        format!("发现于运行 #{}  {when}", self.run)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -269,7 +283,7 @@ pub fn events(
     limit: usize,
 ) -> Result<Vec<Event>> {
     page(offset, limit)?;
-    let mut stmt=db.prepare("SELECT e.id,e.at,e.run,r.at,e.source,e.event_key,e.kind,e.summary,e.hint,
+    let mut stmt=db.prepare("SELECT e.id,e.at,e.run,r.log_at,e.source,e.event_key,e.kind,e.summary,e.hint,
         e.serial,e.disk,e.original_disk,e.corrected_run,e.correction FROM events e JOIN runs r ON r.id=e.run
         WHERE ?1 IS NULL OR e.disk=?1 OR e.original_disk=?1
         ORDER BY e.at DESC,e.id DESC LIMIT ?2 OFFSET ?3")?;
@@ -323,42 +337,48 @@ pub fn overview(db: &Connection) -> Result<Overview> {
             pending,
             ..Default::default()
         };
-        {
-            let mut slots=tx.prepare("SELECT present,retry_at,last_snapshot FROM slots WHERE last_snapshot IS NOT NULL ORDER BY path,kind")?;
-            let mut rows = slots.query([])?;
-            while let Some(r) = rows.next()? {
-                view.slots.push(Slot {
-                    present: r.get(0)?,
-                    retry_at: r.get(1)?,
-                    snapshot: snapshot(tx, r.get(2)?)?,
-                });
+        // Show newly missing paths once. Older removals remain in history and
+        // the known disk list, without rendering one warning for every old slot.
+        let mut present_ids = std::collections::HashSet::new();
+        let mut slots = tx.prepare(
+            "SELECT present,retry_at,last_snapshot FROM slots WHERE last_snapshot IS NOT NULL
+             AND (present OR last_snapshot IN (SELECT id FROM snapshots WHERE run=?))
+             ORDER BY path,kind",
+        )?;
+        let mut rows = slots.query([view.last.as_ref().map(|r| r.id)])?;
+        let mut by_id = tx.prepare(&format!("{SNAP} WHERE s.id=?"))?;
+        while let Some(r) = rows.next()? {
+            let present = r.get(0)?;
+            let snapshot = by_id.query_row([r.get::<_, i64>(2)?], snapshot_row)?;
+            if present && let Some(id) = snapshot.disk {
+                present_ids.insert(id);
             }
+            view.slots.push(Slot {
+                present,
+                retry_at: r.get(1)?,
+                snapshot,
+            });
         }
+        let mut newest =
+            tx.prepare(&format!("{SNAP} WHERE s.disk=? ORDER BY s.id DESC LIMIT 1"))?;
+        let mut valid_reading = tx.prepare(&format!(
+            "{SNAP} WHERE s.disk=? AND s.valid ORDER BY s.id DESC LIMIT 1"
+        ))?;
+        let mut message =
+            tx.prepare("SELECT body FROM notifications WHERE disk=? ORDER BY id DESC LIMIT 1")?;
         for disk in db::disks(tx)? {
-            let present = view
-                .slots
-                .iter()
-                .any(|s| s.present && s.snapshot.disk == Some(disk.id));
-            let Some(latest) = history(tx, Some(disk.id), 0, 1)?.pop() else {
+            let present = present_ids.contains(&disk.id);
+            let Some(latest) = newest.query_row([disk.id], snapshot_row).optional()? else {
                 continue;
             };
             let valid = if latest.valid {
                 Some(latest.clone())
             } else {
-                tx.query_row(
-                    &format!("{SNAP} WHERE s.disk=? AND s.valid ORDER BY s.id DESC LIMIT 1"),
-                    [disk.id],
-                    snapshot_row,
-                )
-                .optional()?
+                valid_reading
+                    .query_row([disk.id], snapshot_row)
+                    .optional()?
             };
-            let alert = tx
-                .query_row(
-                    "SELECT body FROM notifications WHERE disk=? ORDER BY id DESC LIMIT 1",
-                    [disk.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let alert = message.query_row([disk.id], |r| r.get(0)).optional()?;
             view.disks.push(DiskView {
                 disk,
                 present,

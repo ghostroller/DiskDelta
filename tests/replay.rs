@@ -417,7 +417,7 @@ fn enumerated_but_missing_device_respects_retry_deadline() {
     assert!(l.tick(0, "timer", vec![ghost.clone()]).contains("未发现"));
     l.tick(1800, "timer", vec![ghost.clone()]);
     assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 1);
-    l.tick(3600, "timer", vec![ghost]);
+    assert!(l.tick(3600, "timer", vec![ghost]).is_empty());
     assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 2);
     l.tick(3700, "timer", vec![]);
     l.tick(3800, "timer", vec![drive("gone", "A", 0)]);
@@ -545,17 +545,24 @@ fn io_watch_requires_available_logs_and_a_clean_streak() {
 #[test]
 fn ambiguous_serial_and_disconnect_do_not_reassign_events() {
     let l = Lab::new();
-    l.check(100, vec![drive("a", "A", 0)]);
+    // Only a separately verified hardware ID can re-establish the original
+    // disk once the serial tuple is known to be ambiguous.
+    let mut a = drive("a", "A", 0);
+    a["raw"]["wwn"] = json!({"naa":5,"oui":123,"id":99});
+    l.check(100, vec![a.clone()]);
     let mut e = event("duplicate", 120, "io", "a");
     e["serial"] = json!("A");
     l.input(
-        json!({"at":200,"devices":[drive("a","A",0),drive("b","A",0)],"events":[e]}),
+        json!({"at":200,"devices":[a.clone(),drive("b","A",0)],"events":[e]}),
         &[],
     );
     assert_eq!(l.query::<i64>("SELECT count(disk) FROM events"), 0);
-    l.check(300, vec![drive("a", "A", 0)]);
-    l.input(json!({"at":400,"devices":[drive("a","A",0)],"events":[event("removed",350,"disconnect","a")]}),&[]);
-    l.input(json!({"at":500,"devices":[drive("a","A",0)],"events":[event("unclear",360,"io","a"),event("new",450,"io","a")]}),&[]);
+    l.check(300, vec![a.clone()]);
+    l.input(
+        json!({"at":400,"devices":[a.clone()],"events":[event("removed",350,"disconnect","a")]}),
+        &[],
+    );
+    l.input(json!({"at":500,"devices":[a.clone()],"events":[event("unclear",360,"io","a"),event("new",450,"io","a")]}),&[]);
     assert_eq!(l.query::<i64>("SELECT count(disk) FROM events"), 1);
     assert_eq!(
         l.query::<String>("SELECT event_key FROM events WHERE disk=1"),
@@ -575,9 +582,40 @@ fn clock_correction_does_not_reissue_the_same_warning_or_hide_a_changed_one() {
     assert!(l.check(80000, vec![n]).contains("介质只读"));
     assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 3);
     assert_eq!(
-        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v3'"),
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v4'"),
         4
     );
+}
+
+#[test]
+fn duplicate_identity_does_not_become_unique_on_a_timer_or_unplug() {
+    let l = Lab::new();
+    let a = drive("a", "CLONE", 0);
+    let mut b = drive("b", "CLONE", 60);
+    b["raw"]["temperature"] = json!({"current":65,"op_limit_max":60});
+    l.check(0, vec![a.clone()]);
+    let devices = vec![a, b.clone()];
+    l.check(60, devices.clone());
+    let out = l.input(
+        json!({"at":1860,"devices":devices}),
+        &["--trigger", "timer"],
+    );
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE run=3"),
+        1
+    );
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM snapshots"), 1);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("新增介质错误"));
+    l.check(1900, vec![b.clone()]);
+    let mut e = event("serial", 1901, "io", "b");
+    e["serial"] = json!("CLONE");
+    l.input(
+        json!({"at":1910,"devices":[b],"events":[e]}),
+        &["--trigger", "timer"],
+    );
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM events"), 0);
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM snapshots"), 1);
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 0);
 }
 
 #[test]
@@ -591,6 +629,8 @@ fn pending_alert_cooldown_is_limited_to_one_occupant() {
     l.check(60, vec![]);
     let new = l.check(120, vec![d.clone()]);
     assert!(new.contains("温度") && new.contains("待确认"), "{new}");
+    let sleep = json!({"path":"a","kind":"nvme","raw":{"power_mode":"STANDBY"},"exit":3});
+    assert!(l.check(150, vec![sleep]).is_empty());
     d["raw"]["model_name"] = json!("replacement");
     let changed = l.check(180, vec![d.clone()]);
     assert!(

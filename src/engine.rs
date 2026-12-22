@@ -36,8 +36,7 @@ pub fn check(
         }
         Err(e) => (vec![], format!("{e:#}")),
     };
-    // A long or timed-out SMART read may span new log records. Use the
-    // log reader's window, not the older start time, for event attribution.
+    // Discovery time and the last proof of a path's identity are different.
     let logs = events::read(db, clock(), replay)?;
     let log_at = clock();
     let mut paths = if replay.is_none() {
@@ -47,8 +46,8 @@ pub fn check(
     };
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO runs(at,trigger,scan,problem,scan_stderr,scan_exit,scan_timeout) VALUES(?,?,?,?,?,?,?)",
-        params![now, trigger, out.map_or("",|o|o.stdout.as_str()), problem, out.map_or("",|o|o.stderr.as_str()), out.map(|o|o.exit),out.is_some_and(|o|o.timeout)],
+        "INSERT INTO runs(at,trigger,scan,problem,scan_stderr,scan_exit,scan_timeout,log_at) VALUES(?,?,?,?,?,?,?,?)",
+        params![now, trigger, out.map_or("",|o|o.stdout.as_str()), problem, out.map_or("",|o|o.stderr.as_str()), out.map(|o|o.exit),out.is_some_and(|o|o.timeout),log_at],
     )?;
     let run = tx.last_insert_rowid();
     if alerts::changed(&tx, "host", "scan", &problem, now, cfg)? {
@@ -65,9 +64,14 @@ pub fn check(
     let ids = db::identify(&tx, &keys)?;
     let mut ambiguous = std::collections::HashSet::new();
     for (c, &disk) in captures.iter().zip(&ids) {
-        if let Some(id) = disk {
-            paths.push((events::path(c), id));
-        } else if let Some(serial) = c.reading.identity.serial.as_deref() {
+        paths.push(events::Observation {
+            hint: events::path(c),
+            disk,
+            at: c.at,
+        });
+        if disk.is_none()
+            && let Some(serial) = c.reading.identity.serial.as_deref()
+        {
             ambiguous.insert(serial);
         }
     }
@@ -237,11 +241,7 @@ fn save(
         "INSERT INTO slots(path,kind,present,last_disk,retry_at,last_snapshot,event_path,verified_since) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(path,kind) DO UPDATE SET present=excluded.present,last_disk=excluded.last_disk,
         retry_at=excluded.retry_at,last_snapshot=excluded.last_snapshot,event_path=excluded.event_path,
-        verified_since=CASE WHEN slots.present AND slots.last_disk=excluded.last_disk
-          AND slots.event_path=excluded.event_path AND slots.verified_since <= excluded.verified_since
-          AND NOT EXISTS(SELECT 1 FROM events WHERE hint=slots.event_path AND kind='Disconnect'
-            AND at BETWEEN slots.verified_since AND excluded.verified_since)
-          THEN slots.verified_since ELSE excluded.verified_since END",
+        verified_since=excluded.verified_since",
         params![d.path,d.kind,present,disk,retry,id,events::path(c),disk.map(|_|c.at)],
     )?;
     Ok(())

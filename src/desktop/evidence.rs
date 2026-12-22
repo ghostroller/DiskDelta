@@ -236,12 +236,11 @@ pub fn events(ui: &mut Ui, p: &Page, f: &mut Filter) {
             });
             ui.label(&e.summary);
             ui.label(muted(format!(
-                "{}    {}    {}    运行 #{} 发现于 {}",
+                "{}    {}    {}    {}",
                 e.source,
                 e.hint.as_deref().unwrap_or(""),
                 e.serial.as_deref().unwrap_or(""),
-                e.run,
-                local(e.found_at)
+                e.discovery()
             )))
             .on_hover_text(&e.key);
             if !e.correction.is_empty() {

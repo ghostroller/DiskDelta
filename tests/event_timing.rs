@@ -135,3 +135,252 @@ fn disconnect_outside_the_verification_interval_keeps_prior_evidence() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn late_detach_in_an_earlier_interval_never_masks_a_later_pair() -> Result<()> {
+    for page in 0..3 {
+        let mut db = db::open(":memory:".as_ref())?;
+        check(&mut db, 100, vec![], 0)?;
+        let mut batches = [
+            vec![],
+            vec![error("boundary", 200), error("a", 210), error("b", 225)],
+            vec![],
+        ];
+        batches[page].push(disconnect(130));
+        for (at, batch) in [200, 300, 400].into_iter().zip(batches) {
+            check(&mut db, at, batch, 0)?;
+        }
+        assert_eq!(watch(&db)?, (true, true));
+        assert_eq!(notification_count(&db)?, 1);
+        assert_eq!(
+            db.query_row("SELECT count(disk) FROM events", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM events WHERE disk=1 AND path_from=200 AND path_to=300",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_cached_identity_breaks_the_interval_without_smart() -> Result<()> {
+    use diskdelta::events::{self, Observation};
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    db.execute(
+        "INSERT INTO runs(at,trigger,scan,problem,log_at) VALUES(150,'timer','','',150)",
+        [],
+    )?;
+    let mismatch = Observation {
+        hint: "a".into(),
+        disk: None,
+        at: 150,
+    };
+    events::ingest(
+        &db,
+        2,
+        150,
+        Default::default(),
+        &[mismatch],
+        &Default::default(),
+        &Config::default(),
+    )?;
+    check(&mut db, 200, vec![error("a", 130), error("b", 170)], 0)?;
+    assert_eq!(watch(&db)?, (false, false));
+    assert_eq!(
+        db.query_row("SELECT count(disk) FROM events", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    check(&mut db, 300, vec![error("c", 210), error("d", 225)], 0)?;
+    assert_eq!(watch(&db)?, (true, true));
+    Ok(())
+}
+
+#[test]
+fn log_reader_time_cannot_extend_a_disks_own_observation() -> Result<()> {
+    use diskdelta::events::{self, Observation};
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    // The first disk completed at 200. Another drive kept the run busy until 300.
+    db.execute(
+        "INSERT INTO runs(at,trigger,scan,problem,log_at) VALUES(200,'manual','','',300)",
+        [],
+    )?;
+    let batch = serde_json::from_value(json!({"events":[error("late",210),error("later",225)]}))?;
+    let confirmation = Observation {
+        hint: "a".into(),
+        disk: Some(1),
+        at: 200,
+    };
+    let result = events::ingest(
+        &db,
+        2,
+        300,
+        batch,
+        &[confirmation],
+        &Default::default(),
+        &Config::default(),
+    )?;
+    assert!(result.affected.is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(disk) FROM events", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    check(&mut db, 400, vec![], 0)?;
+    assert_eq!(watch(&db)?, (true, true));
+    assert_eq!(db.query_row(
+        "SELECT count(*) FROM events WHERE disk=1 AND path_from=200 AND path_to=400 AND run=2 AND assigned_run=3",
+        [], |r| r.get::<_,i64>(0))?,2);
+    Ok(())
+}
+
+#[test]
+fn delayed_events_use_verified_history_even_after_a_swap_or_an_idle_tick() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    check(&mut db, 200, vec![], 0)?;
+    let mut replay: Replay = serde_json::from_value(json!({
+        "at":300,"devices":[{"path":"a","kind":"nvme","raw":{"model_name":"M","serial_number":"B",
+        "user_capacity":{"bytes":1024},"smart_status":{"passed":true},
+        "nvme_smart_health_information_log":{"critical_warning":0,"media_errors":0}}}]
+    }))?;
+    engine::check(&mut db, &Config::default(), "manual", Some(&replay))?;
+    replay.at = 400;
+    replay.logs = serde_json::from_value(
+        json!({"events":[error("a",130),error("b",150),error("unknown",240)]}),
+    )?;
+    engine::check(&mut db, &Config::default(), "timer", Some(&replay))?;
+    replay.at = 500;
+    replay.logs = Default::default();
+    engine::check(&mut db, &Config::default(), "timer", Some(&replay))?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM snapshots", [], |r| r.get::<_, i64>(0))?,
+        3
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM event_intervals", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM events WHERE disk=1", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE disk IS NULL AND at=240",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(notification_count(&db)?, 1);
+    Ok(())
+}
+
+#[test]
+fn rollback_never_reuses_an_older_path_owner() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    check(&mut db, 300, vec![], 0)?;
+    check(&mut db, 200, vec![], 0)?;
+    check(
+        &mut db,
+        400,
+        vec![error("a", 230), error("b", 250), error("ok", 350)],
+        0,
+    )?;
+    assert_eq!(
+        db.query_row("SELECT count(disk) FROM events", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT at FROM events WHERE disk IS NOT NULL", [], |r| r
+            .get::<_, i64>(0))?,
+        350
+    );
+    assert_eq!(notification_count(&db)?, 0);
+    Ok(())
+}
+
+#[test]
+fn v5_and_v6_watch_fields_are_not_evidence_of_a_smart_fault() -> Result<()> {
+    for (version, corrected) in [(5, false), (6, false), (6, true)] {
+        for media in [0, 1] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("replay.sqlite");
+            let legacy = Connection::open(&path)?;
+            for sql in [
+                include_str!("../src/001.sql"),
+                include_str!("../src/002.sql"),
+                include_str!("../src/003.sql"),
+                include_str!("../src/004.sql"),
+                include_str!("../src/005.sql"),
+            ] {
+                legacy.execute_batch(sql)?;
+            }
+            legacy.execute_batch("
+                INSERT INTO runs VALUES(1,100,'manual','','',''),(2,200,'manual','','','');
+                INSERT INTO disks VALUES(1,'{\"serial\":\"A\",\"model\":\"M\",\"capacity\":1024}',2000,1,0,'{\"media_errors\":\"count\"}',1);
+                INSERT INTO slots VALUES('a','nvme',1,1,NULL,NULL,'a',100);
+                INSERT INTO events(source,event_key,at,kind,hint,summary,disk,run)
+                    VALUES('test','a',120,'Timeout','a','timeout',1,2),('test','b',140,'Timeout','a','timeout',1,2);")?;
+            for (run, errors) in [(1, 0), (2, media)] {
+                let reading = json!({"identity":{"serial":"A","model":"M","capacity":1024},
+                    "state":"Read","detail":"","warnings":[],"metrics":{"media_errors":{"unit":"count","value":errors}}});
+                legacy.execute("INSERT INTO snapshots VALUES(?1,?1,1,?1*100,'a','nvme','original','',0,?2,1,'v2','historic')",
+                    rusqlite::params![run,reading.to_string()])?;
+            }
+            legacy.execute("UPDATE slots SET last_snapshot=2", [])?;
+            if version == 6 {
+                legacy.execute_batch(include_str!("../src/006.sql"))?;
+            }
+            if corrected {
+                std::fs::write(dir.path().join("config.toml"), "normal_minutes = 120")?;
+                legacy.execute_batch("
+                    INSERT INTO runs(id,at,trigger,scan,problem) VALUES(3,250,'timer','','');
+                    UPDATE events SET original_disk=disk,disk=NULL,corrected_run=3,correction='prior correction';
+                    UPDATE disks SET watch_io=0;")?;
+            }
+            drop(legacy);
+            let mut current = db::open(&path)?;
+            if corrected {
+                assert_eq!(
+                    current.query_row("SELECT due FROM disks", [], |r| r.get::<_, i64>(0))?,
+                    if media == 0 { 200 + 120 * 60 } else { 2000 }
+                );
+            } else {
+                check(&mut current, 300, vec![disconnect(135)], media)?;
+            }
+            assert_eq!(watch(&current)?, (media != 0, false));
+            assert_eq!(
+                current.query_row(
+                    "SELECT count(*) FROM events WHERE original_disk=1",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                2
+            );
+            assert_eq!(
+                current.query_row(
+                    "SELECT count(*) FROM snapshots WHERE rule='v2' AND raw='original'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                2
+            );
+            assert_eq!(
+                current.query_row("SELECT count(log_at) FROM runs", [], |r| r.get::<_, i64>(0))?,
+                i64::from(!corrected)
+            );
+        }
+    }
+    Ok(())
+}
