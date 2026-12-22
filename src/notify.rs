@@ -190,8 +190,8 @@ mod tests {
 
     #[test]
     fn long_diagnostics_keep_the_advice_and_do_not_break_argv() {
-        let text = summary(&format!("盘\0甲{}请备份", "故障".repeat(5000)));
-        assert!(text.starts_with("盘 甲") && text.ends_with("请备份"));
+        let text = summary(&format!("盘 123  盘\0甲{}请备份", "故障".repeat(5000)));
+        assert!(text.starts_with("盘 123  盘 甲") && text.ends_with("请备份"));
         assert!(text.chars().count() < 600);
     }
 

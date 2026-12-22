@@ -614,3 +614,78 @@ fn abnormal_view_includes_an_intervening_reset_even_if_endpoints_match() -> Resu
     assert!(diff(3, 4, false, true)?.rows.is_empty());
     Ok(())
 }
+
+#[test]
+fn notifications_distinguish_duplicate_labels_after_a_path_swap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (at, paths, bits) in [(100, ["a", "b"], 8), (200, ["b", "a"], 12)] {
+        let mut input = sample();
+        input["at"] = json!(at);
+        let devices: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let mut device = input["devices"][0].clone();
+                device["path"] = json!(path);
+                device["raw"]["wwn"] = json!({"naa":5,"oui":123,"id":i+10});
+                device["raw"]["nvme_smart_health_information_log"]["critical_warning"] =
+                    json!(bits);
+                device["exit"] = json!(4);
+                device
+            })
+            .collect();
+        input["devices"] = json!(devices);
+        fixture(dir.path(), input, true);
+    }
+    let db = query::open(dir.path(), true)?;
+    let mut rows = db.prepare("SELECT disk,body FROM notifications ORDER BY id")?;
+    let notices = rows
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(notices.len(), 6);
+    for (disk, body) in notices {
+        assert!(body.starts_with(&format!("盘 {disk}  ")), "{body}");
+        assert!(body.contains("DEMO-A"));
+    }
+    Ok(())
+}
+
+#[test]
+fn event_and_correction_keep_the_disk_id_but_unknown_paths_do_not_claim_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let event = |kind: &str, at| json!({"source":"test","kind":kind,"at":at,"key":format!("e{at}"),"hint":"/dev/example","summary":kind});
+    for (at, events) in [
+        (100, vec![]),
+        (200, vec![event("timeout", 120), event("timeout", 150)]),
+        (300, vec![event("disconnect", 135)]),
+    ] {
+        let mut input = sample();
+        input["at"] = json!(at);
+        input["events"] = json!(events);
+        fixture(dir.path(), input, true);
+    }
+    fixture(
+        dir.path(),
+        json!({"at":400,"devices":[{"path":"unknown","kind":"nvme","exit":3,"stderr":"permission denied","raw":{}}]}),
+        true,
+    );
+    let db = query::open(dir.path(), true)?;
+    let mut stmt = db.prepare("SELECT body FROM notifications ORDER BY id")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows[0].starts_with("盘 1  ") && rows[0].contains("超时"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].starts_with("盘 1  ") && rows[1].contains("更正"),
+        "{rows:?}"
+    );
+    assert!(
+        !rows[2].starts_with("盘 ") && rows[2].contains("unknown") && rows[2].contains("待确认"),
+        "{rows:?}"
+    );
+    Ok(())
+}

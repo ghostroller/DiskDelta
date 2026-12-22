@@ -94,6 +94,8 @@ pub fn enqueue(
     snapshot: Option<i64>,
     body: &str,
 ) -> Result<()> {
+    let labelled = disk.map(|id| format!("盘 {id}  {body}"));
+    let body = labelled.as_deref().unwrap_or(body);
     db.execute(
         "INSERT INTO notifications(at,disk,snapshot,body) VALUES(?,?,?,?)",
         params![at, disk, snapshot, body],
