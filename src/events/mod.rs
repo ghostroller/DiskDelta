@@ -335,42 +335,71 @@ pub fn observe(db: &Connection, now: i64, watch_due: i64, mut evidence: Evidence
 }
 
 pub fn list(db: &Connection, disk: Option<i64>) -> Result<()> {
-    let mut stmt = db.prepare(
-        "SELECT e.at,e.source,e.event_key,e.kind,e.hint,e.disk,e.summary,e.run,e.correction
-        FROM events e WHERE ?1 IS NULL OR e.disk=?1 ORDER BY e.at DESC,e.id DESC",
-    )?;
-    let mut rows = stmt.query([disk])?;
-    while let Some(r) = rows.next()? {
-        let target = r
-            .get::<_, Option<i64>>(5)?
-            .map(|n| format!("盘 {n}"))
-            .unwrap_or_else(|| "主机/控制器，未归盘".into());
-        let kind: String = r.get(3)?;
-        let advice = match kind.as_str() {
-            "Timeout" | "Reset" => "  建议检查链路、供电或控制器",
-            _ => "",
-        };
-        println!(
-            "{}  {}  {}  {}  {}  {}  运行 #{}  {}{advice}",
-            local(r.get(0)?),
-            target,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            kind,
-            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            r.get::<_, i64>(7)?,
-            r.get::<_, String>(6)?
-        );
-        let correction: String = r.get(8)?;
-        if !correction.is_empty() {
-            println!("  {correction}");
+    list_to(db, disk, &mut std::io::stdout().lock())
+}
+
+fn list_to(db: &Connection, disk: Option<i64>, out: &mut impl std::io::Write) -> Result<()> {
+    const PAGE: usize = 128;
+    for offset in (0..).step_by(PAGE) {
+        let events = crate::query::events(db, disk, offset, PAGE)?;
+        for e in &events {
+            let target = e
+                .disk
+                .map(|n| format!("盘 {n}"))
+                .unwrap_or_else(|| "主机/控制器，未归盘".into());
+            let advice = match e.kind.as_str() {
+                "Timeout" | "Reset" => "  建议检查链路、供电或控制器",
+                _ => "",
+            };
+            writeln!(
+                out,
+                "{}  事件 #{}  {target}  {}  {}  {}  {}  {}  发现于运行 #{}  {}  {}{advice}",
+                local(e.at),
+                e.id,
+                e.source,
+                e.key,
+                e.kind,
+                e.hint.as_deref().unwrap_or_default(),
+                e.serial.as_deref().unwrap_or_default(),
+                e.run,
+                local(e.found_at),
+                e.summary
+            )?;
+            if !e.correction.is_empty() {
+                writeln!(out, "  {}", e.correction)?;
+            }
+        }
+        if events.len() < PAGE {
+            break;
         }
     }
-    let mut gaps = db.prepare("SELECT at,log_gap FROM runs WHERE log_gap!='' ORDER BY id DESC")?;
-    let mut rows = gaps.query([])?;
-    while let Some(r) = rows.next()? {
-        println!("{}  {}", local(r.get(0)?), r.get::<_, String>(1)?);
+    for offset in (0..).step_by(PAGE) {
+        let gaps = crate::query::gaps(db, offset, PAGE)?;
+        for r in &gaps {
+            writeln!(out, "{}  运行 #{}  {}", local(r.at), r.id, r.log_gap)?;
+        }
+        if gaps.len() < PAGE {
+            break;
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn cli_paginates_corrected_events_and_distinguishes_discovery_times() -> Result<()> {
+    let db = crate::db::open(":memory:".as_ref())?;
+    db.execute_batch("
+        INSERT INTO disks(id,identity,due) VALUES(1,'{}',0);
+        INSERT INTO runs(id,at,trigger,scan,problem,log_gap) VALUES(1,100,'manual','','','缺口');
+        WITH RECURSIVE nums(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM nums WHERE x<129)
+        INSERT INTO events(at,source,event_key,kind,summary,run,original_disk,corrected_run,correction)
+           SELECT 1,'kernel',x,'Io','old',1,1,1,'更正记录' FROM nums;")?;
+    let mut buf = Vec::new();
+    list_to(&db, Some(1), &mut buf)?;
+    let output = String::from_utf8(buf)?;
+    assert_eq!(output.matches("更正记录").count(), 129);
+    assert!(output.contains(&local(1)) && output.contains(&local(100)));
+    assert!(output.contains("主机/控制器，未归盘") && output.contains("缺口"));
     Ok(())
 }
 
