@@ -112,6 +112,7 @@ pub struct Difference {
     pub new: String,
     pub delta: String,
     pub reason: String,
+    abnormal: bool,
 }
 
 impl std::fmt::Display for Difference {
@@ -154,7 +155,6 @@ fn differences(
     old: &Metrics,
     new: &Metrics,
     changed_only: bool,
-    abnormal_only: bool,
     chronological: bool,
 ) -> Vec<Difference> {
     let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
@@ -183,9 +183,6 @@ fn differences(
             _ if !chronological => "非正序，仅显示差值，不判断趋势".into(),
             _ => why,
         };
-        if abnormal_only && !abnormal && !old_abnormal {
-            continue;
-        }
         let delta = comparable
             .filter(|_| !key.starts_with("ata_raw_"))
             .and_then(|(x, y)| y.value.checked_sub(x.value))
@@ -197,6 +194,7 @@ fn differences(
             new: value(b),
             delta,
             reason,
+            abnormal: abnormal || old_abnormal,
         });
     }
     rows
@@ -250,6 +248,7 @@ fn check_continuity(
                     return true;
                 }
             };
+            row.abnormal |= crate::analysis::cumulative(&row.key);
             row.reason = if gap
                 && a.reading.metrics[&row.key].value < b.reading.metrics[&row.key].value
                 && let Some(note) = crate::analysis::interrupted_growth(&row.key, reason)
@@ -292,10 +291,12 @@ pub fn compare(
                 &unknown
             },
             changed_only,
-            abnormal_only,
             a.at < b.at && a.id < b.id,
         );
         check_continuity(tx, &a, &b, &mut rows)?;
+        if abnormal_only {
+            rows.retain(|row| row.abnormal);
+        }
         Ok(Comparison {
             show_warnings: !changed_only || a.reading.warnings != b.reading.warnings,
             from: a,
@@ -394,8 +395,8 @@ mod tests {
             ("data_units_written".into(), metric(1, "512000 B")),
             ("media_errors".into(), metric(4, "count")),
         ]);
-        assert_eq!(differences(&old, &new, false, false, true).len(), 5);
-        let changed = differences(&old, &new, true, false, true);
+        assert_eq!(differences(&old, &new, false, true).len(), 5);
+        let changed = differences(&old, &new, true, true);
         assert_eq!(changed.len(), 4);
         assert!(changed[0].to_string().contains("B → 512000 B\t1\t1\t未知"));
         assert!(
@@ -405,7 +406,10 @@ mod tests {
         );
         assert!(changed[2].to_string().contains("未知\t20\t未知"));
         assert!(changed[3].to_string().contains("25\t未知\t未知"));
-        let abnormal = differences(&old, &new, false, true, true);
+        let abnormal: Vec<_> = differences(&old, &new, false, true)
+            .into_iter()
+            .filter(|r| r.abnormal)
+            .collect();
         assert!(
             abnormal
                 .iter()

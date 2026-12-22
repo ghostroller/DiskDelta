@@ -571,3 +571,46 @@ fn many_disks_and_old_paths_keep_recent_removals_and_history_accessible() -> Res
     assert_eq!(query::history(&db, None, 9975, 25)?.len(), 25);
     Ok(())
 }
+
+#[test]
+fn abnormal_view_includes_an_intervening_reset_even_if_endpoints_match() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (at, n) in [(100, 0), (200, 27), (300, 0), (400, 0)] {
+        let mut input = sample();
+        input["at"] = json!(at);
+        let m = &mut input["devices"][0]["raw"]["nvme_smart_health_information_log"];
+        m["media_errors"] = json!(n);
+        m["unsafe_shutdowns"] = json!(n);
+        fixture(dir.path(), input, true);
+    }
+    let db = query::open(dir.path(), true)?;
+    let diff =
+        |a, b, changed, abnormal| query::compare(&db, 1, Some(a), Some(b), changed, abnormal);
+    let all = diff(1, 3, false, false)?;
+    let expected = all.rows.iter().find(|r| r.key == "media_errors").unwrap();
+    assert_eq!(expected.delta, "+0");
+    assert!(expected.reason.contains("重置"));
+    let bad = diff(1, 3, false, true)?;
+    assert_eq!(bad.rows.len(), 1);
+    assert_eq!(bad.rows[0].to_string(), expected.to_string());
+    assert!(
+        text(
+            dir.path(),
+            &[
+                "diff",
+                "--disk",
+                "1",
+                "--from",
+                "1",
+                "--to",
+                "3",
+                "--abnormal-only"
+            ]
+        )
+        .contains(&expected.to_string())
+    );
+    assert!(diff(1, 3, true, false)?.rows.is_empty());
+    assert!(diff(3, 1, false, true)?.rows.is_empty());
+    assert!(diff(3, 4, false, true)?.rows.is_empty());
+    Ok(())
+}
