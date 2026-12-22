@@ -6,3 +6,4 @@
 diskdelta.lock
 replay.lock
 /config.toml
+/dist/

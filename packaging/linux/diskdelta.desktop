@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DiskDelta
+Comment=Review local disk health changes and storage events
+Comment[zh_CN]=查看本机硬盘健康变化和存储异常
+Exec=/usr/bin/diskdelta-gui
+TryExec=/usr/bin/diskdelta-gui
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Monitor;

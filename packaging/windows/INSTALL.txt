@@ -1,0 +1,31 @@
+﻿DiskDelta · Windows x64
+
+首次使用
+
+1. 从 https://www.smartmontools.org/ 安装支持 JSON 的 smartmontools。
+   默认查找 C:\Program Files\smartmontools\bin\smartctl.exe。
+2. 从开始菜单打开 DiskDelta，或双击解压目录中的 diskdelta-gui.exe。
+   请将它与同版本的 diskdelta.exe 放在同一目录。
+3. 在“计划与诊断”检查依赖，在“硬盘总览”点击“立即检查”。
+   读取硬盘可能需要管理员权限。安装程序不会开始采集或注册任务。
+
+自动检查（可选）
+
+仅在程序、smartctl、数据目录均由管理员控制时启用系统计划。
+使用安装版时，在管理员 PowerShell 中运行以下命令。
+
+    $exe = Join-Path $env:ProgramFiles 'DiskDelta\diskdelta.exe'
+    & $exe doctor
+    & $exe schedule install
+    & $exe schedule status
+
+升级与卸载
+
+升级前请退出窗口、等待检查结束并备份数据。安装版可直接运行新安装包。
+默认数据目录为 %ProgramData%\DiskDelta。需要定制时，把 config.example.toml
+复制到该目录并命名为 config.toml。请保留已有配置。
+
+已启用计划的用户，删除或移动程序前请在原目录打开管理员 PowerShell，
+运行 .\diskdelta.exe schedule uninstall。若指定过数据目录，请使用相同的
+--data-dir 参数。然后在 Windows“已安装的应用”中卸载，或删除便携版
+程序文件。卸载程序保留数据和配置。
