@@ -311,3 +311,57 @@ fn diagnostics_keep_unknown_queue_distinct_from_empty_without_writing() {
     assert_eq!(fs::read(file).unwrap(), before);
     assert!(!app.tasks.busy());
 }
+
+#[test]
+fn active_observation_survives_newer_messages_and_log_only_corrections() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fixtures(&dir);
+    fs::write(dir.path().join("config.toml"), "stable_checks = 5")?;
+    let mut db = db::open(&dir.path().join("replay.sqlite"))?;
+    let cfg = Config::read(dir.path())?;
+    let mut next: Replay = serde_json::from_str(include_str!("../../examples/check-3.json"))?;
+    next.at += 60;
+    next.logs = Default::default();
+    engine::check(&mut db, &cfg, "manual", Some(&next))?;
+    diskdelta::alerts::enqueue(&db, next.at, Some(1), None, "另一条提醒")?;
+    let ctx = Context::default();
+    let open = || {
+        let mut app = Desktop::new(&ctx, source(&dir));
+        wait(&mut app, &ctx);
+        frame(&mut app, &ctx, 1120., vec![])
+    };
+    let both = open();
+    for needle in [
+        "当前观察依据",
+        "SMART 异常",
+        "重复 I/O",
+        "稳定 1 / 5 次",
+        "需复核",
+        "介质错误",
+        "快照 #4",
+    ] {
+        assert!(both.contains(needle), "{needle} missing: {both}");
+    }
+    next.at += 60;
+    next.logs = serde_json::from_value(serde_json::json!({
+        "events":[{"source":"fixture","key":"late","kind":"disconnect",
+            "at":1767250700,"hint":"/dev/example","summary":"removed"}]
+    }))?;
+    engine::check(&mut db, &cfg, "timer", Some(&next))?;
+    let smart = open();
+    assert!(
+        smart.contains("SMART 异常") && !smart.contains("重复 I/O"),
+        "{smart}"
+    );
+    assert!(
+        smart.contains("快照 #4") && smart.contains("运行 #5"),
+        "{smart}"
+    );
+    db.execute("UPDATE disks SET watch_smart=0,watch_fields='{}'", [])?;
+    let legacy = open();
+    assert!(
+        legacy.contains("观察依据不完整") && !legacy.contains("SMART 异常"),
+        "{legacy}"
+    );
+    Ok(())
+}

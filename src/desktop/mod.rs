@@ -80,7 +80,12 @@ impl Desktop {
             // Settings stay usable even before the first database exists.
             // Read outside the SQLite transaction, on the same bounded worker.
             let page = load(&source, &filter).map_err(|e| format!("{e:#}"));
-            let config = (filter.tab == Tab::Settings).then(|| Config::read(&source.dir));
+            let needs_target = filter.tab == Tab::Overview
+                && page
+                    .as_ref()
+                    .is_ok_and(|p| p.home.disks.iter().any(|d| d.disk.watch));
+            let config =
+                (filter.tab == Tab::Settings || needs_target).then(|| Config::read(&source.dir));
             let result = ReadResult { page, config };
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
@@ -261,6 +266,10 @@ impl Desktop {
                             &mut self.filter,
                             &mut self.key,
                             &mut self.metrics,
+                            config
+                                .as_ref()
+                                .and_then(|c| c.as_ref().ok())
+                                .map(|c| c.stable_checks),
                         ),
                         Tab::History => evidence::history(ui, p, &mut self.filter),
                         Tab::Events => evidence::events(ui, p, &mut self.filter),

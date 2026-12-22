@@ -92,7 +92,42 @@ fn status(ui: &mut Ui, d: &DiskView) {
     }
 }
 
-pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &mut bool) {
+fn observation(ui: &mut Ui, d: &DiskView, target: Option<u32>) {
+    let cause = match (d.watch_smart, d.watch_io) {
+        (true, true) => "SMART 异常（介质指标增长或健康警告）、同盘重复 I/O",
+        (true, false) => "SMART 异常（介质指标增长或健康警告）",
+        (false, true) => "同盘重复 I/O",
+        (false, false) => "旧记录的观察依据不完整，请核对快照和系统事件",
+    };
+    let target = target.map_or_else(|| "未知".into(), |n| n.to_string());
+    ui.colored_label(
+        WARN,
+        format!(
+            "当前观察依据    {cause}    已连续稳定 {} / {target} 次",
+            d.disk.stable
+        ),
+    );
+    let mut conditions = String::from("解除条件    连续完整读取，无新增异常且警告已解除");
+    if d.watch_io {
+        conditions.push_str("，I/O 日志覆盖完整");
+    }
+    if !d.watch_fields.is_empty() {
+        let fields = d.watch_fields.keys().map(|k| metric(k)).collect::<Vec<_>>();
+        conditions.push_str(&format!("。需复核{}等字段，单位须一致", fields.join("、")));
+    } else if d.watch_smart {
+        conditions.push_str("。SMART 观察依据不完整，未记录具体复核字段");
+    }
+    ui.label(muted(conditions));
+}
+
+pub fn draw(
+    ui: &mut Ui,
+    d: &Page,
+    f: &mut Filter,
+    key: &mut String,
+    metrics: &mut bool,
+    target: Option<u32>,
+) {
     if let Some(r) = &d.home.last {
         for text in [&r.problem, &r.log_gap] {
             if !text.is_empty() {
@@ -275,7 +310,7 @@ pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &m
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.label(heading("判断依据", 16.));
+            ui.label(heading("采集时的判断依据", 16.));
             ui.label(muted(format!(
                 "快照 #{}    {}    {}",
                 s.id,
@@ -287,10 +322,7 @@ pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &m
             ui.label(reason_line(line)).on_hover_text(line);
         }
         if disk.disk.watch {
-            ui.colored_label(
-                WARN,
-                format!("观察期    已连续稳定 {} 次", disk.disk.stable),
-            );
+            observation(ui, disk, target);
         }
         if let Some(alert) = &disk.alert {
             ui.collapsing("最近提醒与建议", |ui| {

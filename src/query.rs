@@ -69,6 +69,11 @@ pub struct DiskView {
     pub present: bool,
     pub latest: Snapshot,
     pub valid: Option<Snapshot>,
+    /// Current observation, independent of the latest snapshot and notification.
+    pub watch_smart: bool,
+    pub watch_io: bool,
+    /// Required for clearance, not necessarily the metrics that triggered it.
+    pub watch_fields: std::collections::BTreeMap<String, String>,
     /// Most recent saved notification, including its original timestamp and advice.
     pub alert: Option<String>,
 }
@@ -366,6 +371,8 @@ pub fn overview(db: &Connection) -> Result<Overview> {
         ))?;
         let mut message =
             tx.prepare("SELECT body FROM notifications WHERE disk=? ORDER BY id DESC LIMIT 1")?;
+        let mut watch =
+            tx.prepare("SELECT watch_smart,watch_io,watch_fields FROM disks WHERE id=?")?;
         for disk in db::disks(tx)? {
             let present = present_ids.contains(&disk.id);
             let Some(latest) = newest.query_row([disk.id], snapshot_row).optional()? else {
@@ -379,11 +386,22 @@ pub fn overview(db: &Connection) -> Result<Overview> {
                     .optional()?
             };
             let alert = message.query_row([disk.id], |r| r.get(0)).optional()?;
+            let (watch_smart, watch_io, watch_fields) = if disk.watch {
+                let (smart, io, fields) = watch.query_row([disk.id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+                })?;
+                (smart, io, serde_json::from_str(&fields)?)
+            } else {
+                Default::default()
+            };
             view.disks.push(DiskView {
                 disk,
                 present,
                 latest,
                 valid,
+                watch_smart,
+                watch_io,
+                watch_fields,
                 alert,
             });
         }
