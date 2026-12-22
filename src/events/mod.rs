@@ -5,7 +5,6 @@ mod windows;
 use crate::{
     alerts,
     collect::{Capture, Replay},
-    config::Config,
     db,
     model::local,
 };
@@ -196,7 +195,7 @@ pub fn ingest(
 }
 
 // Repeated serial-identified errors can arrive before the next SMART check.
-pub fn observe(db: &Connection, cfg: &Config, now: i64, mut evidence: Evidence) -> Result<()> {
+pub fn observe(db: &Connection, now: i64, watch_due: i64, mut evidence: Evidence) -> Result<()> {
     for id in evidence.affected {
         let Some(text) = evidence.repeated.remove(&id) else {
             db.execute("UPDATE disks SET stable=0 WHERE id=? AND watch", [id])?;
@@ -204,7 +203,7 @@ pub fn observe(db: &Connection, cfg: &Config, now: i64, mut evidence: Evidence) 
         };
         db.execute(
             "UPDATE disks SET watch=1,watch_io=1,stable=0,due=min(due,?) WHERE id=?",
-            params![now + cfg.watch_minutes * 60, id],
+            params![watch_due, id],
         )?;
         let identity: String =
             db.query_row("SELECT identity FROM disks WHERE id=?", [id], |r| r.get(0))?;

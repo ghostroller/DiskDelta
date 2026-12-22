@@ -73,7 +73,7 @@ pub fn check(
     let mut issues = events::ingest(&tx, run, log_at, logs, &paths, &ambiguous)?;
     // Timer jobs use calendar minutes. Anchor the next deadline to the tick,
     // not the last disk's completion time or normal scheduler jitter.
-    let tick = if trigger == "timer" && replay.is_none() {
+    let tick = if trigger == "timer" {
         now - now.rem_euclid(60)
     } else {
         now
@@ -81,7 +81,7 @@ pub fn check(
     for (c, disk) in captures.iter().zip(ids) {
         save(&tx, cfg, c, disk, run, tick, &mut issues)?;
     }
-    events::observe(&tx, cfg, now, issues)?;
+    events::observe(&tx, now, tick + cfg.watch_minutes * 60, issues)?;
     tx.commit()?;
     scanned.map(|_| ())
 }

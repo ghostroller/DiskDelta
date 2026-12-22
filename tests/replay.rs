@@ -311,6 +311,27 @@ fn event_only_wake_shortens_cadence_but_never_runs_smart_early() {
 }
 
 #[test]
+fn late_timer_keeps_the_next_io_recheck_on_the_calendar_tick() {
+    let l = Lab::new();
+    let d = drive("a", "A", 0);
+    l.check(100, vec![d.clone()]);
+    let mut first = event("one", 800, "timeout", "a");
+    first["serial"] = json!("A");
+    let mut second = first.clone();
+    second["key"] = json!("two");
+    second["at"] = json!(1200);
+    l.input(
+        json!({"at":1804,"devices":[d],"events":[first,second]}),
+        &["--trigger", "timer"],
+    );
+    assert_eq!(l.query::<i64>("SELECT at FROM notifications"), 1804);
+    l.tick(3599, "timer", vec![d.clone()]);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 1);
+    l.tick(3600, "timer", vec![d]);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 2);
+}
+
+#[test]
 fn ambiguous_events_remain_unassigned_after_swap_or_unplug() {
     let l = Lab::new();
     l.check(0, vec![drive("a", "A", 0), drive("b", "B", 0)]);
