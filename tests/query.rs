@@ -1,0 +1,396 @@
+//! Offline-only checks shared by the CLI and desktop. Never invoke a real
+//! collector, scheduler or notification backend.
+use anyhow::Result;
+use diskdelta::{
+    db,
+    model::{Metric, Reading, State, local},
+    query::{self, Snapshot},
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+    time::Instant,
+};
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--offline")
+        .arg("--data-dir")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(dir: &Path, args: &[&str]) -> String {
+    let out = cli(dir, args);
+    assert!(
+        out.status.success(),
+        "{args:?}  {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn fixture(dir: &Path, input: Value, success: bool) {
+    let file = dir.join("input.json");
+    fs::write(&file, input.to_string()).unwrap();
+    let out = cli(dir, &["check", "--replay", file.to_str().unwrap()]);
+    assert_eq!(
+        out.status.success(),
+        success,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn sample() -> Value {
+    serde_json::from_str(include_str!("../examples/check-1.json")).unwrap()
+}
+
+#[test]
+fn missing_old_or_busy_databases_are_not_created_upgraded_or_replaced() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let missing = root.join("absent");
+    assert!(
+        query::open(&missing, false)
+            .unwrap_err()
+            .to_string()
+            .contains("暂无数据")
+    );
+    assert!(!missing.exists());
+    let file = root.join("diskdelta.sqlite");
+    let replay = root.join("replay.sqlite");
+    let old = Connection::open(&file)?;
+    old.pragma_update(None, "user_version", 5)?;
+    drop(old);
+    let original = fs::read(&file)?;
+    assert!(
+        query::open(root, false)
+            .unwrap_err()
+            .to_string()
+            .contains("版本不兼容")
+    );
+    assert_eq!(fs::read(&file)?, original);
+    assert!(query::open(root, true).is_err());
+    assert!(!replay.exists());
+    let writer = db::open(&replay)?;
+    let reader = query::open(root, true)?;
+    assert!(query::overview(&reader)?.last.is_none());
+    assert!(reader.execute("DELETE FROM runs", []).is_err());
+    writer.execute_batch("BEGIN EXCLUSIVE")?;
+    assert!(
+        query::open(root, true)
+            .unwrap_err()
+            .to_string()
+            .contains("数据库忙")
+    );
+    writer.execute_batch("ROLLBACK")?;
+    assert_eq!(fs::read(&file)?, original);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_database_returns_an_access_error() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("diskdelta.sqlite");
+    drop(db::open(&file)?);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+    // A privileged test user may retain read access despite Unix mode 000.
+    if fs::File::open(&file).is_err() {
+        let error = query::open(root.path(), false).unwrap_err();
+        assert!(format!("{error:#}").contains("权限不足"));
+    }
+    Ok(())
+}
+
+#[test]
+fn sample_views_and_cli_agree_without_writes_or_config_dependency() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for i in 1..=3 {
+        let path = format!("{}/examples/check-{i}.json", env!("CARGO_MANIFEST_DIR"));
+        text(root, &["check", "--replay", &path]);
+    }
+    let path = root.join("replay.sqlite");
+    fs::write(root.join("config.toml"), "not valid [toml")?;
+    let before = fs::read(&path)?;
+    let db = query::open(root, true)?;
+    let home = query::overview(&db)?;
+    assert_eq!(home.last.unwrap().id, 3);
+    assert!(home.pending > 0);
+    let d = &home.disks[0];
+    assert!(d.disk.watch && d.present && d.alert.as_deref().unwrap().contains("备份"));
+    assert_eq!(d.valid.as_ref().unwrap().id, d.latest.id);
+    let status = text(root, &["status"]);
+    assert!(status.contains(&d.disk.identity.label()) && status.contains(&local(d.disk.due)));
+    let history = query::history(&db, Some(1), 0, 10)?;
+    assert_eq!(history.len(), 3);
+    let output = text(root, &["history", "--disk", "1"]);
+    for s in &history {
+        assert!(
+            output.contains(&s.reason) && output.contains(&local(s.at)) && output.contains(&s.rule)
+        );
+    }
+    for note in ["0.5 次/小时", "2 次/小时", "增长加快"] {
+        assert!(history[0].reason.contains(note));
+    }
+    let trend = query::trend(&history, "media_errors");
+    assert_eq!(
+        trend.iter().map(|p| p.value).collect::<Vec<_>>(),
+        [Some(0), Some(3), Some(5)]
+    );
+    assert_eq!(
+        (trend[1].at - trend[0].at, trend[2].at - trend[1].at),
+        (21600, 3600)
+    );
+    assert!(trend.iter().all(|p| p.break_reason.is_none()));
+    assert_eq!(query::run_snapshots(&db, 3)?[0].id, 3);
+    for flag in ["", "--changed-only", "--abnormal-only"] {
+        let mut args = vec!["diff", "--disk", "1"];
+        if !flag.is_empty() {
+            args.push(flag)
+        }
+        let cli = text(root, &args);
+        let view = query::compare(
+            &db,
+            1,
+            None,
+            None,
+            flag == "--changed-only",
+            flag == "--abnormal-only",
+        )?;
+        assert_eq!((view.from.id, view.to.id), (2, 3));
+        assert!(view.rows.iter().all(|row| cli.contains(&row.to_string())));
+        assert!(
+            view.rows
+                .iter()
+                .any(|row| row.key == "media_errors" && row.delta == "+2")
+        );
+    }
+    let errors = query::events(&db, Some(1), 0, 25)?;
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.run == 3 && e.found_at > e.at && e.kind == "Timeout")
+    );
+    let host = query::events(&db, None, 0, 25)?;
+    assert!(host.iter().any(|e| e.kind == "Reset" && e.disk.is_none()));
+    assert_eq!(query::raw(&db, 3)?.stdout, text(root, &["raw", "3"]));
+    assert_eq!(fs::read(&path)?, before);
+    assert!(!root.join("diskdelta.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_evidence_remains_searchable_after_recovery_and_a_later_timeout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut unknown = sample();
+    unknown["devices"][0]["raw"]["serial_number"] = Value::Null;
+    unknown["gaps"] = json!(["日志轮转"]);
+    fixture(root, unknown, true);
+    let mut healthy = sample();
+    healthy["at"] = json!(1767225800);
+    fixture(root, healthy.clone(), true);
+    healthy["at"] = json!(1767225900);
+    healthy["devices"][0]["timeout"] = json!(true);
+    healthy["devices"][0]["raw"]["nvme_smart_health_information_log"]["media_errors"] = json!(100);
+    fixture(root, healthy, true);
+    let db = query::open(root, true)?;
+    let home = query::overview(&db)?;
+    assert_eq!(home.slots[0].snapshot.disk, Some(1));
+    assert_eq!(home.disks[0].latest.reading.state, State::Timeout);
+    assert_eq!(home.disks[0].valid.as_ref().unwrap().at, 1767225800);
+    let lost = query::history(&db, None, 0, 20)?;
+    assert_eq!(lost.len(), 1);
+    assert!(lost[0].disk.is_none());
+    let unknown = text(root, &["unconfirmed"]);
+    assert!(
+        unknown.contains("#1 ") && unknown.contains("/dev/example") && !unknown.contains("#2 ")
+    );
+    assert_eq!(
+        query::raw(&db, lost[0].id)?.stdout,
+        text(root, &["raw", "1"])
+    );
+    assert_eq!(query::gaps(&db, 0, 1)?[0].id, 1);
+    assert!(query::compare(&db, 1, Some(1), Some(2), false, false).is_err());
+    assert!(query::compare(&db, 1, None, None, false, false).is_err());
+    let diff = query::compare(&db, 1, Some(2), Some(3), false, false)?;
+    assert!(
+        diff.rows
+            .iter()
+            .all(|r| r.delta == "未知" && r.new == "未知")
+    );
+    let points = query::trend(&query::history(&db, Some(1), 0, 25)?, "media_errors");
+    assert_eq!(points[1].value, None);
+    assert_eq!(points[1].break_reason, Some("采集无效"));
+    Ok(())
+}
+
+#[test]
+fn failed_scans_retain_original_streams_exit_and_timeout_without_losing_the_slot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fixture(root, sample(), true);
+    let db = query::open(root, true)?;
+    for (idx, (stdout, stderr, exit, timeout)) in [
+        ("{broken", "parse error", 0, false),
+        (r#"{"devices":[]}"#, "denied", 2, false),
+        ("{partial", "waiting", -1, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture(
+            root,
+            json!({"at":1767225800,"devices":[],"scan":{
+            "stdout":stdout,"stderr":stderr,"exit":exit,"timeout":timeout}}),
+            false,
+        );
+        let id = idx as i64 + 2;
+        let s = query::scan(&db, id)?;
+        assert_eq!(s.stdout, stdout);
+        assert_eq!(s.stderr, stderr);
+        assert_eq!((s.exit, s.timeout), (Some(exit), timeout));
+        assert!(!s.run.problem.is_empty());
+        let output = text(root, &["scan", &id.to_string()]);
+        assert!(output.contains(stdout) && output.contains(stderr));
+        assert!(query::run_snapshots(&db, id)?.is_empty());
+        assert!(query::overview(&db)?.disks[0].present);
+    }
+    let mut partial = sample();
+    partial["scan"] = json!({"stdout":r#"{"devices":[{"name":"/dev/example","type":"nvme"}]}"#,"exit":2,"stderr":"scan warning"});
+    fixture(root, partial, true);
+    assert_eq!(query::run_snapshots(&db, 5)?.len(), 1);
+    assert_eq!(query::scans(&db, 0, 25)?.len(), 4);
+    assert!(text(root, &["scan"]).contains("scan warning"));
+    Ok(())
+}
+
+#[test]
+fn series_discontinuities_are_explicit_and_do_not_hide_drops_in_current_values() {
+    let mut series = vec![];
+    for (id, at, v, unit) in [
+        (1, 10, 12, "count"),
+        (2, 20, 0, "count"),
+        (3, 15, 1, "count"),
+        (4, 25, 0, "sectors"),
+        (5, 30, 0, ""),
+        (6, 40, 1, "count"),
+    ] {
+        let mut reading = Reading {
+            state: State::Read,
+            ..Default::default()
+        };
+        reading.metrics.insert(
+            "health_passed".into(),
+            Metric {
+                value: 1,
+                unit: "bool".into(),
+            },
+        );
+        for key in ["media_errors", "pending"] {
+            if !unit.is_empty() {
+                reading.metrics.insert(
+                    key.into(),
+                    Metric {
+                        value: v,
+                        unit: unit.into(),
+                    },
+                );
+            }
+        }
+        series.insert(
+            0,
+            Snapshot {
+                id,
+                at,
+                disk: Some(1),
+                valid: true,
+                reading,
+                ..Default::default()
+            },
+        );
+    }
+    let points = query::trend(&series, "media_errors");
+    assert_eq!(
+        points.iter().map(|p| p.break_reason).collect::<Vec<_>>(),
+        [
+            None,
+            Some("计数器重置"),
+            Some("时间未前进"),
+            Some("单位变化"),
+            Some("字段缺失"),
+            Some("前次缺少有效值")
+        ]
+    );
+    assert_eq!(points[4].value, None);
+    assert_eq!(query::trend(&series, "pending")[1].break_reason, None);
+}
+
+#[test]
+fn ten_thousand_snapshots_keep_reads_paged_and_release_the_writer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fixture(root, sample(), true);
+    let file = root.join("replay.sqlite");
+    let writer = Connection::open(&file)?;
+    writer.busy_timeout(std::time::Duration::ZERO)?;
+    // Deliberately invalid TEXT for raw proves these views don't decode it.
+    writer.execute_batch("WITH RECURSIVE n(v) AS (VALUES(2) UNION ALL SELECT v+1 FROM n WHERE v<10000)
+        INSERT INTO snapshots(run,disk,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+        SELECT run,disk,at+v,path,kind,zeroblob(8),'',0,reading,valid,rule,reason FROM snapshots,n WHERE id=1;
+        UPDATE slots SET last_snapshot=10000")?;
+    let t = Instant::now();
+    let db = query::open(root, true)?;
+    let home = query::overview(&db)?;
+    let page = query::history(&db, Some(1), 0, 25)?;
+    let first = t.elapsed();
+    let start = Instant::now();
+    let end = query::history(&db, Some(1), 9975, 25)?;
+    eprintln!(
+        "10000 snapshots, overview + first page {first:?}, last page {:?}",
+        start.elapsed()
+    );
+    assert_eq!(home.disks[0].latest.id, 10000);
+    assert_eq!((page[0].id, end[24].id), (10000, 1));
+    assert!(query::history(&db, Some(1), 0, 501).is_err());
+    assert!(query::raw(&db, 10000).is_err());
+    writer.execute_batch("BEGIN EXCLUSIVE; UPDATE disks SET due=9001; COMMIT")?;
+    assert_eq!(query::overview(&db)?.disks[0].disk.due, 9001);
+    Ok(())
+}
+
+#[test]
+fn oversized_scan_is_marked_and_cannot_be_mistaken_for_a_complete_reply() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut writer = db::open(&root.join("replay.sqlite"))?;
+    let mut out = r#"{"smartctl":{"exit_status":0}}"#.to_owned();
+    const LIMIT: usize = 8 * 1024 * 1024;
+    // A parseable prefix by itself must not turn into "no devices".
+    out.push_str(&" ".repeat(LIMIT - out.len() - 1));
+    out.push_str("设备");
+    let replay: diskdelta::collect::Replay = serde_json::from_value(json!({
+        "at":42, "devices":[], "scan":{"stdout":out,"stderr":"captured alongside stdout"}
+    }))?;
+    assert!(
+        diskdelta::engine::check(&mut writer, &Default::default(), "manual", Some(&replay))
+            .is_err()
+    );
+    let reader = query::open(root, true)?;
+    let s = query::scan(&reader, 1)?;
+    assert!(s.stderr.contains("captured alongside stdout"));
+    assert!(s.stderr.contains("已截断") && s.run.problem.contains("8 MiB"));
+    assert_eq!(s.stdout.len(), LIMIT - 1);
+    assert!(query::run_snapshots(&reader, 1)?.is_empty());
+    Ok(())
+}
