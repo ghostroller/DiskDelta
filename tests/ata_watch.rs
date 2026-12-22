@@ -121,3 +121,78 @@ fn v5_upgrade_recovers_active_ata_fault_without_rewriting_evidence() {
     }
     assert_eq!(lab.watch(), (false, 0));
 }
+
+fn thresholds(used: u8, spare: u8, temp: i16) -> Value {
+    let mut d = ssd();
+    let raw = &mut d["raw"];
+    raw["rotation_rate"] = json!(0);
+    raw["temperature"] = json!({"current":temp,"op_limit_min":5,"op_limit_max":60});
+    raw["endurance_used"] = json!({"current_percent":used,"threshold_percent":90});
+    raw["spare_available"] = json!({"current_percent":spare,"threshold_percent":10});
+    d
+}
+
+#[test]
+fn sata_thresholds_keep_previous_values_without_repeating_the_first_delta() {
+    let lab = Replay::new();
+    assert!(lab.read(0, thresholds(85, 14, 26), "manual").is_empty());
+    let warning = lab.read(60, thresholds(92, 7, 2), "manual");
+    for expected in [
+        "Drive / S1",
+        "85 → 92 %",
+        "90 %",
+        "14 → 7 %",
+        "10 %",
+        "26 → 2 °C",
+        "下限 5 °C",
+        "备份",
+    ] {
+        assert!(warning.contains(expected), "{expected}: {warning}");
+    }
+    assert_eq!(lab.watch(), (true, 0));
+    assert!(lab.read(120, thresholds(92, 7, 2), "manual").is_empty());
+    let hot = lab.read(180, thresholds(92, 7, 65), "manual");
+    assert!(
+        hot.contains("2 → 65 °C") && hot.contains("上限 60 °C"),
+        "{hot}"
+    );
+    let mut incomplete = thresholds(80, 25, 25);
+    incomplete["raw"]["temperature"]["op_limit_min"] = Value::Null;
+    for t in 1..=4 {
+        lab.read(180 + t, incomplete.clone(), "manual");
+        assert_eq!(lab.watch(), (true, 0));
+    }
+}
+
+#[test]
+fn no_percentage_inference_from_opaque_vendor_values() {
+    let lab = Replay::new();
+    let mut d = with_attr("SSD_Life_Left", "");
+    d["raw"]["rotation_rate"] = json!(0);
+    assert!(lab.read(0, d, "manual").is_empty());
+    let stored: String = lab
+        .db()
+        .query_row("SELECT reading FROM snapshots", [], |r| r.get(0))
+        .unwrap();
+    let saved: Value = serde_json::from_str(&stored).unwrap();
+    let metrics = &saved["metrics"];
+    assert_eq!(metrics["ata_raw_167"]["value"], 123);
+    assert!(metrics.get("percentage_used").is_none());
+    assert!(metrics.get("available_spare").is_none());
+}
+
+#[test]
+fn ata_failed_attribute_includes_normalized_values_and_threshold() {
+    let lab = Replay::new();
+    let mut first = with_attr("Vendor_X", "");
+    first["raw"]["ata_smart_attributes"]["table"][0]["value"] = json!(50);
+    first["raw"]["ata_smart_attributes"]["table"][0]["thresh"] = json!(20);
+    lab.read(0, first.clone(), "manual");
+    let attr = &mut first["raw"]["ata_smart_attributes"]["table"][0];
+    attr["value"] = json!(19);
+    attr["when_failed"] = json!("now");
+    let warning = lab.read(60, first, "manual");
+    for expected in ["ATA #167", "50 → 19", "归一化", "阈值 20", "备份"] {
+        assert!(warning.contains(expected), "{expected}: {warning}");
+    }
+}

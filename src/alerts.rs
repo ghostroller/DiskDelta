@@ -95,7 +95,11 @@ pub fn record(
     if (!warnings.is_empty() || (r.state == State::Read && !report.interrupted))
         && changed(db, &subject, "health", &warnings, c.at, cfg)?
     {
-        new.push(warnings);
+        for detail in &report.warning_details {
+            if !new.contains(detail) {
+                new.push(detail.clone());
+            }
+        }
     }
     if let Some(transition) = &report.transition {
         if new.is_empty() {
@@ -117,6 +121,8 @@ pub fn record(
             && report.growth.iter().all(|s| s.contains("链路"))
         {
             "检查线缆、供电与控制器"
+        } else if text.contains("温度") {
+            "尽快备份重要数据，检查环境温度和散热"
         } else {
             "尽快备份重要数据并检查设备"
         };

@@ -175,8 +175,22 @@ fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) 
             }
             _ => {}
         }
+        // Normalized SMART values and thresholds share a vendor-specific
+        // scale. Never compare a raw count to a normalized threshold.
+        let limit = a["thresh"].as_u64().filter(|t| (1..=255).contains(t));
+        if limit.is_some()
+            && let Some(v) = a["value"].as_u64().filter(|n| *n <= 255)
+        {
+            add(
+                metrics,
+                &format!("ata_normalized_{id}_{name}"),
+                "归一化值",
+                v.into(),
+            );
+        }
         if a["when_failed"] == "now" {
-            warnings.push(format!("ATA #{id} {name} 已达厂商失败阈值"));
+            let threshold = limit.map_or_else(String::new, |v| format!(" {v}"));
+            warnings.push(format!("ATA #{id} {name} 已达厂商失败阈值{threshold}"));
         }
         let Some(raw) = number(&a["raw"]["value"])
             .or_else(|| number(&a["raw"]["string"]))
@@ -244,6 +258,35 @@ fn metrics(json: &Value, notes: &mut Vec<String>) -> Metrics {
             notes.push(format!("{key} 数值无效或超出范围，保留原始值"));
         }
     }
+    // Use only percentages explicitly normalized by smartctl. ATA attribute
+    // numbers and raw vendor counters do not establish the scale or direction.
+    if nv.is_null() && json["rotation_rate"].as_u64().unwrap_or_default() == 0 {
+        for (group, field, key) in [
+            ("spare_available", "current_percent", "available_spare"),
+            ("spare_available", "threshold_percent", "spare_threshold"),
+            ("endurance_used", "current_percent", "percentage_used"),
+            (
+                "endurance_used",
+                "threshold_percent",
+                "percentage_used_threshold",
+            ),
+        ] {
+            let input = &json[group][field];
+            if input.is_null() || key == "percentage_used_threshold" && number(input) == Some(0) {
+                continue;
+            }
+            let range = match key {
+                "percentage_used_threshold" => 1..=100,
+                "percentage_used" => 0..=255,
+                _ => 0..=100,
+            };
+            if let Some(value) = number(input).filter(|v| range.contains(v)) {
+                add(&mut out, key, "%", value);
+            } else {
+                notes.push(format!("{key} 百分比超出范围，保留原始值"));
+            }
+        }
+    }
     // Some outputs contain the warning in both -H and -A. Preserve set bits
     // even if only one of those commands succeeded or the reports disagree.
     if let Some(bits) = [
@@ -290,6 +333,25 @@ fn metrics(json: &Value, notes: &mut Vec<String>) -> Metrics {
     .min()
     {
         add(&mut out, "temperature_limit", "°C", limit);
+    }
+    if let Some(minimum) = [
+        &temp["op_limit_min"],
+        &temp["limit_min"],
+        &temp["critical_limit_min"],
+    ]
+    .into_iter()
+    .filter_map(number)
+    .filter(|n| i16::try_from(*n).is_ok())
+    .max()
+    {
+        if out
+            .get("temperature_limit")
+            .is_some_and(|max| minimum >= max.value)
+        {
+            notes.push("设备温度下限不低于上限，忽略下限".into());
+        } else {
+            add(&mut out, "temperature_min", "°C", minimum);
+        }
     }
     out
 }
@@ -440,7 +502,15 @@ pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
     let problem = unreadable(&json, &detail, exit == 3 || reported == 3);
     let measured = metrics
         .keys()
-        .filter(|k| !matches!(k.as_str(), "temperature_limit" | "spare_threshold"))
+        .filter(|k| {
+            !matches!(
+                k.as_str(),
+                "temperature_limit"
+                    | "temperature_min"
+                    | "spare_threshold"
+                    | "percentage_used_threshold"
+            )
+        })
         .count();
     let disabled =
         json["smart_support"]["available"] == false || json["smart_support"]["enabled"] == false;

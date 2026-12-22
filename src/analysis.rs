@@ -11,7 +11,10 @@ pub struct Sample {
 #[derive(Default, Debug)]
 pub struct Report {
     pub notes: Vec<String>,
+    /// Current evidence for reminder deduplication. No historical delta here.
     pub warnings: Vec<String>,
+    /// User-visible evidence, including any comparable previous readings.
+    pub warning_details: Vec<String>,
     pub growth: Vec<String>,
     pub interrupted: bool,
     pub media_growth: bool,
@@ -75,7 +78,11 @@ pub fn explain(key: &str, old: Option<&Metric>, current: &Metrics) -> (String, b
         "pending" | "offline_uncorrectable" if v > 0 && up => ("当前非零且有新增", true),
         "pending" | "offline_uncorrectable" if v > 0 => ("当前非零", true),
         "pending" | "offline_uncorrectable" => ("当前为零", false),
-        "percentage_used" if v >= 100 => ("寿命消耗达到或超过 100%", true),
+        "percentage_used"
+            if v >= threshold(current, "percentage_used_threshold", &m.unit).unwrap_or(100) =>
+        {
+            ("寿命消耗达到或超过阈值", true)
+        }
         "percentage_used" if up => ("寿命消耗上升", false),
         "percentage_used" => ("寿命消耗比例", false),
         "available_spare"
@@ -90,17 +97,38 @@ pub fn explain(key: &str, old: Option<&Metric>, current: &Metrics) -> (String, b
         {
             ("温度达到或超过上限", true)
         }
+        "temperature" if threshold(current, "temperature_min", &m.unit).is_some_and(|t| v <= t) => {
+            ("温度达到或低于下限", true)
+        }
         "temperature" if up => ("温度上升", false),
         "temperature" if down => ("温度下降", false),
         "temperature" => ("当前温度", false),
-        "temperature_limit" | "spare_threshold" => ("设备提供的阈值", false),
+        "temperature_limit"
+        | "temperature_min"
+        | "spare_threshold"
+        | "percentage_used_threshold" => ("设备提供的阈值", false),
+        k if k.starts_with("ata_normalized_") => ("ATA 厂商归一化值", false),
         k if k.starts_with("ata_raw_") => ("厂商原值，不解释", false),
         _ => ("使用背景", false),
+    };
+    let limit = match key {
+        "percentage_used" => {
+            Some(threshold(current, "percentage_used_threshold", &m.unit).unwrap_or(100))
+        }
+        "available_spare" => threshold(current, "spare_threshold", &m.unit),
+        "temperature" if bad => threshold(current, "temperature_min", &m.unit)
+            .filter(|t| v <= *t)
+            .or_else(|| threshold(current, "temperature_limit", &m.unit)),
+        _ => None,
+    };
+    let note = match limit {
+        Some(limit) if bad => format!("{note} {limit} {}", m.unit),
+        _ => note.into(),
     };
     if old.is_some() && prev.is_none() {
         (format!("单位变化，中断比较，{note}"), bad)
     } else {
-        (note.into(), bad)
+        (note, bad)
     }
 }
 
@@ -134,6 +162,7 @@ fn rate((delta, seconds): (i128, i64)) -> String {
 pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
     let mut out = Report {
         warnings: r.warnings.clone(),
+        warning_details: r.warnings.clone(),
         ..Default::default()
     };
     if !r.valid() {
@@ -154,6 +183,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
             if !r.metrics.get(k).is_some_and(|n| n.unit == m.unit)
                 && !k.starts_with("ata_raw_")
                 && !k.starts_with("ata_failure_")
+                && !k.starts_with("ata_normalized_")
             {
                 out.notes.push(format!("{k} 缺失或单位变化，中断比较"));
                 out.interrupted = true;
@@ -169,7 +199,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
         let v = m.value;
         let mut detail = format!("{key} {v} {} {why}", m.unit);
         if let Some(old) = old
-            && old.value != v
+            && (old.value != v || bad)
         {
             detail = format!("{key} {} → {v} {} {why}", old.value, m.unit);
         }
@@ -210,6 +240,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
             | "percentage_used"
             | "available_spare" => {
                 if bad {
+                    out.warning_details.push(detail.clone());
                     if matches!(key.as_str(), "pending" | "offline_uncorrectable")
                         && old.is_some_and(|o| o.value < v)
                     {
@@ -227,7 +258,29 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                     out.notes.push(detail);
                 }
             }
-            "health_passed" | "critical_warning" => out.notes.push(detail),
+            "health_passed" | "critical_warning" => {
+                if bad {
+                    out.warning_details.push(detail.clone());
+                }
+                out.notes.push(detail);
+            }
+            k if k.starts_with("ata_normalized_") => {
+                let suffix = &k["ata_normalized_".len()..];
+                if r.metrics
+                    .get(&format!("ata_failure_{suffix}"))
+                    .is_some_and(|v| v.value == 1)
+                {
+                    let label = suffix.replacen('_', " ", 1);
+                    let detail = if let Some(old) = old {
+                        format!("ATA #{label} {} → {v} {}", old.value, m.unit)
+                    } else {
+                        format!("ATA #{label} {v} {}", m.unit)
+                    };
+                    out.warnings.push(format!("{key} {v} {}", m.unit));
+                    out.warning_details.push(detail.clone());
+                    out.notes.push(detail);
+                }
+            }
             _ => {}
         }
     }

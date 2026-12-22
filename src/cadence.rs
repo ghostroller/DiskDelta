@@ -107,10 +107,12 @@ pub fn update(
                     | "media_errors"
                     | "reallocated"
                     | "percentage_used"
+                    | "percentage_used_threshold"
                     | "available_spare"
                     | "spare_threshold"
                     | "temperature"
                     | "temperature_limit"
+                    | "temperature_min"
             ) || (key.starts_with("ata_failure_") && m.value == 1)
             {
                 required.insert(key.clone(), m.unit.clone());
