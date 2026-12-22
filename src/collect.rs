@@ -115,6 +115,15 @@ fn parse_scan(output: Output) -> Result<Scan> {
     }
 }
 
+// Keep full streams in the evidence columns. A verbose diagnostic must not
+// be copied into every history page, issue signature and desktop notification.
+fn shorten(text: &mut String) {
+    if let Some((end, _)) = text.char_indices().nth(512) {
+        text.truncate(end);
+        text.push_str("…（详见原始输出）");
+    }
+}
+
 fn parse_devices(out: &Output) -> Result<(Vec<Device>, Option<String>)> {
     let mut notes = Vec::new();
     if out.timeout {
@@ -129,9 +138,10 @@ fn parse_devices(out: &Output) -> Result<(Vec<Device>, Option<String>)> {
     ensure!(!out.truncated, "{}", notes.join(" / "));
     let (devices, warning) =
         smart::scan(&out.stdout).with_context(|| format!("解析采集结果 {}", notes.join(" / ")))?;
-    if let Some(text) = warning
+    if let Some(mut text) = warning
         && !notes.contains(&text)
     {
+        shorten(&mut text);
         notes.push(text);
     }
     ensure!(
@@ -203,6 +213,7 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
         reading.state = State::Timeout;
         reading.detail = format!("smartctl 查询超时 {}", reading.detail);
     }
+    shorten(&mut reading.detail);
     Capture {
         enumerated: true,
         event_path,

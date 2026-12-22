@@ -394,3 +394,20 @@ fn oversized_scan_is_marked_and_cannot_be_mistaken_for_a_complete_reply() -> Res
     assert!(query::run_snapshots(&reader, 1)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn diagnostics_do_not_expand_history_or_hide_the_original_error() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let diagnostic = format!("{} permission denied", "错误 ".repeat(4000));
+    fixture(
+        root.path(),
+        json!({"at":21,"devices":[{"path":"a","raw":{},"stderr":diagnostic,"exit":2}]}),
+        true,
+    );
+    let reader = query::open(root.path(), true)?;
+    let snapshot = query::snapshot(&reader, 1)?;
+    assert_eq!(snapshot.reading.state, State::Denied);
+    assert!(snapshot.reading.detail.chars().count() < 550);
+    assert_eq!(query::raw(&reader, 1)?.stderr, diagnostic);
+    Ok(())
+}
