@@ -34,6 +34,10 @@ enum Action {
     Flush,
     /// 显示本机盘 ID 和最近检查
     Status,
+    /// 列出历次身份待确认的快照及其编号
+    Unconfirmed,
+    /// 列出异常扫描，指定运行编号可查看原始输出
+    Scan { run: Option<i64> },
     /// 列出系统事件和覆盖缺口，不指定盘则含主机事件
     Events {
         #[arg(long)]
@@ -144,6 +148,8 @@ fn main() -> Result<()> {
             abnormal_only,
         } => history::diff(&db, disk, from, to, changed_only, abnormal_only)?,
         Action::Status => db::status(&db)?,
+        Action::Unconfirmed => history::unconfirmed(&db)?,
+        Action::Scan { run } => history::scan(&db, run)?,
         Action::Raw { snapshot } => {
             let raw: String = db
                 .query_row("SELECT raw FROM snapshots WHERE id=?", [snapshot], |r| {
