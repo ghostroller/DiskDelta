@@ -76,15 +76,14 @@ pub fn check(
 
 fn save(db: &Connection, cfg: &Config, c: &Capture, disk: Option<i64>, run: i64) -> Result<()> {
     let r = &c.reading;
-    let mut reasons = r.warnings.clone();
+    let report = crate::analysis::analyze(c.at, r, &db::samples(db, disk)?);
+    let mut reasons = report.notes.clone();
+    reasons.extend(r.warnings.clone());
     if disk.is_none() && r.state != State::Missing {
         reasons.push("身份缺失或冲突，待确认".into())
     }
     let reason = reasons.join(" / ");
     let d = &c.device;
-    if !reason.is_empty() || !r.valid() || r.state == State::Partial {
-        eprintln!("{} {} {} {}", d.path, r.state.label(), r.detail, reason);
-    }
     db.execute(
         "INSERT INTO snapshots(run,disk,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
         VALUES(?,?,?,?,?,?,?,?,?,?,'v1',?)",
@@ -103,6 +102,7 @@ fn save(db: &Connection, cfg: &Config, c: &Capture, disk: Option<i64>, run: i64)
         ],
     )?;
     let id = db.last_insert_rowid();
+    crate::alerts::record(db, cfg, c, disk, id, &report)?;
     let present = r.state != State::Missing;
     let retry = (!r.valid() && present).then_some(c.at + cfg.retry_minutes * 60);
     db.execute(

@@ -117,3 +117,65 @@ fn usb_failure_does_not_hide_nvme_critical_warning() {
     );
     assert_eq!(l.query::<i64>("SELECT sum(valid) FROM snapshots"), 1);
 }
+
+#[test]
+fn no_false_growth_for_preexisting_reallocations() {
+    let l = Lab::new();
+    let ata = json!({"path":"a","kind":"sat","raw":{"model_name":"D","serial_number":"A",
+      "user_capacity":{"bytes":1024},"smart_status":{"passed":true},
+      "ata_smart_attributes":{"table":[{"id":5,"name":"Reallocated_Sector_Ct","raw":{"value":3}}]}}});
+    for at in [0, 21600] {
+        assert!(l.check(at, vec![ata.clone()]).is_empty())
+    }
+    let history = l.run(&["history", "--disk", "1"]);
+    assert_eq!(history.matches("历史存量").count(), 2);
+    assert!(!history.contains("新增介质"));
+    assert!(
+        !l.run(&["diff", "--disk", "1", "--changed-only"])
+            .contains("reallocated")
+    );
+}
+
+#[test]
+fn rates_failure_preserves_valid_baseline_and_reset_breaks_segment() {
+    let l = Lab::new();
+    l.check(0, vec![drive("a", "A", 0)]);
+    l.check(21600, vec![drive("a", "A", 3)]);
+    let out = l.check(25200, vec![drive("a", "A", 5)]);
+    assert!(out.contains("增长加快") && out.contains("0.5 次/小时") && out.contains("2 次/小时"));
+    let mut failed = drive("a", "A", 0);
+    failed["timeout"] = json!(true);
+    failed["raw"]["nvme_smart_health_information_log"] = Value::Null;
+    l.check(26000, vec![failed]);
+    assert!(
+        l.run(&["diff", "--disk", "1", "--abnormal-only"])
+            .contains("3\t5\t+2")
+    );
+    assert!(
+        l.run(&["diff", "--disk", "1", "--from", "2", "--to", "4"])
+            .contains("3\t未知\t未知")
+    );
+    assert!(l.check(28800, vec![drive("a", "A", 12)]).contains("5 → 12"));
+    l.check(32400, vec![drive("a", "A", 0)]);
+    assert!(l.run(&["history", "--disk", "1"]).contains("不能认定修复"));
+    assert!(
+        !l.check(36000, vec![drive("a", "A", 1)])
+            .contains("增长加快")
+    );
+}
+
+#[test]
+fn persistent_warning_reminders_and_new_evidence() {
+    let l = Lab::new();
+    let mut n = drive("n", "N", 0);
+    n["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(8);
+    assert!(l.check(0, vec![n.clone()]).contains("介质只读"));
+    assert!(l.check(600, vec![n.clone()]).is_empty());
+    assert!(l.check(86400, vec![n.clone()]).contains("介质只读"));
+    n["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(4);
+    assert!(l.check(87000, vec![n]).contains("可靠性下降"));
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM notifications WHERE delivered_at IS NULL"),
+        3
+    );
+}

@@ -8,9 +8,12 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 1, "数据库版本 {version} 高于程序支持版本");
+    ensure!(version <= 2, "数据库版本 {version} 高于程序支持版本");
     if version < 1 {
         tx.execute_batch(include_str!("001.sql"))?;
+    }
+    if version < 2 {
+        tx.execute_batch(include_str!("002.sql"))?;
     }
     tx.commit()?;
     Ok(db)
@@ -148,4 +151,20 @@ pub fn status(db: &Connection) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub fn samples(db: &Connection, id: Option<i64>) -> Result<Vec<crate::analysis::Sample>> {
+    let mut stmt = db.prepare(
+        "SELECT at,reading FROM snapshots WHERE disk=? AND valid ORDER BY id DESC LIMIT 2",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut out = vec![];
+    while let Some(r) = rows.next()? {
+        let reading: Reading = serde_json::from_str(&r.get::<_, String>(1)?)?;
+        out.push(crate::analysis::Sample {
+            at: r.get(0)?,
+            metrics: reading.metrics,
+        });
+    }
+    Ok(out)
 }

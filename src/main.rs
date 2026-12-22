@@ -1,7 +1,10 @@
+mod alerts;
+mod analysis;
 mod collect;
 mod config;
 mod db;
 mod engine;
+mod history;
 mod model;
 mod process;
 mod smart;
@@ -33,6 +36,24 @@ enum Action {
     },
     /// 显示本机盘 ID 和最近检查
     Status,
+    /// 按盘列出快照与依据
+    History {
+        #[arg(long)]
+        disk: i64,
+    },
+    /// 比较同盘两次快照，默认最近两次有效记录
+    Diff {
+        #[arg(long)]
+        disk: i64,
+        #[arg(long, requires = "to")]
+        from: Option<i64>,
+        #[arg(long, requires = "from")]
+        to: Option<i64>,
+        #[arg(long, conflicts_with = "abnormal_only")]
+        changed_only: bool,
+        #[arg(long)]
+        abnormal_only: bool,
+    },
     /// 输出指定快照的 smartctl 原始内容
     Raw { snapshot: i64 },
     /// 检查 smartctl 依赖
@@ -77,6 +98,14 @@ fn main() -> Result<()> {
                 input.as_ref(),
             )?;
         }
+        Action::History { disk } => history::list(&db, disk)?,
+        Action::Diff {
+            disk,
+            from,
+            to,
+            changed_only,
+            abnormal_only,
+        } => history::diff(&db, disk, from, to, changed_only, abnormal_only)?,
         Action::Status => db::status(&db)?,
         Action::Raw { snapshot } => {
             let raw: String = db
