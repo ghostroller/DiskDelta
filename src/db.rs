@@ -8,7 +8,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 4, "数据库版本 {version} 高于程序支持版本");
+    ensure!(version <= 5, "数据库版本 {version} 高于程序支持版本");
     if version < 1 {
         tx.execute_batch(include_str!("001.sql"))?;
     }
@@ -20,6 +20,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if version < 4 {
         tx.execute_batch(include_str!("004.sql"))?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("005.sql"))?;
     }
     tx.commit()?;
     Ok(db)
@@ -192,4 +195,42 @@ pub fn samples(db: &Connection, id: Option<i64>) -> Result<Vec<crate::analysis::
         });
     }
     Ok(out)
+}
+
+#[test]
+fn migrate_v4_retains_pending_notifications_and_verified_history() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("diskdelta.sqlite");
+    let old = Connection::open(&path)?;
+    for sql in [
+        include_str!("001.sql"),
+        include_str!("002.sql"),
+        include_str!("003.sql"),
+        include_str!("004.sql"),
+    ] {
+        old.execute_batch(sql)?;
+    }
+    old.execute_batch("
+        INSERT INTO runs(id,at,trigger,scan,problem) VALUES(1,10,'manual','','');
+        INSERT INTO disks(id,identity,due,watch) VALUES(1,'{}',1810,1);
+        INSERT INTO snapshots(run,disk,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+             VALUES(1,1,10,'a','sat','original','',0,'{}',1,'v1','test');
+        INSERT INTO slots(path,kind,present,last_disk,last_snapshot,event_path) VALUES('a','sat',1,1,1,'a');
+        INSERT INTO notifications(at,disk,snapshot,body) VALUES(10,1,1,'pending');
+        INSERT INTO events(source,event_key,at,kind,summary,disk,run) VALUES('test','1',10,'Io','test',1,1);
+    ")?;
+    drop(old);
+    for _ in 0..2 {
+        let db = open(&path)?;
+        let values: (i64, bool, String, String) = db.query_row(
+            "SELECT verified_since,watch_io,raw,body
+           FROM slots JOIN disks ON last_disk=disks.id JOIN snapshots ON last_snapshot=snapshots.id
+           JOIN notifications ON notifications.snapshot=snapshots.id WHERE delivered_at IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(values, (10, true, "original".into(), "pending".into()));
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    }
+    Ok(())
 }

@@ -460,3 +460,84 @@ fn invalid_configuration_cannot_hide_stored_evidence() {
     );
     assert!(!l.command().arg("doctor").output().unwrap().status.success());
 }
+
+#[test]
+fn delayed_log_batch_uses_continuous_identity_and_stops_at_replacement() {
+    let l = Lab::new();
+    l.check(100, vec![drive("a", "A", 0)]);
+    l.check(200, vec![drive("a", "A", 0)]);
+    l.input(
+        json!({"at":300,"devices":[drive("a","A",0)],"events":[
+        event("prior1",150,"io","a"),event("prior2",160,"timeout","a")]}),
+        &[],
+    );
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM events WHERE disk=1"),
+        2
+    );
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 1);
+    l.check(400, vec![drive("a", "B", 0)]);
+    l.input(
+        json!({"at":500,"devices":[drive("a","B",0)],"events":[
+        event("prior3",350,"io","a"),event("after",450,"io","a")]}),
+        &[],
+    );
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM events WHERE disk=2"),
+        1
+    );
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM events WHERE disk IS NULL"),
+        1
+    );
+}
+
+#[test]
+fn io_watch_requires_available_logs_and_a_clean_streak() {
+    let l = Lab::new();
+    let d = drive("a", "A", 0);
+    l.check(0, vec![d.clone()]);
+    l.input(json!({"at":100,"devices":[d],"events":[event("one",50,"timeout","a"),event("two",51,"timeout","a")]}),&[]);
+    for at in [200, 300, 400] {
+        l.input(
+            json!({"at":at,"devices":[d],"gaps":["journal access denied"]}),
+            &[],
+        );
+    }
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 1);
+    assert_eq!(l.query::<i64>("SELECT stable FROM disks"), 0);
+    l.check(500, vec![d.clone()]);
+    l.check(600, vec![d.clone()]);
+    // A single fresh error after the old 24h window breaks the stable streak.
+    l.input(
+        json!({"at":90000,"devices":[d],"events":[event("fresh",89999,"io","a")]}),
+        &[],
+    );
+    assert_eq!(l.query::<i64>("SELECT stable FROM disks"), 0);
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 1);
+    for at in [91800, 93600, 95400] {
+        l.check(at, vec![d.clone()]);
+    }
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 0);
+}
+
+#[test]
+fn ambiguous_serial_and_disconnect_do_not_reassign_events() {
+    let l = Lab::new();
+    l.check(100, vec![drive("a", "A", 0)]);
+    let mut e = event("duplicate", 120, "io", "a");
+    e["serial"] = json!("A");
+    l.input(
+        json!({"at":200,"devices":[drive("a","A",0),drive("b","A",0)],"events":[e]}),
+        &[],
+    );
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM events"), 0);
+    l.check(300, vec![drive("a", "A", 0)]);
+    l.input(json!({"at":400,"devices":[drive("a","A",0)],"events":[event("removed",350,"disconnect","a")]}),&[]);
+    l.input(json!({"at":500,"devices":[drive("a","A",0)],"events":[event("unclear",360,"io","a"),event("new",450,"io","a")]}),&[]);
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM events"), 1);
+    assert_eq!(
+        l.query::<String>("SELECT event_key FROM events WHERE disk=1"),
+        "new"
+    );
+}

@@ -80,6 +80,13 @@ pub fn path(c: &Capture) -> String {
     p.clone()
 }
 
+#[derive(Default)]
+pub struct Evidence {
+    pub affected: HashSet<i64>,
+    pub repeated: BTreeMap<i64, String>,
+    pub gap: bool,
+}
+
 // Store the log before attempting attribution. Errors without corroborating
 // identity remain visible at host level, even if their message mentions a disk.
 pub fn ingest(
@@ -88,30 +95,40 @@ pub fn ingest(
     now: i64,
     mut batch: Batch,
     confirmed: &[(String, i64)],
-) -> Result<BTreeMap<i64, String>> {
-    let disks = db::disks(db)?;
+    ambiguous: &HashSet<&str>,
+) -> Result<Evidence> {
+    let disks = if batch.events.iter().any(|e| e.serial.is_some()) {
+        db::disks(db)?
+    } else {
+        vec![]
+    };
     let mut affected = HashSet::new();
     for event in batch.events {
         if event.key.is_empty() || event.source.is_empty() || event.at < 0 || event.at > now + 60 {
             batch.gaps.push("缺少事件标识、来源或有效时间".into());
             continue;
         }
-        let disk = event.serial.as_ref().and_then(|s| {
-            let mut hits = disks
-                .iter()
-                .filter(|d| d.identity.serial.as_ref() == Some(s));
-            let id = hits.next()?.id;
-            let conflict = event
-                .hint
-                .as_ref()
-                .is_some_and(|hint| confirmed.iter().any(|(p, d)| p == hint && *d != id));
-            (hits.next().is_none() && !conflict && event.kind != Kind::Reset).then_some(id)
-        });
+        let disk = event
+            .serial
+            .as_ref()
+            .filter(|s| !ambiguous.contains(s.as_str()))
+            .and_then(|s| {
+                let mut hits = disks
+                    .iter()
+                    .filter(|d| d.identity.serial.as_ref() == Some(s));
+                let id = hits.next()?.id;
+                let conflict = event
+                    .hint
+                    .as_ref()
+                    .is_some_and(|hint| confirmed.iter().any(|(p, d)| p == hint && *d != id));
+                (hits.next().is_none() && !conflict && event.kind != Kind::Reset).then_some(id)
+            });
         let added=db.execute("INSERT INTO events(source,event_key,at,kind,hint,serial,summary,disk,run) VALUES(?,?,?,?,?,?,?,?,?)
             ON CONFLICT(source,event_key) DO NOTHING",
             params![event.source,event.key,event.at,format!("{:?}",event.kind),event.hint,event.serial,
              event.summary.replace(char::is_control," ").chars().take(240).collect::<String>(),disk,run])?;
         if added > 0
+            && (now - 86400..=now).contains(&event.at)
             && matches!(event.kind, Kind::Io | Kind::Timeout)
             && let Some(id) = disk
         {
@@ -124,16 +141,21 @@ pub fn ingest(
         if confirmed.iter().filter(|(p, _)| p == hint).count() != 1 {
             continue;
         }
-        let lower:Option<i64>=db.query_row("SELECT CASE WHEN count(*)=1 AND max(s.last_disk)=? THEN max(n.at) END
-            FROM slots s JOIN snapshots n ON n.id=s.last_snapshot WHERE s.present AND s.event_path=?",
-            params![id,hint],|r|r.get(0))?;
+        let lower: Option<i64> = db.query_row(
+            "SELECT CASE WHEN count(*)=1 AND max(s.last_disk)=? THEN max(s.verified_since) END
+            FROM slots s WHERE s.present AND s.event_path=?",
+            params![id, hint],
+            |r| r.get(0),
+        )?;
         let Some(lower) = lower else { continue };
-        let changed=db.execute("UPDATE events SET disk=?1 WHERE hint=?2 AND disk IS NULL AND serial IS NULL
+        let mut resolve=db.prepare("UPDATE events SET disk=?1 WHERE hint=?2 AND disk IS NULL AND serial IS NULL
             AND at BETWEEN ?3 AND ?4 AND kind IN ('Io','Timeout')
-            AND NOT EXISTS(SELECT 1 FROM events WHERE hint=?2 AND kind='Disconnect' AND at BETWEEN ?3 AND ?4)",
-            params![id,hint,lower,now])?;
-        if changed > 0 {
-            affected.insert(*id);
+            AND NOT EXISTS(SELECT 1 FROM events WHERE hint=?2 AND kind='Disconnect' AND at BETWEEN ?3 AND ?4) RETURNING at")?;
+        let mut times = resolve.query(params![id, hint, lower, now])?;
+        while let Some(row) = times.next()? {
+            if row.get::<_, i64>(0)? >= now - 86400 {
+                affected.insert(*id);
+            }
         }
     }
     if !batch.cursor.is_empty() {
@@ -155,7 +177,7 @@ pub fn ingest(
         eprintln!("{gap}");
     }
     let mut problems = BTreeMap::new();
-    for id in affected {
+    for &id in &affected {
         let (n, t): (i64, i64) = db.query_row(
             "SELECT count(*),coalesce(sum(kind='Timeout'),0) FROM events
             WHERE disk=? AND at BETWEEN ? AND ? AND kind IN ('Io','Timeout')",
@@ -166,19 +188,22 @@ pub fn ingest(
             problems.insert(id,format!("近 24 小时同盘 I/O 异常 {n} 次，其中超时 {t} 次。请检查链路、控制器并备份，不推断介质故障"));
         }
     }
-    Ok(problems)
+    Ok(Evidence {
+        affected,
+        repeated: problems,
+        gap: !batch.gaps.is_empty(),
+    })
 }
 
 // Repeated serial-identified errors can arrive before the next SMART check.
-pub fn observe(
-    db: &Connection,
-    cfg: &Config,
-    now: i64,
-    problems: BTreeMap<i64, String>,
-) -> Result<()> {
-    for (id, text) in problems {
+pub fn observe(db: &Connection, cfg: &Config, now: i64, mut evidence: Evidence) -> Result<()> {
+    for id in evidence.affected {
+        let Some(text) = evidence.repeated.remove(&id) else {
+            db.execute("UPDATE disks SET stable=0 WHERE id=? AND watch", [id])?;
+            continue;
+        };
         db.execute(
-            "UPDATE disks SET watch=1,stable=0,due=min(due,?) WHERE id=?",
+            "UPDATE disks SET watch=1,watch_io=1,stable=0,due=min(due,?) WHERE id=?",
             params![now + cfg.watch_minutes * 60, id],
         )?;
         let identity: String =
@@ -206,13 +231,18 @@ pub fn list(db: &Connection, disk: Option<i64>) -> Result<()> {
             .get::<_, Option<i64>>(5)?
             .map(|n| format!("盘 {n}"))
             .unwrap_or_else(|| "主机/控制器，未归盘".into());
+        let kind: String = r.get(3)?;
+        let advice = match kind.as_str() {
+            "Timeout" | "Reset" => "  建议检查链路、供电或控制器",
+            _ => "",
+        };
         println!(
-            "{}  {}  {}  {}  {}  {}  运行 #{}  {}",
+            "{}  {}  {}  {}  {}  {}  运行 #{}  {}{advice}",
             local(r.get(0)?),
             target,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
+            kind,
             r.get::<_, Option<String>>(4)?.unwrap_or_default(),
             r.get::<_, i64>(7)?,
             r.get::<_, String>(6)?

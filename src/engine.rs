@@ -55,6 +55,7 @@ pub fn check(
     }
     let known = db::disks(&tx)?;
     let mut ids = Vec::new();
+    let mut ambiguous = std::collections::HashSet::new();
     for (i, c) in captures.iter().enumerate() {
         let key = &c.reading.identity;
         let duplicate = captures.iter().enumerate().any(|(j, other)| {
@@ -71,10 +72,12 @@ pub fn check(
         };
         if let Some(id) = disk {
             paths.push((events::path(c), id));
+        } else if let Some(serial) = key.serial.as_deref() {
+            ambiguous.insert(serial);
         }
         ids.push(disk);
     }
-    let mut issues = events::ingest(&tx, run, now, logs, &paths)?;
+    let mut issues = events::ingest(&tx, run, now, logs, &paths, &ambiguous)?;
     // Timer jobs use calendar minutes. Anchor the next deadline to the tick,
     // not the last disk's completion time or normal scheduler jitter.
     let tick = if trigger == "timer" && replay.is_none() {
@@ -83,8 +86,7 @@ pub fn check(
         now
     };
     for (c, disk) in captures.iter().zip(ids) {
-        let io = disk.and_then(|id| issues.remove(&id));
-        save(&tx, cfg, c, disk, run, tick, io)?;
+        save(&tx, cfg, c, disk, run, tick, &mut issues)?;
     }
     events::observe(&tx, cfg, now, issues)?;
     tx.commit()?;
@@ -165,14 +167,20 @@ fn save(
     disk: Option<i64>,
     run: i64,
     start: i64,
-    io: Option<String>,
+    issues: &mut events::Evidence,
 ) -> Result<()> {
     let r = &c.reading;
     let mut report = crate::analysis::analyze(c.at, r, &db::samples(db, disk)?);
-    if let Some(text) = io {
+    report.log_gap = issues.gap;
+    report.new_io = disk.is_some_and(|id| issues.affected.remove(&id));
+    if let Some(text) = disk.and_then(|id| issues.repeated.remove(&id)) {
         report.repeated_io = true;
         report.notes.push(text.clone());
         report.growth.push(text);
+    } else if report.new_io {
+        report
+            .notes
+            .push("新增同盘 I/O 异常，建议检查链路和控制器".into());
     }
     if let Some(disk) = disk {
         report.transition = crate::cadence::update(db, cfg, disk, start, r, &mut report)?;
@@ -222,10 +230,15 @@ fn save(
         None
     };
     db.execute(
-        "INSERT INTO slots(path,kind,present,last_disk,retry_at,last_snapshot,event_path) VALUES(?,?,?,?,?,?,?)
+        "INSERT INTO slots(path,kind,present,last_disk,retry_at,last_snapshot,event_path,verified_since) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(path,kind) DO UPDATE SET present=excluded.present,last_disk=excluded.last_disk,
-        retry_at=excluded.retry_at,last_snapshot=excluded.last_snapshot,event_path=excluded.event_path",
-        params![d.path, d.kind, present, disk, retry, id,events::path(c)],
+        retry_at=excluded.retry_at,last_snapshot=excluded.last_snapshot,event_path=excluded.event_path,
+        verified_since=CASE WHEN slots.present AND slots.last_disk=excluded.last_disk
+          AND slots.event_path=excluded.event_path AND slots.verified_since <= excluded.verified_since
+          AND NOT EXISTS(SELECT 1 FROM events WHERE hint=slots.event_path AND kind='Disconnect'
+            AND at BETWEEN slots.verified_since AND excluded.verified_since)
+          THEN slots.verified_since ELSE excluded.verified_since END",
+        params![d.path,d.kind,present,disk,retry,id,events::path(c),disk.map(|_|c.at)],
     )?;
     Ok(())
 }

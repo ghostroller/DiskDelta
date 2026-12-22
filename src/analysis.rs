@@ -14,6 +14,8 @@ pub struct Report {
     pub interrupted: bool,
     pub media_growth: bool,
     pub repeated_io: bool,
+    pub new_io: bool,
+    pub log_gap: bool,
     pub transition: Option<String>,
 }
 

@@ -46,15 +46,16 @@ pub fn update(
     r: &Reading,
     report: &mut Report,
 ) -> Result<Option<String>> {
-    let (was, mut stable, fields): (bool, u32, String) = db.query_row(
-        "SELECT watch,stable,watch_fields FROM disks WHERE id=?",
+    let (was, mut stable, fields, mut watch_io): (bool, u32, String, bool) = db.query_row(
+        "SELECT watch,stable,watch_fields,watch_io FROM disks WHERE id=?",
         [disk],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let mut required: BTreeMap<String, String> = serde_json::from_str(&fields)?;
     let mut watch = was;
     if report.repeated_io || report.media_growth || !report.warnings.is_empty() {
         watch = true;
+        watch_io |= report.repeated_io;
         stable = 0;
         for (key, m) in &r.metrics {
             if matches!(
@@ -74,6 +75,12 @@ pub fn update(
                 required.insert(key.clone(), m.unit.clone());
             }
         }
+    } else if watch && (report.new_io || !report.growth.is_empty()) {
+        stable = 0;
+    } else if watch && watch_io && report.log_gap {
+        report
+            .notes
+            .push("日志覆盖不完整，本次不计入 I/O 观察期稳定次数".into());
     } else if watch && r.state == State::Read {
         if !required
             .iter()
@@ -82,12 +89,13 @@ pub fn update(
             report.interrupted = true;
             report.notes.push("观察所需字段不完整，未确认解除".into());
         }
-        if report.interrupted || !report.growth.is_empty() {
+        if report.interrupted {
             stable = 0;
         } else {
             stable += 1;
             if stable >= cfg.stable_checks {
                 watch = false;
+                watch_io = false;
                 stable = 0;
                 required.clear();
             }
@@ -101,12 +109,13 @@ pub fn update(
         cfg.normal_minutes
     };
     db.execute(
-        "UPDATE disks SET due=?,watch=?,stable=?,watch_fields=? WHERE id=?",
+        "UPDATE disks SET due=?,watch=?,stable=?,watch_fields=?,watch_io=? WHERE id=?",
         params![
             at + minutes * 60,
             watch,
             stable,
             serde_json::to_string(&required)?,
+            watch_io,
             disk
         ],
     )?;
