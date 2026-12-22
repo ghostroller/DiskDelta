@@ -407,10 +407,24 @@ fn refreshed_and_reopened_overview_match_receipts_and_ignore_previous_samples() 
         (3, "采集失败"),
         (4, "休眠跳过"),
         (5, "采集部分失败"),
+        (6, "采集失败"),
     ] {
         next.at += 60;
         next.devices[0].timeout = id == 3;
-        next.devices[0].exit = if id == 4 { 3 } else { 0 };
+        next.devices[0].exit = if matches!(id, 4 | 6) { 3 } else { 0 };
+        if id == 4 {
+            next.devices[0].raw["power_mode"] = "STANDBY".into();
+        } else {
+            next.devices[0]
+                .raw
+                .as_object_mut()
+                .unwrap()
+                .remove("power_mode");
+        }
+        if id == 6 {
+            next.devices.truncate(1);
+            next.devices[0].stderr = "Permission denied".into();
+        }
         if id == 5 {
             let mut second: Replay =
                 serde_json::from_str(include_str!("../../examples/check-1.json"))?;
