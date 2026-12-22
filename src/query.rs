@@ -597,3 +597,75 @@ pub fn trend(history: &[Snapshot], key: &str) -> Vec<Point> {
     }
     points
 }
+
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    Raw(i64),
+    Scan(i64),
+}
+
+/// Write both streams directly into the final UTF-8 buffer. SQLite's
+/// incremental BLOB API also supports TEXT columns. No large intermediate
+/// strings, open handles or additional queries when turning a text page.
+#[cfg(feature = "gui")]
+pub fn evidence_text(db: &Connection, source: Evidence) -> Result<String> {
+    consistent(db, |db| {
+        let (id, table, err, out, heading) = match source {
+            Evidence::Raw(id) => {
+                let exit: i32 = db
+                    .query_row("SELECT exit FROM snapshots WHERE id=?", [id], |r| r.get(0))
+                    .optional()
+                    .map_err(read_error)?
+                    .with_context(|| format!("未找到快照 #{id}"))?;
+                (
+                    id,
+                    "snapshots",
+                    "stderr",
+                    "raw",
+                    format!("快照 #{id}    退出码 {exit}\nstderr\n"),
+                )
+            }
+            Evidence::Scan(id) => {
+                let (exit, timeout, problem): (Option<i32>, bool, String) = db
+                    .query_row(
+                        "SELECT scan_exit,scan_timeout,problem FROM runs WHERE id=?",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(read_error)?
+                    .with_context(|| format!("未找到运行 #{id}"))?;
+                let exit = exit.map_or_else(|| "未知".into(), |n| n.to_string());
+                let timeout = if timeout { "超时" } else { "" };
+                (
+                    id,
+                    "runs",
+                    "scan_stderr",
+                    "scan",
+                    format!("运行 #{id}    退出码 {exit}   {timeout}\n{problem}\nstderr\n"),
+                )
+            }
+        };
+        let stderr = db
+            .blob_open("main", table, err, id, true)
+            .map_err(read_error)?;
+        let stdout = db
+            .blob_open("main", table, out, id, true)
+            .map_err(read_error)?;
+        let divider = b"\nstdout\n";
+        let mut bytes = heading.into_bytes();
+        bytes.try_reserve_exact(stderr.len() + divider.len() + stdout.len())?;
+        for (prefix, stream) in [(&[][..], stderr), (&divider[..], stdout)] {
+            bytes.extend_from_slice(prefix);
+            let start = bytes.len();
+            bytes.resize(start + stream.len(), 0);
+            if !stream.is_empty() {
+                stream
+                    .read_at_exact(&mut bytes[start..], 0)
+                    .map_err(read_error)?;
+            }
+        }
+        Ok(String::from_utf8(bytes)?)
+    })
+}

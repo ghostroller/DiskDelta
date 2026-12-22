@@ -17,7 +17,7 @@ path = "scripts/desktop-smoke.rs"
 required-features = ["gui"]
 
 [features]
-gui = ["dep:eframe", "dep:ttf-parser", "dep:windows", "dep:objc2-core-text", "dep:objc2-core-foundation", "dep:memmap2"]
+gui = ["rusqlite/blob", "dep:eframe", "dep:ttf-parser", "dep:windows", "dep:objc2-core-text", "dep:objc2-core-foundation", "dep:memmap2"]
 
 [dependencies]
 ttf-parser = { version = "0.25", optional = true }

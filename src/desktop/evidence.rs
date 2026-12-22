@@ -331,3 +331,39 @@ pub fn raw(ctx: &Context, content: &str, offset: &mut usize) -> bool {
         });
     !open || close || ctx.input(|i| i.key_pressed(Key::Escape))
 }
+
+#[test]
+fn raw_pages_preserve_long_unicode_lines_empty_streams_and_scan_boundaries() -> anyhow::Result<()> {
+    use diskdelta::{db, query::evidence_text};
+    let tmp = tempfile::tempdir()?;
+    let db = db::open(&tmp.path().join("replay.sqlite"))?;
+    db.execute_batch(
+        "INSERT INTO runs(at,trigger,scan,problem,scan_timeout)
+        VALUES(1,'manual','','未完成',1);
+        INSERT INTO snapshots(run,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+        VALUES(1,1,'a','sat','','',1,'{}',0,'test','');",
+    )?;
+    let read = diskdelta::query::open(tmp.path(), true)?;
+    let head = "快照 #1    退出码 1\nstderr\n";
+    let divider = "\nstdout\n";
+    let empty = evidence_text(&read, Evidence::Raw(1))?;
+    assert_eq!(empty, format!("{head}{divider}"));
+    let diag = format!("{}盘告警", "x".repeat(8191 - head.len()));
+    let raw = "日志".repeat(8000);
+    db.execute("UPDATE snapshots SET stderr=?,raw=?", (&diag, &raw))?;
+    let view = evidence_text(&read, Evidence::Raw(1))?;
+    assert_eq!(view, format!("{head}{diag}{divider}{raw}"));
+    assert_eq!(boundary(&view, 8192), 8191);
+    let mut rebuilt = String::new();
+    for offset in (0..view.len()).step_by(8192) {
+        rebuilt.push_str(&view[boundary(&view, offset)..boundary(&view, offset + 8192)]);
+    }
+    assert_eq!(view, rebuilt);
+    db.execute("UPDATE runs SET scan_stderr=?,scan=?", (&diag, &raw))?;
+    let scan = evidence_text(&read, Evidence::Scan(1))?;
+    assert!(scan.starts_with("运行 #1    退出码 未知   超时\n未完成\nstderr\n"));
+    assert!(scan.ends_with(&format!("{diag}{divider}{raw}")));
+    assert!(read.is_autocommit());
+    assert!(evidence_text(&read, Evidence::Raw(999)).is_err());
+    Ok(())
+}

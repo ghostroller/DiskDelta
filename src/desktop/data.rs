@@ -19,11 +19,7 @@ pub enum Tab {
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Evidence {
-    Raw(i64),
-    Scan(i64),
-}
+pub use diskdelta::query::Evidence;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -135,27 +131,7 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
                 }
             }
         }
-        data.evidence = match f.evidence {
-            None => None,
-            Some(Evidence::Raw(id)) => {
-                let r = query::raw(db, id)?;
-                Some(format!(
-                    "快照 #{id}    退出码 {}\nstderr\n{}\nstdout\n{}",
-                    r.exit, r.stderr, r.stdout
-                ))
-            }
-            Some(Evidence::Scan(id)) => {
-                let r = query::scan(db, id)?;
-                Some(format!(
-                    "运行 #{id}    退出码 {}   {}\n{}\nstderr\n{}\nstdout\n{}",
-                    r.exit.map_or_else(|| "未知".into(), |e| e.to_string()),
-                    if r.timeout { "超时" } else { "" },
-                    r.run.problem,
-                    r.stderr,
-                    r.stdout
-                ))
-            }
-        };
+        data.evidence = f.evidence.map(|source| query::evidence_text(db,source)).transpose()?;
         Ok(data)
     })
 }
