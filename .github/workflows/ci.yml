@@ -34,7 +34,8 @@ jobs:
         include:
           - os: ubuntu-22.04
             toolchain: stable
-          - os: macos-15
+          # Use the Intel pool and merge both architectures into the same app.
+          - os: macos-15-intel
             toolchain: stable
           - os: windows-2025
             toolchain: stable-x86_64-pc-windows-msvc
@@ -80,7 +81,7 @@ jobs:
       - name: Build and inspect the universal macOS installer
         if: runner.os == 'macOS'
         run: |
-          rustup target add x86_64-apple-darwin
+          rustup target add aarch64-apple-darwin
           sh scripts/package-macos.sh --universal
       - name: Build and inspect the Windows x64 installer
         if: runner.os == 'Windows'
