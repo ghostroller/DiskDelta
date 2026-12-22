@@ -8,12 +8,15 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 2, "数据库版本 {version} 高于程序支持版本");
+    ensure!(version <= 3, "数据库版本 {version} 高于程序支持版本");
     if version < 1 {
         tx.execute_batch(include_str!("001.sql"))?;
     }
     if version < 2 {
         tx.execute_batch(include_str!("002.sql"))?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("003.sql"))?;
     }
     tx.commit()?;
     Ok(db)
@@ -102,6 +105,14 @@ pub fn status(db: &Connection) -> Result<()> {
         println!("最近运行 {}  {trigger}  {problem}", local(at))
     } else {
         println!("暂无检查");
+    }
+    let pending: i64 = db.query_row(
+        "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    if pending > 0 {
+        println!("待投递通知 {pending} 条");
     }
     for d in disks(db)? {
         let present: bool = db.query_row(

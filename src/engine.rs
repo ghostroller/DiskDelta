@@ -35,11 +35,12 @@ pub fn check(
     let absent = db::present(db)?
         .into_iter()
         .filter(|p| !devices.iter().any(|d| d.path == p.path && d.kind == p.kind));
-    let mut captures: Vec<_> = devices
-        .iter()
-        .cloned()
-        .map(|d| collect::read(cfg, d, replay))
-        .collect();
+    let mut captures = Vec::new();
+    for d in &devices {
+        if crate::cadence::due(db, d, trigger, now)? {
+            captures.push(collect::read(cfg, d.clone(), replay));
+        }
+    }
     captures.extend(absent.map(|device| Capture {
         device,
         at: now,
@@ -76,9 +77,13 @@ pub fn check(
 
 fn save(db: &Connection, cfg: &Config, c: &Capture, disk: Option<i64>, run: i64) -> Result<()> {
     let r = &c.reading;
-    let report = crate::analysis::analyze(c.at, r, &db::samples(db, disk)?);
+    let mut report = crate::analysis::analyze(c.at, r, &db::samples(db, disk)?);
+    if let Some(disk) = disk {
+        report.transition = crate::cadence::update(db, cfg, disk, c.at, r, &mut report)?;
+    }
     let mut reasons = report.notes.clone();
     reasons.extend(r.warnings.clone());
+    reasons.extend(report.transition.clone());
     if disk.is_none() && r.state != State::Missing {
         reasons.push("身份缺失或冲突，待确认".into())
     }
@@ -104,18 +109,27 @@ fn save(db: &Connection, cfg: &Config, c: &Capture, disk: Option<i64>, run: i64)
     let id = db.last_insert_rowid();
     crate::alerts::record(db, cfg, c, disk, id, &report)?;
     let present = r.state != State::Missing;
-    let retry = (!r.valid() && present).then_some(c.at + cfg.retry_minutes * 60);
+    let retry = if !present {
+        None
+    } else if !r.valid() {
+        Some(c.at + cfg.retry_minutes * 60)
+    } else if disk.is_none() {
+        Some(
+            c.at + 60
+                * if r.warnings.is_empty() {
+                    cfg.normal_minutes
+                } else {
+                    cfg.watch_minutes
+                },
+        )
+    } else {
+        None
+    };
     db.execute(
         "INSERT INTO slots(path,kind,present,last_disk,retry_at,last_snapshot) VALUES(?,?,?,?,?,?)
         ON CONFLICT(path,kind) DO UPDATE SET present=excluded.present,last_disk=excluded.last_disk,
         retry_at=excluded.retry_at,last_snapshot=excluded.last_snapshot",
         params![d.path, d.kind, present, disk, retry, id],
     )?;
-    if let Some(disk) = disk {
-        db.execute(
-            "UPDATE disks SET due=? WHERE id=?",
-            params![retry.unwrap_or(c.at + cfg.normal_minutes * 60), disk],
-        )?;
-    }
     Ok(())
 }

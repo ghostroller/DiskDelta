@@ -1,12 +1,15 @@
 mod alerts;
 mod analysis;
+mod cadence;
 mod collect;
 mod config;
 mod db;
 mod engine;
 mod history;
 mod model;
+mod notify;
 mod process;
+mod schedule;
 mod smart;
 
 use anyhow::{Context, Result, ensure};
@@ -33,7 +36,15 @@ enum Action {
         /// 从 JSON 文件回放，写入独立回放库
         #[arg(long)]
         replay: Option<PathBuf>,
+        /// 调度来源
+        #[arg(long,default_value="manual",value_parser=["manual","timer","boot"])]
+        trigger: String,
     },
+    /// 安装、查看或卸载系统级调度任务
+    #[command(subcommand)]
+    Schedule(schedule::Action),
+    /// 尝试补发待投递的系统通知
+    Flush,
     /// 显示本机盘 ID 和最近检查
     Status,
     /// 按盘列出快照与依据
@@ -63,6 +74,10 @@ enum Action {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let dir = cli.data_dir.unwrap_or_else(config::default_dir);
+    if let Action::Schedule(action) = cli.action {
+        ensure!(!cli.offline, "回放模式禁止更改调度");
+        return schedule::manage(action, &std::path::absolute(&dir)?);
+    }
     let cfg = config::Config::read(&dir)?;
     if matches!(cli.action, Action::Doctor) {
         let version = process::checked(std::process::Command::new(&cfg.smartctl).arg("-V"))?;
@@ -74,9 +89,19 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let replay = matches!(cli.action, Action::Check { replay: Some(_) });
+    let replay = matches!(
+        cli.action,
+        Action::Check {
+            replay: Some(_),
+            ..
+        }
+    );
     ensure!(
-        !cli.offline || !matches!(cli.action, Action::Check { replay: None }),
+        !cli.offline
+            || !matches!(
+                cli.action,
+                Action::Check { replay: None, .. } | Action::Flush
+            ),
         "离线检查需指定 --replay"
     );
     fs::create_dir_all(&dir)
@@ -86,18 +111,42 @@ fn main() -> Result<()> {
     } else {
         "diskdelta.sqlite"
     });
+    let _guard = if matches!(cli.action, Action::Check { .. } | Action::Flush) {
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(file.with_extension("lock"))?;
+        // A boot arriving during a timer must still get a chance to check the other disks.
+        if matches!(&cli.action,Action::Check{trigger,..} if trigger=="boot") {
+            lock.lock()?;
+        } else {
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Some(lock)
+    } else {
+        None
+    };
     let mut db = db::open(&file)
         .with_context(|| format!("无法打开 {}，请检查权限及数据库版本", file.display()))?;
     match cli.action {
-        Action::Check { replay } => {
+        Action::Check { replay, trigger } => {
             let input = replay.as_deref().map(collect::Replay::load).transpose()?;
-            engine::check(
-                &mut db,
-                &cfg,
-                if input.is_some() { "replay" } else { "manual" },
-                input.as_ref(),
-            )?;
+            let result = engine::check(&mut db, &cfg, &trigger, input.as_ref());
+            if input.is_none()
+                && let Err(e) = alerts::flush(&db, notify::send)
+            {
+                eprintln!("通知暂未投递，下次重试。{e:#}");
+            }
+            result?;
         }
+        Action::Flush => alerts::flush(&db, notify::send)?,
+        Action::Schedule(_) => unreachable!(),
         Action::History { disk } => history::list(&db, disk)?,
         Action::Diff {
             disk,

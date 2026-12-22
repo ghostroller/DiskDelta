@@ -179,3 +179,82 @@ fn persistent_warning_reminders_and_new_evidence() {
         3
     );
 }
+
+impl Lab {
+    fn tick(&self, at: i64, trigger: &str, devices: Vec<Value>) -> String {
+        let out = self.input(json!({"at":at,"devices":devices}), &["--trigger", trigger]);
+        String::from_utf8(out.stderr).unwrap()
+    }
+}
+
+#[test]
+fn only_affected_disk_is_rechecked_and_recovers_after_three() {
+    let l = Lab::new();
+    let both = |n| vec![drive("a", "A", n), drive("b", "B", 0)];
+    l.check(0, both(0));
+    assert!(l.check(600, both(1)).contains("进入观察期"));
+    l.tick(2399, "timer", both(1));
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 4);
+    l.tick(2400, "timer", both(1));
+    assert_eq!(l.query::<i64>("SELECT stable FROM disks WHERE id=1"), 1);
+    let mut timeout = both(1);
+    timeout[0]["timeout"] = json!(true);
+    l.tick(4200, "timer", timeout);
+    assert_eq!(l.query::<i64>("SELECT stable FROM disks WHERE id=1"), 1);
+    l.tick(6000, "timer", both(1));
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 6);
+    l.tick(7800, "timer", both(1));
+    assert_eq!(l.query::<i64>("SELECT stable FROM disks WHERE id=1"), 2);
+    assert!(l.tick(9600, "timer", both(1)).contains("恢复每 360 分钟"));
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE disk=2"),
+        2
+    );
+    assert_eq!(l.query::<i64>("SELECT due FROM disks WHERE id=1"), 31200);
+    assert_eq!(l.query::<i64>("SELECT sum(watch) FROM disks"), 0);
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE reason LIKE '%新增介质%'"),
+        1
+    );
+}
+
+#[test]
+fn boot_independent_but_coalesces_with_timer_and_only_one_catchup() {
+    let l = Lab::new();
+    for (at, source, n) in [
+        (0, "timer", 1),
+        (90, "boot", 1),
+        (300, "boot", 2),
+        (301, "timer", 2),
+        (200000, "timer", 3),
+        (200001, "timer", 3),
+        (200010, "boot", 3),
+    ] {
+        l.tick(at, source, vec![drive("a", "A", 0)]);
+        assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), n);
+    }
+}
+
+#[test]
+fn lock_contention_exits_without_duplicate_snapshot() {
+    let l = Lab::new();
+    l.check(0, vec![drive("a", "A", 0)]);
+    let lock = std::fs::File::open(l.0.path().join("replay.lock")).unwrap();
+    lock.lock().unwrap();
+    l.tick(50000, "timer", vec![drive("a", "A", 1)]);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 1);
+}
+
+#[test]
+fn repeated_missing_warning_field_is_not_recovery() {
+    let l = Lab::new();
+    let mut n = drive("a", "A", 0);
+    n["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(4);
+    l.check(0, vec![n.clone()]);
+    n["raw"]["nvme_smart_health_information_log"]["critical_warning"] = Value::Null;
+    for i in 1..=5 {
+        l.check(i * 1800, vec![n.clone()]);
+    }
+    assert_eq!(l.query::<i64>("SELECT stable FROM disks"), 0);
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 1);
+}

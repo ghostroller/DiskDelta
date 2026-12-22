@@ -12,6 +12,8 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub growth: Vec<String>,
     pub interrupted: bool,
+    pub media_growth: bool,
+    pub transition: Option<String>,
 }
 
 fn cumulative(key: &str) -> bool {
@@ -161,6 +163,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                     }
                 }
                 if old.is_some_and(|o| o.value < v) {
+                    out.media_growth |= !link(key);
                     out.growth.push(detail.clone());
                 }
                 if v > 0 || bad {
@@ -176,6 +179,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                     if matches!(key.as_str(), "pending" | "offline_uncorrectable")
                         && old.is_some_and(|o| o.value < v)
                     {
+                        out.media_growth |= !link(key);
                         out.growth.push(detail.clone());
                     }
                     // Keep the persistent signature independent of its first delta.

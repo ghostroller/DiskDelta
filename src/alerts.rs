@@ -85,6 +85,19 @@ pub fn record(
     {
         new.push(warnings);
     }
+    if let Some(transition) = &report.transition {
+        if new.is_empty() {
+            enqueue(
+                db,
+                c.at,
+                disk,
+                Some(snapshot),
+                &format!("{label}  {}  {transition}", local(c.at)),
+            )?;
+        } else {
+            new.push(transition.clone());
+        }
+    }
     if !new.is_empty() {
         let text = new.join(" / ");
         let advice = if text.contains("链路")
@@ -127,4 +140,41 @@ pub fn record(
         )?;
     }
     Ok(())
+}
+
+// Deliver only committed records. A failed attempt leaves this and later rows pending.
+pub fn flush(db: &Connection, send: impl Fn(&str) -> Result<()>) -> Result<()> {
+    for _ in 0..20 {
+        let pending = db
+            .query_row(
+                "SELECT id,body FROM notifications WHERE delivered_at IS NULL ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((id, body)) = pending else { break };
+        send(&body)?;
+        db.execute(
+            "UPDATE notifications SET delivered_at=? WHERE id=?",
+            params![chrono::Utc::now().timestamp(), id],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn session_failure_is_retried_and_delivery_is_recorded() {
+    let db = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+    enqueue(&db, 0, None, None, "sample").unwrap();
+    assert!(flush(&db, |_| anyhow::bail!("no session")).is_err());
+    let sent = std::cell::Cell::new(0);
+    for _ in 0..2 {
+        flush(&db, |s| {
+            assert_eq!(s, "sample");
+            sent.set(sent.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(sent.get(), 1);
 }
