@@ -295,69 +295,80 @@ pub fn events(
     .map_err(read_error)
 }
 
-pub fn overview(db: &Connection) -> Result<Overview> {
-    // Keep this snapshot consistent across the join, release it before rendering.
+/// Compose reads on one SQLite snapshot. Nested queries join the caller's
+/// transaction. Only owned values leave the worker for display.
+pub fn consistent<T>(db: &Connection, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if !db.is_autocommit() {
+        return query(db);
+    }
     let tx = db.unchecked_transaction().map_err(read_error)?;
-    let last = tx
-        .query_row(&format!("{RUN} ORDER BY id DESC LIMIT 1"), [], run_row)
-        .optional()
-        .map_err(read_error)?;
-    let pending = tx.query_row(
-        "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut view = Overview {
-        last,
-        pending,
-        ..Default::default()
-    };
-    {
-        let mut slots=tx.prepare("SELECT present,retry_at,last_snapshot FROM slots WHERE last_snapshot IS NOT NULL ORDER BY path,kind")?;
-        let mut rows = slots.query([])?;
-        while let Some(r) = rows.next()? {
-            view.slots.push(Slot {
-                present: r.get(0)?,
-                retry_at: r.get(1)?,
-                snapshot: snapshot(&tx, r.get(2)?)?,
+    let data = query(&tx)?;
+    tx.commit().map_err(read_error)?;
+    Ok(data)
+}
+
+pub fn overview(db: &Connection) -> Result<Overview> {
+    consistent(db, |tx| {
+        let last = tx
+            .query_row(&format!("{RUN} ORDER BY id DESC LIMIT 1"), [], run_row)
+            .optional()
+            .map_err(read_error)?;
+        let pending = tx.query_row(
+            "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut view = Overview {
+            last,
+            pending,
+            ..Default::default()
+        };
+        {
+            let mut slots=tx.prepare("SELECT present,retry_at,last_snapshot FROM slots WHERE last_snapshot IS NOT NULL ORDER BY path,kind")?;
+            let mut rows = slots.query([])?;
+            while let Some(r) = rows.next()? {
+                view.slots.push(Slot {
+                    present: r.get(0)?,
+                    retry_at: r.get(1)?,
+                    snapshot: snapshot(tx, r.get(2)?)?,
+                });
+            }
+        }
+        for disk in db::disks(tx)? {
+            let present = view
+                .slots
+                .iter()
+                .any(|s| s.present && s.snapshot.disk == Some(disk.id));
+            let Some(latest) = history(tx, Some(disk.id), 0, 1)?.pop() else {
+                continue;
+            };
+            let valid = if latest.valid {
+                Some(latest.clone())
+            } else {
+                tx.query_row(
+                    &format!("{SNAP} WHERE s.disk=? AND s.valid ORDER BY s.id DESC LIMIT 1"),
+                    [disk.id],
+                    snapshot_row,
+                )
+                .optional()?
+            };
+            let alert = tx
+                .query_row(
+                    "SELECT body FROM notifications WHERE disk=? ORDER BY id DESC LIMIT 1",
+                    [disk.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            view.disks.push(DiskView {
+                disk,
+                present,
+                latest,
+                valid,
+                alert,
             });
         }
-    }
-    for disk in db::disks(&tx)? {
-        let present = view
-            .slots
-            .iter()
-            .any(|s| s.present && s.snapshot.disk == Some(disk.id));
-        let Some(latest) = history(&tx, Some(disk.id), 0, 1)?.pop() else {
-            continue;
-        };
-        let valid = if latest.valid {
-            Some(latest.clone())
-        } else {
-            tx.query_row(
-                &format!("{SNAP} WHERE s.disk=? AND s.valid ORDER BY s.id DESC LIMIT 1"),
-                [disk.id],
-                snapshot_row,
-            )
-            .optional()?
-        };
-        let alert = tx
-            .query_row(
-                "SELECT body FROM notifications WHERE disk=? ORDER BY id DESC LIMIT 1",
-                [disk.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        view.disks.push(DiskView {
-            disk,
-            present,
-            latest,
-            valid,
-            alert,
-        });
-    }
-    tx.commit()?;
-    Ok(view)
+        Ok(view)
+    })
 }
 
 /// Convert one newest-first history page to insertion order. Missing, failed

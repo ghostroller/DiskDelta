@@ -132,3 +132,27 @@ fn raw_is_loaded_only_on_request_and_comparisons_cannot_cross_disks() {
     f.pair = [Some(1), Some(3)];
     assert!(load(&s, &f).unwrap().comparison.unwrap().is_err());
 }
+
+#[test]
+fn unconfirmed_only_drive_keeps_health_evidence_on_both_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = db::open(&dir.path().join("replay.sqlite")).unwrap();
+    let mut fixture: Replay =
+        serde_json::from_str(include_str!("../../examples/check-1.json")).unwrap();
+    fixture.devices[0].raw["serial_number"] = serde_json::Value::Null;
+    fixture.devices[0].raw["nvme_smart_health_information_log"]["critical_warning"] = 4.into();
+    engine::check(&mut db, &Default::default(), "manual", Some(&fixture)).unwrap();
+    drop(db);
+    let ctx = Context::default();
+    setup(&ctx);
+    let mut app = Desktop::new(&ctx, source(&dir));
+    wait(&mut app, &ctx);
+    for tab in [Tab::Overview, Tab::History] {
+        app.filter.show(tab, None);
+        app.reload(&ctx);
+        wait(&mut app, &ctx);
+        let text = frame(&mut app, &ctx, 1120., vec![]);
+        assert!(text.contains("可靠性下降"), "{tab:?}: {text}");
+        assert!(!text.contains("设为起点"));
+    }
+}

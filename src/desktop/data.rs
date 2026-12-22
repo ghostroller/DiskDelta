@@ -61,76 +61,78 @@ pub struct Page {
 
 pub fn load(source: &Source, f: &Filter) -> Result<Page> {
     let db = query::open(&source.dir, source.offline)?;
-    let mut home = query::overview(&db)?;
-    home.disks
-        .sort_by_key(|d| (!d.present, !d.disk.watch, d.disk.id));
-    let selected = if f.unconfirmed || f.tab == Tab::Events {
-        f.disk
-    } else {
-        f.disk.or_else(|| home.disks.first().map(|d| d.disk.id))
-    };
-    let mut data = Page {
-        home,
-        selected,
-        ..Default::default()
-    };
-    let n = match f.tab {
-        Tab::Overview => 120,
-        _ => PAGE,
-    };
-    match f.tab {
-        Tab::Overview | Tab::History if selected.is_some() || f.unconfirmed => {
-            data.history = query::history(&db, selected, f.offset, n + 1)?;
-            data.more = data.history.len() > n;
-            data.history.truncate(n);
-            if f.tab == Tab::History
-                && let Some(id) = selected
-                && f.pair[0].is_some() == f.pair[1].is_some()
-            {
-                data.comparison = Some(query::compare(
-                    &db,
-                    id,
-                    f.pair[0],
-                    f.pair[1],
-                    f.mode == 1,
-                    f.mode == 2,
-                ));
+    query::consistent(&db, |db| {
+        let mut home = query::overview(db)?;
+        home.disks
+            .sort_by_key(|d| (!d.present, !d.disk.watch, d.disk.id));
+        let selected = if f.unconfirmed || f.tab == Tab::Events {
+            f.disk
+        } else {
+            f.disk.or_else(|| home.disks.first().map(|d| d.disk.id))
+        };
+        let mut data = Page {
+            home,
+            selected,
+            ..Default::default()
+        };
+        let n = match f.tab {
+            Tab::Overview => 120,
+            _ => PAGE,
+        };
+        match f.tab {
+            Tab::Overview | Tab::History if selected.is_some() || f.tab == Tab::History => {
+                data.history = query::history(db, selected, f.offset, n + 1)?;
+                data.more = data.history.len() > n;
+                data.history.truncate(n);
+                if f.tab == Tab::History
+                    && let Some(id) = selected
+                    && f.pair[0].is_some() == f.pair[1].is_some()
+                {
+                    data.comparison = Some(query::compare(
+                        db,
+                        id,
+                        f.pair[0],
+                        f.pair[1],
+                        f.mode == 1,
+                        f.mode == 2,
+                    ));
+                }
             }
+            Tab::Events => {
+                match f.event_view {
+                    1 => data.runs = query::gaps(db, f.offset, n + 1)?,
+                    2 => data.runs = query::scans(db, f.offset, n + 1)?,
+                    _ => data.events = query::events(db, selected, f.offset, n + 1)?,
+                };
+                data.more = data.runs.len() > n || data.events.len() > n;
+                data.runs.truncate(n);
+                data.events.truncate(n);
+            }
+            _ => {}
         }
-        Tab::Events => {
-            match f.event_view {
-                1 => data.runs = query::gaps(&db, f.offset, n + 1)?,
-                2 => data.runs = query::scans(&db, f.offset, n + 1)?,
-                _ => data.events = query::events(&db, selected, f.offset, n + 1)?,
-            };
-            data.more = data.runs.len() > n || data.events.len() > n;
-            data.runs.truncate(n);
-            data.events.truncate(n);
-        }
-        _ => {}
-    }
-    data.evidence = match f.evidence {
-        None => None,
-        Some(Evidence::Raw(id)) => {
-            let r = query::raw(&db, id)?;
-            Some(format!(
-                "快照 #{id}    退出码 {}\n{}\n{}",
-                r.exit, r.stderr, r.stdout
-            ))
-        }
-        Some(Evidence::Scan(id)) => {
-            let r = query::scan(&db, id)?;
-            Some(format!(
-                "运行 #{id}    退出码 {}   {}\n{}\n{}\n{}",
-                r.exit.map_or_else(|| "未知".into(), |e| e.to_string()),
-                if r.timeout { "超时" } else { "" },
-                r.run.problem,
-                r.stderr,
-                r.stdout
-            ))
-        }
-    };
-    Ok(data)
+        data.evidence = match f.evidence {
+            None => None,
+            Some(Evidence::Raw(id)) => {
+                let r = query::raw(db, id)?;
+                Some(format!(
+                    "快照 #{id}    退出码 {}\n{}\n{}",
+                    r.exit, r.stderr, r.stdout
+                ))
+            }
+            Some(Evidence::Scan(id)) => {
+                let r = query::scan(db, id)?;
+                Some(format!(
+                    "运行 #{id}    退出码 {}   {}\n{}\n{}\n{}",
+                    r.exit.map_or_else(|| "未知".into(), |e| e.to_string()),
+                    if r.timeout { "超时" } else { "" },
+                    r.run.problem,
+                    r.stderr,
+                    r.stdout
+                ))
+            }
+        };
+        Ok(data)
+    })
 }
 
 pub fn trigger(t: &str) -> &str {

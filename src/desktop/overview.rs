@@ -155,8 +155,9 @@ pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &m
             ui.colored_label(
                 WARN,
                 format!(
-                    "待确认    {}    {}    {}",
+                    "待确认    {}    {}    {}    {}",
                     s.path,
+                    local(s.at),
                     s.reading.state.label(),
                     s.reading.detail
                 ),
@@ -169,6 +170,9 @@ pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &m
                 f.unconfirmed = true;
             }
         });
+        if !s.reason.is_empty() {
+            ui.label(&s.reason);
+        }
     }
     let Some(disk) = d
         .home

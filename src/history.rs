@@ -212,9 +212,7 @@ pub fn compare(
     abnormal_only: bool,
 ) -> Result<Comparison> {
     ensure!(!(changed_only && abnormal_only), "请选择一种对比视图");
-    let tx = db.unchecked_transaction()?;
-    let [a, b] = pair(&tx, disk, from, to)?;
-    tx.commit()?;
+    let [a, b] = query::consistent(db, |tx| pair(tx, disk, from, to))?;
     let unknown = Metrics::new();
     let rows = differences(
         if a.valid && a.reading.valid() {
