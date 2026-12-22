@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use std::path::Path;
 
-pub const VERSION: i64 = 7;
+pub const VERSION: i64 = 8;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path)?;
@@ -33,6 +33,9 @@ pub fn open(path: &Path) -> Result<Connection> {
         tx.execute_batch(include_str!("007.sql"))?;
         crate::cadence::restore_ata_watch(&tx)?;
         crate::events::restore_watch(&tx, path)?;
+    }
+    if version < 8 {
+        tx.execute_batch(include_str!("008.sql"))?;
         restore_conflicts(&tx)?;
     }
     tx.commit()?;
@@ -90,12 +93,26 @@ fn record_duplicates(db: &Connection, keys: &[&Identity]) -> Result<()> {
     Ok(())
 }
 
+// A bridge may drop the WWN on the very next read. Keep contradictory
+// identifiers disputed even if the two devices were never seen together.
+fn record_conflicts(db: &Connection, known: &[Disk], key: &Identity) -> Result<()> {
+    for disk in known {
+        let old = &disk.identity;
+        if old.overlaps(key) && old.merge(key).is_none() {
+            record_duplicates(db, &[old, key])?;
+        }
+    }
+    Ok(())
+}
+
 fn restore_conflicts(db: &Connection) -> Result<()> {
-    // Prior versions already left simultaneous duplicates unassigned.
+    // Prior versions left simultaneous duplicates and incompatible matches
+    // unassigned, but v7 persisted only simultaneous collisions.
     // Examine one run at a time, without loading raw SMART output.
     let mut stmt =
         db.prepare("SELECT run,reading FROM snapshots WHERE disk IS NULL ORDER BY run")?;
     let mut rows = stmt.query([])?;
+    let known = disks(db)?;
     let mut run = None;
     let mut group: Vec<Identity> = Vec::new();
     while let Some(row) = rows.next()? {
@@ -107,6 +124,7 @@ fn restore_conflicts(db: &Connection) -> Result<()> {
         }
         let reading: Reading = serde_json::from_str(&row.get::<_, String>(1)?)?;
         if reading.identity.reliable() {
+            record_conflicts(db, &known, &reading.identity)?;
             group.push(reading.identity);
         }
     }
@@ -129,6 +147,9 @@ pub fn identify(db: &Connection, keys: &[&Identity]) -> Result<Vec<Option<i64>>>
     let candidates: Vec<Option<Vec<&Disk>>> = keys
         .iter()
         .map(|key| -> Result<_> {
+            // Keep the initial incompatible match pending. Future readings
+            // must independently identify the device via a reliable key.
+            record_conflicts(db, &known, key)?;
             let tuple_conflict = !conflicts.is_empty()
                 && key.tuple().is_some()
                 && conflicts.contains(&serde_json::to_string(&key.tuple())?);
@@ -159,13 +180,9 @@ pub fn identify(db: &Connection, keys: &[&Identity]) -> Result<Vec<Option<i64>>>
         .collect::<Result<_>>()?;
     let mut result = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
-        let duplicate = keys
-            .iter()
-            .enumerate()
-            .any(|(j, k)| j != i && key.overlaps(k));
         let id = match candidates[i].as_deref() {
             None => None,
-            _ if !key.reliable() || duplicate => None,
+            _ if !key.reliable() => None,
             Some([]) => {
                 db.execute(
                     "INSERT INTO disks(identity,due) VALUES(?1,0)",

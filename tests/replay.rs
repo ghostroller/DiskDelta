@@ -618,6 +618,106 @@ fn duplicate_identity_does_not_become_unique_on_a_timer_or_unplug() {
     assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 0);
 }
 
+fn with_wwn(path: &str, id: u64, errors: u64) -> Value {
+    let mut d = drive(path, "CLONE", errors);
+    d["raw"]["wwn"] = json!({"naa":5,"oui":123,"id":id});
+    d
+}
+
+#[test]
+fn sequential_wwn_conflict_survives_restarts_and_path_changes() {
+    let l = Lab::new();
+    l.check(0, vec![with_wwn("a", 10, 0)]);
+    assert!(l.check(60, vec![with_wwn("a", 11, 27)]).contains("待确认"));
+    for (t, path) in [(120, "a"), (180, "b")] {
+        let out = l.check(t, vec![drive(path, "CLONE", 27)]);
+        assert!(!out.contains("新增介质错误"), "{out}");
+    }
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM snapshots"), 1);
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 0);
+    let mut serial = event("ambiguous", 210, "io", "b");
+    serial["serial"] = json!("CLONE");
+    l.input(
+        json!({"at":240,"devices":[with_wwn("b",11,27)],"events":[serial]}),
+        &[],
+    );
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM events"), 0);
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE disk=2 AND reason LIKE '%建立基线%'"),
+        1
+    );
+    l.check(300, vec![with_wwn("b", 10, 0), with_wwn("c", 11, 27)]);
+    assert_eq!(
+        l.query::<i64>("SELECT last_disk FROM slots WHERE path='b'"),
+        1
+    );
+    assert_eq!(
+        l.query::<i64>("SELECT last_disk FROM slots WHERE path='c'"),
+        2
+    );
+    assert_eq!(l.query::<i64>("SELECT sum(watch) FROM disks"), 0);
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM notifications WHERE disk IS NOT NULL"),
+        0
+    );
+}
+
+#[test]
+fn upgrade_recovers_v7_cross_run_conflicts_without_rewriting_history() {
+    let l = Lab::new();
+    let db = l.db();
+    for sql in [
+        include_str!("../src/001.sql"),
+        include_str!("../src/002.sql"),
+        include_str!("../src/003.sql"),
+        include_str!("../src/004.sql"),
+        include_str!("../src/005.sql"),
+        include_str!("../src/006.sql"),
+        include_str!("../src/007.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    for (run, disk, wwn) in [(1, Some(1), 10), (2, None, 11)] {
+        let raw = with_wwn("a", wwn, 0)["raw"].to_string();
+        let reading = diskdelta::smart::parse(&raw, "", 0);
+        if disk.is_some() {
+            db.execute(
+                "INSERT INTO disks(identity,due) VALUES(?,0)",
+                [serde_json::to_string(&reading.identity).unwrap()],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO runs(at,trigger,scan,problem) VALUES(?,'manual','','')",
+            [run],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO snapshots(run,disk,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+            VALUES(?,?,?,'a','nvme',?,'',0,?,1,'v4','original')",
+            rusqlite::params![
+                run,
+                disk,
+                run,
+                raw,
+                serde_json::to_string(&reading).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    drop(db);
+    l.check(120, vec![drive("x", "CLONE", 27)]);
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM snapshots"), 1);
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM identity_conflicts WHERE serial='CLONE'"),
+        1
+    );
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v4' AND reason='original'"),
+        2
+    );
+}
+
 #[test]
 fn pending_alert_cooldown_is_limited_to_one_occupant() {
     let l = Lab::new();
