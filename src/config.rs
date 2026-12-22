@@ -80,6 +80,25 @@ impl Config {
 }
 
 pub fn doctor(cfg: &Config, dir: &Path) -> Result<()> {
+    inspect(cfg, dir, |line, warning| {
+        if warning {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    })
+}
+
+/// Explicit, live dependency check for the desktop. Include completed checks
+/// in the error too, so a missing smartctl does not hide other missing tools.
+pub fn diagnostics(cfg: &Config, dir: &Path) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    inspect(cfg, dir, |line, _| lines.push(line))
+        .map_err(|error| anyhow::anyhow!("{}\n{error:#}", lines.join("\n")))?;
+    Ok(lines)
+}
+
+fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Result<()> {
     use std::process::Command;
     let optional: &[&str] = match env::consts::OS {
         "linux" => &[
@@ -103,7 +122,10 @@ pub fn doctor(cfg: &Config, dir: &Path) -> Result<()> {
         ],
         _ => &[],
     };
-    println!("SQLite {}  数据目录 {}", rusqlite::version(), dir.display());
+    emit(
+        format!("SQLite {}  数据目录 {}", rusqlite::version(), dir.display()),
+        false,
+    );
     let mut tools: Vec<PathBuf> = optional.iter().map(PathBuf::from).collect();
     if cfg!(windows) {
         tools.push(
@@ -112,30 +134,86 @@ pub fn doctor(cfg: &Config, dir: &Path) -> Result<()> {
         );
     }
     for path in tools {
-        println!(
-            "{}  {}",
-            if path.is_file() {
-                "存在"
-            } else {
-                "缺少，相关功能受限"
-            },
-            path.display()
+        emit(
+            format!(
+                "{}  {}",
+                if path.is_file() {
+                    "存在"
+                } else {
+                    "缺少，相关功能受限"
+                },
+                path.display()
+            ),
+            false,
         );
     }
     let version = crate::process::checked(Command::new(&cfg.smartctl).arg("-V"))?;
-    println!(
-        "{}  {}",
-        cfg.smartctl.display(),
-        version.lines().next().unwrap_or_default()
+    emit(
+        format!(
+            "{}  {}",
+            cfg.smartctl.display(),
+            version.lines().next().unwrap_or_default()
+        ),
+        false,
     );
     let scan = crate::collect::scan(cfg, None)?;
     if let Some(warning) = scan.warning {
-        eprintln!("{warning}");
+        emit(warning, true);
     }
-    println!(
-        "扫描发现 {} 个设备路径，读取权限和桥接支持需通过 check 验证",
-        scan.devices.len()
+    emit(
+        format!(
+            "扫描发现 {} 个设备路径，读取权限和桥接支持需通过 check 验证",
+            scan.devices.len()
+        ),
+        false,
     );
+    Ok(())
+}
+
+#[test]
+fn diagnostic_error_keeps_completed_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        smartctl: dir.path().join("missing-smartctl"),
+        ..Config::default()
+    };
+    let error = diagnostics(&cfg, dir.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("SQLite")
+            && error.contains("missing-smartctl")
+            && error.contains("无法启动")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_and_cli_share_diagnostics_including_scan_warnings() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let cfg = Config {
+        smartctl: dir.path().join("模拟 smartctl"),
+        ..Config::default()
+    };
+    fs::write(
+        &cfg.smartctl,
+        r#"#!/bin/sh
+case "$*" in
+  -V) echo 'smartctl simulated' ;;
+  '--scan -j') echo '{"devices":[{"name":"test"}]}'; echo 'partial scan' >&2; exit 2 ;;
+  *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&cfg.smartctl, fs::Permissions::from_mode(0o700))?;
+    let desktop = diagnostics(&cfg, dir.path())?;
+    let mut cli = Vec::new();
+    inspect(&cfg, dir.path(), |line, warning| {
+        assert_eq!(warning, line.contains("partial scan"));
+        cli.push(line);
+    })?;
+    assert_eq!(desktop, cli);
+    assert!(desktop.iter().any(|line| line.contains("partial scan")));
+    assert!(desktop.last().unwrap().contains("扫描发现 1 个设备路径"));
     Ok(())
 }
 
