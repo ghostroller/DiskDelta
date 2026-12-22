@@ -60,6 +60,27 @@ fn managed(path: &Path) -> Result<Option<String>> {
     Ok(Some(data))
 }
 
+// launchd rejects group/world writable jobs. fs::write alone preserves an
+// existing unsafe mode and otherwise depends on the invoking shell's umask.
+fn write_job(path: &Path, data: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    file.write_all(data.as_bytes())?;
+    Ok(())
+}
+
 struct Scheduler<'a> {
     exe: &'a str,
     dir: &'a str,
@@ -99,6 +120,9 @@ impl Scheduler<'_> {
                     .replace('%', "%%")
             )
         };
+        // Preflight both triggers before touching the first one. A conflicting
+        // periodic job must not leave a newly enabled boot job behind.
+        let mut jobs = Vec::new();
         for (kind, when) in [
             ("boot", "OnBootSec=2min"),
             ("timer", "OnCalendar=*-*-* *:00,30:00\nPersistent=true"),
@@ -108,19 +132,22 @@ impl Scheduler<'_> {
             let service = root.join(format!("diskdelta-{kind}.service"));
             let installed = managed(&timer)?.is_some();
             let has_service = managed(&service)?.is_some();
+            jobs.push((kind, when, unit, timer, service, installed, has_service));
+        }
+        for (kind, when, unit, timer, service, installed, has_service) in jobs {
             match action {
                 Action::Install => {
-                    fs::write(
+                    write_job(
                         &service,
-                        format!(
-                            "# Managed by DiskDelta\n[Service]\nType=oneshot\nExecStart=:{} --data-dir {} check --trigger {kind}\n",
-                            quote(self.exe),
+                        &format!(
+                            "# Managed by DiskDelta\n[Service]\nType=oneshot\nExecStart={} --data-dir {} check --trigger {kind}\n",
+                            quote(&format!(":{}", self.exe)),
                             quote(self.dir)
                         ),
                     )?;
-                    fs::write(
+                    write_job(
                         &timer,
-                        format!(
+                        &format!(
                             "# Managed by DiskDelta\n[Timer]\n{when}\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"
                         ),
                     )?;
@@ -163,12 +190,19 @@ impl Scheduler<'_> {
                 .replace('<', "&lt;")
                 .replace('>', "&gt;")
         };
+        let mut jobs = Vec::new();
         for kind in ["boot", "timer"] {
             let label = format!("local.diskdelta.{kind}");
             let target = format!("system/{label}");
             let file = root.join(format!("{label}.plist"));
             let old = managed(&file)?;
             let loaded = !ctl(&["print", &target])?.is_empty();
+            if matches!(action, Action::Install) {
+                ensure!(!loaded || old.is_some(), "已有同名任务 {label}");
+            }
+            jobs.push((kind, label, target, file, old, loaded));
+        }
+        for (kind, label, target, file, old, loaded) in jobs {
             match action {
                 Action::Install => {
                     let (prefix, when) = if kind == "boot" {
@@ -199,14 +233,13 @@ impl Scheduler<'_> {
                         xml(self.dir)
                     );
                     if old.as_ref() != Some(&data) {
-                        ensure!(!loaded || old.is_some(), "已有同名任务 {label}");
                         if loaded {
                             ctl(&["bootout", &target])?;
                         }
-                        fs::write(&file, data)?;
                     } else if loaded {
                         continue;
                     }
+                    write_job(&file, &data)?;
                     ctl(&["bootstrap", "system", path_text(&file)?])?;
                 }
                 Action::Uninstall => {
@@ -247,8 +280,12 @@ Register-ScheduledTask -TaskName $name -TaskPath '\' -Description $owner -Action
 $ErrorActionPreference = 'Stop'
 $owner = 'Managed by DiskDelta'
 $name = $env:DD_NAME
-$task = Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\' -and $_.TaskName -eq $name }}
-if ($task -and $task.Description -ne $owner) {{ throw 'Task name in use' }}
+$names = @('DiskDelta-Boot','DiskDelta-Timer','DiskDelta-Logon')
+$jobs = Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\' -and $_.TaskName -in $names }}
+foreach ($job in $jobs) {{
+    if ($job.Description -ne $owner) {{ throw ('Task name in use: ' + $job.TaskName) }}
+}}
+$task = $jobs | Where-Object {{ $_.TaskName -eq $name }}
 {body}
 "#
         );
@@ -379,6 +416,21 @@ mod tests {
                         assert!(!script.contains(get("DD_EXE")));
                         assert!(get("DD_ARGS").starts_with(r#"--data-dir "C:\$weird & 'path" "#));
                         assert!(script.contains("Task name in use"));
+                        assert!(
+                            script.contains("foreach ($job in $jobs)")
+                                && script.contains("DiskDelta-Logon")
+                        );
+                        // Parse one copy of each generated script on Windows.
+                        // Creating a ScriptBlock does not invoke it.
+                        #[cfg(windows)]
+                        if name == "DiskDelta-Boot" {
+                            process::checked(
+                                Command::new(cmd.get_program())
+                                    .args(["-NoProfile", "-NonInteractive", "-Command",
+                                        "$ErrorActionPreference='Stop'; [void][scriptblock]::Create($env:DD_PARSE_ONLY)"])
+                                    .env("DD_PARSE_ONLY", script),
+                            )?;
+                        }
                         if script.contains("Register-ScheduledTask") {
                             assert!(
                                 script.contains("-StartWhenAvailable") && script.contains("-Force")
@@ -423,7 +475,7 @@ mod tests {
                 assert!(read("diskdelta-boot.timer")?.contains("OnBootSec=2min"));
                 assert!(read("diskdelta-timer.timer")?.contains("00,30:00\nPersistent=true"));
                 assert!(read("diskdelta-boot.service")?.contains(
-                    r#"ExecStart=:"/Disk & Delta" --data-dir "/data <&> %%u $HOME" check --trigger boot"#
+                    r#"ExecStart=":/Disk & Delta" --data-dir "/data <&> %%u $HOME" check --trigger boot"#
                 ));
             }
             manage(Action::Uninstall)?;
@@ -449,6 +501,75 @@ mod tests {
             assert!(scheduler.systemd(action, temp.path()).is_err());
             assert_eq!(fs::read_to_string(&file)?, "unrelated");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_conflict_is_detected_before_boot_registration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let scheduler = Scheduler {
+            exe: "/usr/local/bin/diskdelta",
+            dir: "/data",
+            run: &|cmd| {
+                // Only a read-only launchd lookup is expected in the preflight.
+                assert_eq!(cmd.get_program(), "/bin/launchctl");
+                assert_eq!(cmd.get_args().next().unwrap(), "print");
+                Ok(process::Output {
+                    exit: 113,
+                    ..Default::default()
+                })
+            },
+        };
+        fs::write(root.join("diskdelta-timer.service"), "someone else's unit")?;
+        fs::write(
+            root.join("local.diskdelta.timer.plist"),
+            "someone else's plist",
+        )?;
+        assert!(scheduler.systemd(Action::Install, root).is_err());
+        assert!(scheduler.launchd(Action::Install, root).is_err());
+        assert_eq!(root.read_dir()?.count(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updates_fix_writable_job_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("test.plist");
+        fs::write(&file, "old")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666))?;
+        write_job(&file, "new")?;
+        assert_eq!(fs::metadata(file)?.permissions().mode() & 0o777, 0o644);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_can_parse_generated_units() -> Result<()> {
+        let verifier = Path::new("/usr/bin/systemd-analyze");
+        if !verifier.exists() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let exe = root.join("Disk Delta %u");
+        std::os::unix::fs::symlink("/bin/true", &exe)?;
+        Scheduler {
+            exe: path_text(&exe)?,
+            dir: "/data $HOME %u",
+            run: &|_| Ok(process::Output::default()),
+        }
+        .systemd(Action::Install, root)?;
+        process::checked(
+            Command::new(verifier)
+                .args(["verify", "--man=no"])
+                .arg(root.join("diskdelta-boot.timer"))
+                .arg(root.join("diskdelta-timer.timer"))
+                .arg(root.join("diskdelta-boot.service"))
+                .arg(root.join("diskdelta-timer.service")),
+        )?;
         Ok(())
     }
 }

@@ -97,8 +97,11 @@ fn linux_command(caller: u32, info: &str, text: &str) -> Result<Command> {
     let user: u32 = property("User").parse()?;
     let name = property("Name");
     ensure!(
-        property("Class") == "user"
-            && property("Active") == "yes"
+        matches!(
+            property("Class"),
+            "user" | "user-early" | "user-light" | "user-early-light"
+        ) && property("Active") == "yes"
+            && property("Remote") != "yes"
             && matches!(property("Type"), "x11" | "wayland")
             && !name.is_empty()
             && !name.starts_with('-')
@@ -250,7 +253,23 @@ mod tests {
             "/usr/bin/notify-send"
         );
         assert!(linux_command(1001, info, "").is_err());
-        for change in [("yes", "no"), ("wayland", "tty"), ("user", "greeter")] {
+        assert!(linux_command(0, &format!("{info}Remote=yes\n"), "").is_err());
+        for class in ["user-early", "user-light", "user-early-light"] {
+            assert!(
+                linux_command(
+                    0,
+                    &info.replace("Class=user", &format!("Class={class}")),
+                    ""
+                )
+                .is_ok()
+            );
+        }
+        for change in [
+            ("yes", "no"),
+            ("wayland", "tty"),
+            ("user", "greeter"),
+            ("user", "user-incomplete"),
+        ] {
             assert!(linux_command(0, &info.replace(change.0, change.1), "").is_err());
         }
     }
