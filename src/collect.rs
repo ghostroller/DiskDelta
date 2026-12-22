@@ -48,26 +48,57 @@ pub struct Capture {
 
 pub struct Scan {
     pub devices: Vec<Device>,
-    pub raw: String,
+    pub output: Output,
     pub warning: Option<String>,
+}
+
+#[derive(Debug)]
+struct FailedScan(Output);
+
+impl std::fmt::Display for FailedScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("smartctl 扫描失败")
+    }
+}
+
+/// A malformed reply still belongs to this run, even when no devices were found.
+pub fn scan_output(scanned: &Result<Scan>) -> Option<&Output> {
+    match scanned {
+        Ok(scan) => Some(&scan.output),
+        Err(e) => e.downcast_ref::<FailedScan>().map(|e| &e.0),
+    }
 }
 
 pub fn scan(cfg: &Config, replay: Option<&Replay>) -> Result<Scan> {
     if let Some(replay) = replay {
         let devices: Vec<_> = replay.devices.iter().map(|f| f.device.clone()).collect();
         return Ok(Scan {
-            raw: serde_json::to_string(&devices)?,
+            output: Output {
+                stdout: serde_json::to_string(&devices)?,
+                ..Default::default()
+            },
             devices,
             warning: None,
         });
     }
-    parse_scan(process::run(
+    parse_scan(process::capture(
         Command::new(&cfg.smartctl).args(["--scan", "-j"]),
         cfg.timeout_seconds,
     )?)
 }
 
-fn parse_scan(out: Output) -> Result<Scan> {
+fn parse_scan(output: Output) -> Result<Scan> {
+    match parse_devices(&output) {
+        Ok((devices, warning)) => Ok(Scan {
+            devices,
+            warning,
+            output,
+        }),
+        Err(e) => Err(e.context(FailedScan(output))),
+    }
+}
+
+fn parse_devices(out: &Output) -> Result<(Vec<Device>, Option<String>)> {
     let mut notes = Vec::new();
     if out.timeout {
         notes.push("smartctl 扫描超时".to_string());
@@ -78,8 +109,9 @@ fn parse_scan(out: Output) -> Result<Scan> {
     if !out.stderr.trim().is_empty() {
         notes.push(out.stderr.trim().chars().take(512).collect());
     }
-    let (devices, warning) = smart::scan(&out.stdout)
-        .with_context(|| format!("smartctl 扫描失败 {}", notes.join(" / ")))?;
+    ensure!(!out.truncated, "{}", notes.join(" / "));
+    let (devices, warning) =
+        smart::scan(&out.stdout).with_context(|| format!("解析采集结果 {}", notes.join(" / ")))?;
     if let Some(text) = warning
         && !notes.contains(&text)
     {
@@ -87,15 +119,11 @@ fn parse_scan(out: Output) -> Result<Scan> {
     }
     ensure!(
         !devices.is_empty() || notes.is_empty(),
-        "smartctl 扫描失败 {}",
+        "{}",
         notes.join(" / ")
     );
     let warning = (!notes.is_empty()).then(|| format!("扫描可能不完整 {}", notes.join(" / ")));
-    Ok(Scan {
-        devices,
-        raw: out.stdout,
-        warning,
-    })
+    Ok((devices, warning))
 }
 
 pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
@@ -114,9 +142,10 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
             stderr: f.stderr.clone(),
             exit: f.exit,
             timeout: f.timeout,
+            truncated: false,
         })
     } else {
-        process::run(
+        process::capture(
             Command::new(&cfg.smartctl).args(smart::args(&device)),
             cfg.timeout_seconds,
         )
@@ -146,9 +175,12 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
         reading.identity.capacity.get_or_insert(size);
         event_path = path;
     }
+    if output.truncated {
+        reading.state = State::Failed;
+    }
     if output.timeout {
         reading.state = State::Timeout;
-        reading.detail = "smartctl 查询超时".into();
+        reading.detail = format!("smartctl 查询超时 {}", reading.detail);
     }
     Capture {
         enumerated: true,

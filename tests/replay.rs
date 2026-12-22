@@ -575,7 +575,7 @@ fn clock_correction_does_not_reissue_the_same_warning_or_hide_a_changed_one() {
     assert!(l.check(80000, vec![n]).contains("介质只读"));
     assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 3);
     assert_eq!(
-        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v2'"),
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v3'"),
         4
     );
 }

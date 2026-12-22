@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, bail};
 use std::io::{Read, sink};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,21 +12,75 @@ pub struct Output {
     pub stderr: String,
     pub exit: i32,
     pub timeout: bool,
+    pub truncated: bool,
 }
 
-fn drain(mut pipe: impl Read) -> std::io::Result<String> {
-    const LIMIT: u64 = 8 * 1024 * 1024;
-    let mut data = vec![];
-    pipe.by_ref().take(LIMIT + 1).read_to_end(&mut data)?;
-    if data.len() > LIMIT as usize {
-        std::io::copy(&mut pipe, &mut sink())?;
-        return Err(std::io::Error::other("命令输出超过 8 MiB"));
+const LIMIT: usize = 8 * 1024 * 1024;
+
+// Keep the prefix accessible even if a descendant holds the pipe past timeout.
+struct Pipe {
+    data: Arc<Mutex<Vec<u8>>>,
+    reader: thread::JoinHandle<std::io::Result<()>>,
+}
+
+impl Pipe {
+    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let storage = Arc::clone(&data);
+        let reader = thread::spawn(move || {
+            let mut buf = [0; 16384];
+            loop {
+                let n = match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                let mut data = storage.lock().unwrap();
+                let take = n.min(LIMIT + 1 - data.len());
+                data.extend_from_slice(&buf[..take]);
+                if data.len() > LIMIT {
+                    drop(data);
+                    std::io::copy(&mut pipe, &mut sink())?;
+                    break;
+                }
+            }
+            Ok(())
+        });
+        Self { data, reader }
     }
-    Ok(String::from_utf8(data)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+
+    fn finish(self) -> Result<(String, bool)> {
+        if self.reader.is_finished() {
+            self.reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("命令输出读取线程中断"))??;
+        }
+        let mut bytes = std::mem::take(&mut *self.data.lock().unwrap());
+        let truncated = bytes.len() > LIMIT;
+        bytes.truncate(LIMIT);
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok((text, truncated))
+    }
 }
 
 pub fn run(cmd: &mut Command, seconds: u64) -> Result<Output> {
+    let out = capture(cmd, seconds)?;
+    if out.truncated {
+        bail!("命令输出超过 8 MiB");
+    }
+    Ok(out)
+}
+
+/// SMART callers retain partial evidence and report truncation. Other callers
+/// reject oversized replies via run() to avoid acting on incomplete results.
+pub fn capture(cmd: &mut Command, seconds: u64) -> Result<Output> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -37,17 +92,15 @@ pub fn run(cmd: &mut Command, seconds: u64) -> Result<Output> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("无法启动 {:?}，请检查安装和权限", cmd.get_program()))?;
-    let a = child.stdout.take().unwrap();
-    let b = child.stderr.take().unwrap();
-    let stdout = thread::spawn(move || drain(a));
-    let stderr = thread::spawn(move || drain(b));
+    let stdout = Pipe::start(child.stdout.take().unwrap());
+    let stderr = Pipe::start(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut timeout = false;
     // Also bound the wait for EOF. A helper can exit while its descendant
     // still holds the pipes, even after killing the direct child.
     let exit = loop {
-        if stdout.is_finished()
-            && stderr.is_finished()
+        if stdout.reader.is_finished()
+            && stderr.reader.is_finished()
             && let Some(status) = child.try_wait()?
         {
             break status.code().unwrap_or(-1);
@@ -65,26 +118,31 @@ pub fn run(cmd: &mut Command, seconds: u64) -> Result<Output> {
             let _ = child.kill();
             let exit = child.wait()?.code().unwrap_or(-1);
             let cleanup = Instant::now() + Duration::from_millis(100);
-            while (!stdout.is_finished() || !stderr.is_finished()) && Instant::now() < cleanup {
+            while (!stdout.reader.is_finished() || !stderr.reader.is_finished())
+                && Instant::now() < cleanup
+            {
                 thread::sleep(Duration::from_millis(2));
             }
             break exit;
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let finish = |handle: thread::JoinHandle<std::io::Result<String>>| -> Result<String> {
-        if !handle.is_finished() {
-            return Ok(String::new());
-        }
-        Ok(handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("命令输出读取线程中断"))??)
-    };
+    let (stdout, out_cut) = stdout.finish()?;
+    let (mut stderr, err_cut) = stderr.finish()?;
+    if out_cut || err_cut {
+        let stream = match (out_cut, err_cut) {
+            (true, true) => "stdout、stderr",
+            (true, false) => "stdout",
+            _ => "stderr",
+        };
+        stderr.insert_str(0, &format!("[{stream} 超过 8 MiB，已截断]\n"));
+    }
     Ok(Output {
-        stdout: finish(stdout)?,
-        stderr: finish(stderr)?,
+        stdout,
+        stderr,
         exit,
         timeout,
+        truncated: out_cut || err_cut,
     })
 }
 
@@ -127,6 +185,12 @@ fn inherited_pipe_does_not_extend_the_deadline() {
 }
 
 #[test]
-fn oversized_output_is_rejected_instead_of_truncating_the_json() {
-    assert!(drain(std::io::repeat(b'X').take(8 * 1024 * 1024 + 1)).is_err());
+fn oversized_output_retains_bounded_evidence() {
+    let pipe = Pipe::start(std::io::repeat(b'X').take(LIMIT as u64 + 1));
+    while !pipe.reader.is_finished() {
+        thread::yield_now();
+    }
+    let (text, truncated) = pipe.finish().unwrap();
+    assert!(truncated);
+    assert_eq!(text.len(), LIMIT);
 }

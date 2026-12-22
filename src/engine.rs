@@ -23,7 +23,8 @@ pub fn check(
         return Ok(());
     }
     let scanned = collect::scan(cfg, replay);
-    let (captures, scan, problem) = match &scanned {
+    let out = collect::scan_output(&scanned);
+    let (captures, problem) = match &scanned {
         Ok(scan) => {
             let captures = gather(db, cfg, trigger, replay, now, scan)?;
             let note = if scan.devices.is_empty() {
@@ -31,9 +32,9 @@ pub fn check(
             } else {
                 scan.warning.as_deref().unwrap_or_default()
             };
-            (captures, scan.raw.as_str(), note.to_string())
+            (captures, note.to_string())
         }
-        Err(e) => (vec![], "", format!("{e:#}")),
+        Err(e) => (vec![], format!("{e:#}")),
     };
     // A long or timed-out SMART read may span new log records. Use the
     // log reader's window, not the older start time, for event attribution.
@@ -46,8 +47,8 @@ pub fn check(
     };
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO runs(at,trigger,scan,problem) VALUES(?1,?2,?3,?4)",
-        params![now, trigger, scan, problem],
+        "INSERT INTO runs(at,trigger,scan,problem,scan_stderr,scan_exit,scan_timeout) VALUES(?,?,?,?,?,?,?)",
+        params![now, trigger, out.map_or("",|o|o.stdout.as_str()), problem, out.map_or("",|o|o.stderr.as_str()), out.map(|o|o.exit),out.is_some_and(|o|o.timeout)],
     )?;
     let run = tx.last_insert_rowid();
     if alerts::changed(&tx, "host", "scan", &problem, now, cfg)? {
@@ -70,7 +71,7 @@ pub fn check(
             ambiguous.insert(serial);
         }
     }
-    let mut issues = events::ingest(&tx, run, log_at, logs, &paths, &ambiguous)?;
+    let mut issues = events::ingest(&tx, run, log_at, logs, &paths, &ambiguous, cfg)?;
     // Timer jobs use calendar minutes. Anchor the next deadline to the tick,
     // not the last disk's completion time or normal scheduler jitter.
     let tick = if trigger == "timer" {
@@ -255,7 +256,7 @@ fn partial_scan_does_not_turn_omitted_slots_into_disconnections() -> Result<()> 
     )?;
     let mut scan = collect::Scan {
         devices: vec![],
-        raw: String::new(),
+        output: Default::default(),
         warning: Some("incomplete".into()),
     };
     let cfg = Config::default();
