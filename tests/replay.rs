@@ -599,3 +599,43 @@ fn pending_alert_cooldown_is_limited_to_one_occupant() {
     );
     assert!(l.check(240, vec![d]).is_empty());
 }
+
+#[test]
+fn selected_counter_delta_across_a_reset_is_not_growth() {
+    let l = Lab::new();
+    for (t, value) in [(100, 12), (200, 0), (300, 15)] {
+        l.check(t, vec![drive("a", "A", value)]);
+    }
+    for view in [vec![], vec!["--changed-only"], vec!["--abnormal-only"]] {
+        let mut args = vec!["diff", "--disk", "1", "--from", "1", "--to", "3"];
+        args.extend(view);
+        let diff = l.run(&args);
+        assert!(
+            diff.contains("+3") && diff.contains("重置") && !diff.contains("新增介质错误"),
+            "{diff}"
+        );
+    }
+    let adjacent = l.run(&["diff", "--disk", "1"]);
+    assert!(adjacent.contains("+15") && adjacent.contains("新增介质错误"));
+}
+
+#[test]
+fn raw_preserves_json_and_exposes_complete_diagnostics_on_stderr() {
+    let l = Lab::new();
+    let diagnostic = format!("{} 诊断尾部", "详".repeat(600));
+    for (index, raw) in ["", "{}"].iter().enumerate() {
+        l.check(
+            10 + index as i64,
+            vec![json!({"path":"a","raw":raw,"exit":2,"stderr":diagnostic})],
+        );
+        let out = l
+            .command()
+            .args(["raw", &(index + 1).to_string()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(&out.stdout, raw.as_bytes());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("exit=2") && stderr.contains(&diagnostic));
+    }
+}

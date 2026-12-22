@@ -411,3 +411,36 @@ fn diagnostics_do_not_expand_history_or_hide_the_original_error() -> Result<()> 
     assert_eq!(query::raw(&reader, 1)?.stderr, diagnostic);
     Ok(())
 }
+
+#[test]
+fn changed_only_hides_unchanged_warnings_in_both_clients() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut fixture_value = sample();
+    for (at, bits) in [(100, 4), (200, 4), (300, 8)] {
+        fixture_value["at"] = json!(at);
+        fixture_value["devices"][0]["raw"]["nvme_smart_health_information_log"]["critical_warning"] =
+            json!(bits);
+        fixture(dir.path(), fixture_value.clone(), true);
+    }
+    let db = query::open(dir.path(), true)?;
+    for (a, b, show) in [(1, 2, false), (2, 3, true)] {
+        let view = query::compare(&db, 1, Some(a), Some(b), true, false)?;
+        assert_eq!(view.show_warnings, show);
+        let cli = text(
+            dir.path(),
+            &[
+                "diff",
+                "--disk",
+                "1",
+                "--from",
+                &a.to_string(),
+                "--to",
+                &b.to_string(),
+                "--changed-only",
+            ],
+        );
+        assert_eq!(cli.contains("健康警告"), show);
+    }
+    assert!(query::compare(&db, 1, Some(1), Some(2), false, false)?.show_warnings);
+    Ok(())
+}

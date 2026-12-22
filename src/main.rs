@@ -70,7 +70,7 @@ enum Action {
         #[arg(long)]
         abnormal_only: bool,
     },
-    /// 输出指定快照的 smartctl 原始内容
+    /// 原始 smartctl 输出写入 stdout，诊断与退出码写入 stderr
     Raw { snapshot: i64 },
     /// 检查采集、调度、日志和通知依赖
     Doctor,
@@ -224,12 +224,14 @@ fn main() -> Result<()> {
         Action::Unconfirmed => history::unconfirmed(&db)?,
         Action::Scan { run } => history::scan(&db, run)?,
         Action::Raw { snapshot } => {
-            let raw: String = db
-                .query_row("SELECT raw FROM snapshots WHERE id=?", [snapshot], |r| {
-                    r.get(0)
-                })
-                .context("未找到快照")?;
-            print!("{raw}");
+            let raw = diskdelta::query::raw(&db, snapshot)?;
+            print!("{}", raw.stdout);
+            if raw.exit != 0 || !raw.stderr.is_empty() {
+                eprintln!(
+                    "快照 #{snapshot}   smartctl exit={}\nstderr\n{}",
+                    raw.exit, raw.stderr
+                );
+            }
         }
         Action::Doctor | Action::Desktop { .. } => unreachable!(),
     }

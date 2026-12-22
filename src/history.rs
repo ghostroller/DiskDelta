@@ -120,6 +120,7 @@ pub struct Comparison {
     pub from: Snapshot,
     pub to: Snapshot,
     pub rows: Vec<Difference>,
+    pub show_warnings: bool,
 }
 
 fn pair(db: &Connection, disk: i64, from: Option<i64>, to: Option<i64>) -> Result<[Snapshot; 2]> {
@@ -203,6 +204,63 @@ fn differences(
     rows
 }
 
+// Stream only normalized samples. Subtracting two counters is arithmetically
+// possible across a reset, but the result cannot be labelled as new errors.
+fn check_continuity(
+    db: &Connection,
+    a: &Snapshot,
+    b: &Snapshot,
+    rows: &mut [Difference],
+) -> Result<()> {
+    if a.id >= b.id - 1 || a.at >= b.at || !a.valid || !b.valid {
+        return Ok(());
+    }
+    let mut counters: Vec<_> = rows
+        .iter_mut()
+        .filter_map(|row| {
+            if !crate::analysis::counter(&row.key) {
+                return None;
+            }
+            let first = a.reading.metrics.get(&row.key)?;
+            let last = b.reading.metrics.get(&row.key)?;
+            (first.unit == last.unit).then_some((row, first.value))
+        })
+        .collect();
+    if counters.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = db.prepare(
+        "SELECT at,valid,reading FROM snapshots WHERE disk=? AND id>? AND id<=? ORDER BY id",
+    )?;
+    let mut samples = stmt.query(rusqlite::params![a.disk, a.id, b.id])?;
+    let mut previous = a.at;
+    while let Some(sample) = samples.next()? {
+        let at: i64 = sample.get(0)?;
+        let valid: bool = sample.get(1)?;
+        let reading: crate::model::Reading = serde_json::from_str(&sample.get::<_, String>(2)?)?;
+        counters.retain_mut(|(row, value)| {
+            let reason = match reading.metrics.get(&row.key) {
+                _ if at <= previous => "时间未前进",
+                _ if !valid || !reading.valid() => "采集无效",
+                None => "字段缺失",
+                Some(m) if m.unit != row.unit => "单位变化",
+                Some(m) if m.value < *value => "计数器回落或重置",
+                Some(m) => {
+                    *value = m.value;
+                    return true;
+                }
+            };
+            row.reason = format!("区间内{reason}，差值仅为首尾相减，无法确定期间增量");
+            false
+        });
+        if counters.is_empty() {
+            break;
+        }
+        previous = at;
+    }
+    Ok(())
+}
+
 pub fn compare(
     db: &Connection,
     disk: i64,
@@ -212,27 +270,31 @@ pub fn compare(
     abnormal_only: bool,
 ) -> Result<Comparison> {
     ensure!(!(changed_only && abnormal_only), "请选择一种对比视图");
-    let [a, b] = query::consistent(db, |tx| pair(tx, disk, from, to))?;
-    let unknown = Metrics::new();
-    let rows = differences(
-        if a.valid && a.reading.valid() {
-            &a.reading.metrics
-        } else {
-            &unknown
-        },
-        if b.valid && b.reading.valid() {
-            &b.reading.metrics
-        } else {
-            &unknown
-        },
-        changed_only,
-        abnormal_only,
-        a.at < b.at && a.id < b.id,
-    );
-    Ok(Comparison {
-        from: a,
-        to: b,
-        rows,
+    query::consistent(db, |tx| {
+        let [a, b] = pair(tx, disk, from, to)?;
+        let unknown = Metrics::new();
+        let mut rows = differences(
+            if a.valid && a.reading.valid() {
+                &a.reading.metrics
+            } else {
+                &unknown
+            },
+            if b.valid && b.reading.valid() {
+                &b.reading.metrics
+            } else {
+                &unknown
+            },
+            changed_only,
+            abnormal_only,
+            a.at < b.at && a.id < b.id,
+        );
+        check_continuity(tx, &a, &b, &mut rows)?;
+        Ok(Comparison {
+            show_warnings: !changed_only || a.reading.warnings != b.reading.warnings,
+            from: a,
+            to: b,
+            rows,
+        })
     })
 }
 
@@ -248,6 +310,7 @@ pub fn diff(
         from: a,
         to: b,
         rows,
+        show_warnings,
     } = compare(db, disk, from, to, changed_only, abnormal_only)?;
     println!(
         "盘 {disk}  #{} {} {} → #{} {} {}",
@@ -265,9 +328,7 @@ pub fn diff(
         if !s.reading.detail.is_empty() {
             println!("#{} 采集详情  {}", s.id, s.reading.detail);
         }
-        if !s.reading.warnings.is_empty()
-            && (!changed_only || a.reading.warnings != b.reading.warnings)
-        {
+        if show_warnings && !s.reading.warnings.is_empty() {
             println!("#{} 健康警告  {}", s.id, s.reading.warnings.join(" / "));
         }
     }

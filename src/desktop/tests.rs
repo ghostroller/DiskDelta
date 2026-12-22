@@ -124,7 +124,8 @@ fn raw_is_loaded_only_on_request_and_comparisons_cannot_cross_disks() {
     f.mode = 1;
     f.evidence = Some(Evidence::Raw(1));
     let p = load(&s, &f).unwrap();
-    assert!(p.evidence.unwrap().contains("DEMO-A"));
+    let evidence = p.evidence.unwrap();
+    assert!(evidence.contains("DEMO-A") && evidence.contains("stderr\n\nstdout\n"));
     assert_eq!(p.comparison.unwrap().unwrap().rows[0].delta, "+5");
     f.show(Tab::History, Some(4));
     assert_eq!(f.pair, [None, None]);

@@ -62,8 +62,10 @@ fn comparison(ui: &mut Ui, c: &Comparison) {
         ui.colored_label(WARN, "时间相同或顺序倒置，仅按所选顺序显示差值。");
     }
     for s in [&c.from, &c.to] {
-        for w in &s.reading.warnings {
-            ui.colored_label(WARN, format!("#{}    {w}", s.id));
+        if c.show_warnings {
+            for w in &s.reading.warnings {
+                ui.colored_label(WARN, format!("#{}    {w}", s.id));
+            }
         }
         if !s.reading.detail.is_empty() {
             ui.label(muted(format!("#{}    {}", s.id, s.reading.detail)));

@@ -115,14 +115,14 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
             Some(Evidence::Raw(id)) => {
                 let r = query::raw(db, id)?;
                 Some(format!(
-                    "快照 #{id}    退出码 {}\n{}\n{}",
+                    "快照 #{id}    退出码 {}\nstderr\n{}\nstdout\n{}",
                     r.exit, r.stderr, r.stdout
                 ))
             }
             Some(Evidence::Scan(id)) => {
                 let r = query::scan(db, id)?;
                 Some(format!(
-                    "运行 #{id}    退出码 {}   {}\n{}\n{}\n{}",
+                    "运行 #{id}    退出码 {}   {}\n{}\nstderr\n{}\nstdout\n{}",
                     r.exit.map_or_else(|| "未知".into(), |e| e.to_string()),
                     if r.timeout { "超时" } else { "" },
                     r.run.problem,
