@@ -3,12 +3,14 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+pub const VERSION: i64 = 6;
+
 pub fn open(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path)?;
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 5, "数据库版本 {version} 高于程序支持版本");
+    ensure!(version <= VERSION, "数据库版本 {version} 高于程序支持版本");
     if version < 1 {
         tx.execute_batch(include_str!("001.sql"))?;
     }
@@ -24,11 +26,15 @@ pub fn open(path: &Path) -> Result<Connection> {
     if version < 5 {
         tx.execute_batch(include_str!("005.sql"))?;
     }
+    if version < 6 {
+        tx.execute_batch(include_str!("006.sql"))?;
+        crate::cadence::restore_ata_watch(&tx)?;
+    }
     tx.commit()?;
     Ok(db)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Disk {
     pub id: i64,
     pub identity: Identity,
