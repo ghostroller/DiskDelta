@@ -241,7 +241,9 @@ impl Desktop {
                         self.tasks.settings(
                             ui,
                             &self.source,
-                            page.as_ref().ok().map(|p| p.home.pending),
+                            page.as_ref()
+                                .map(|p| p.home.pending)
+                                .map_err(String::as_str),
                             config,
                         );
                     } else if let Err(message) = page {

@@ -218,9 +218,21 @@ impl Actions {
         &mut self,
         ui: &mut Ui,
         source: &Source,
-        pending: Option<i64>,
+        pending: Result<i64, &str>,
         config: &Result<Config>,
     ) {
+        if let Err(message) = pending {
+            ui.colored_label(WARN, format!("通知待发数量未知。{message}"));
+            if source.offline {
+                ui.label(muted("请核对 replay.sqlite 的目录与读取权限。"));
+            } else if message.starts_with("暂无数据") {
+                ui.label(muted(
+                    "请切换到已有数据的目录，或在硬盘总览中执行首次检查。",
+                ));
+            } else {
+                ui.label(muted("请核对所选目录和数据库读取权限，解决后刷新。"));
+            }
+        }
         card(ui, |ui| {
             ui.label(heading("系统计划", 18.));
             ui.label(muted("定时检查由操作系统运行，关闭窗口后仍然生效。"));
@@ -309,16 +321,19 @@ impl Actions {
             ui.add_space(5.);
             card(ui, |ui| {
                 ui.label(heading("依赖与通知", 18.));
-                if let Some(n) = pending {
+                if let Ok(n) = pending {
                     ui.label(format!("待投递通知 {n} 条"));
                 }
                 ui.add_enabled_ui(!self.busy(), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        for task in [Task::Doctor, Task::Flush] {
-                            if action(ui, task.label(), false).clicked() {
-                                self.start(ui.ctx(), source, task);
-                            }
+                        if action(ui, Task::Doctor.label(), false).clicked() {
+                            self.start(ui.ctx(), source, Task::Doctor);
                         }
+                        ui.add_enabled_ui(pending.is_ok_and(|n| n > 0), |ui| {
+                            if action(ui, Task::Flush.label(), false).clicked() {
+                                self.start(ui.ctx(), source, Task::Flush);
+                            }
+                        });
                     });
                 });
             });

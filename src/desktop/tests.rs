@@ -264,3 +264,50 @@ fn settings_read_config_off_the_ui_thread_even_before_the_first_check() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn diagnostics_keep_unknown_queue_distinct_from_empty_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("diskdelta.sqlite");
+    let ctx = Context::default();
+    let mut app = Desktop::new(
+        &ctx,
+        Source {
+            dir: dir.path().into(),
+            offline: false,
+        },
+    );
+    wait(&mut app, &ctx);
+    app.filter.show(Tab::Settings, None);
+    let refresh = |app: &mut Desktop| {
+        app.reload(&ctx);
+        wait(app, &ctx);
+        frame(app, &ctx, 1120., vec![])
+    };
+    let unknown = |text: String, cause: &str| {
+        for needle in [cause, "待发数量未知", "查询计划", "检查设置"] {
+            assert!(text.contains(needle), "{needle} missing: {text}");
+        }
+        assert!(!text.contains("通知 0 条"));
+    };
+    unknown(refresh(&mut app), "暂无数据");
+    // Inject a denied read because elevated CI users can bypass file modes.
+    app.loaded.as_mut().unwrap().page = Err("数据库权限不足".into());
+    unknown(frame(&mut app, &ctx, 1120., vec![]), "权限不足");
+    assert!(!file.exists());
+    let db = db::open(&file).unwrap();
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    unknown(refresh(&mut app), "数据库忙");
+    db.execute_batch("COMMIT").unwrap();
+    let text = refresh(&mut app);
+    assert!(
+        text.contains("通知 0 条") && !text.contains("数量未知"),
+        "{text}"
+    );
+    db.pragma_update(None, "user_version", 1).unwrap();
+    drop(db);
+    let before = fs::read(&file).unwrap();
+    unknown(refresh(&mut app), "版本不兼容");
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert!(!app.tasks.busy());
+}
