@@ -8,7 +8,7 @@ use std::process::Command;
 
 const LIMIT: usize = 4096;
 
-fn query(cursor: Option<&str>, now: i64) -> Result<Output> {
+fn query(cursor: Option<&str>, now: i64) -> Command {
     let mut cmd = Command::new("/usr/bin/journalctl");
     // -k would restrict the journal to the current boot.
     cmd.env("LC_ALL", "C")
@@ -25,20 +25,45 @@ fn query(cursor: Option<&str>, now: i64) -> Result<Output> {
             None => format!("--since=@{}", now.saturating_sub(86400).max(0)),
         })
         .arg("_TRANSPORT=kernel");
-    let out = run(&mut cmd, 15)?;
-    ensure!(!out.timeout, "journalctl 超时");
-    Ok(out)
+    cmd
 }
 
 pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
+    read_with(cursor, now, run)
+}
+
+fn read_with(
+    cursor: Option<&str>,
+    now: i64,
+    mut invoke: impl FnMut(&mut Command, u64) -> Result<Output>,
+) -> Result<Batch> {
     let cursor = cursor.filter(|s| !s.is_empty());
-    let mut out = query(cursor, now)?;
+    let mut out = invoke(&mut query(cursor, now), 15)?;
     if cursor.is_some()
+        && !out.timeout
         && (out.exit != 0 && out.stderr.contains("cursor")
             || out.exit == 0 && out.stdout.trim().is_empty())
     {
         // A rejected cursor or an absent anchor should not permanently block new events.
-        out = query(None, now)?;
+        out = invoke(&mut query(None, now), 15)?;
+    }
+    ensure!(!out.timeout, "journalctl 超时");
+    // JSON implies --quiet on systemd. An empty result alone cannot distinguish
+    // an idle journal from one whose files we do not have permission to open.
+    if out.stdout.trim().is_empty() && out.stderr.trim().is_empty() {
+        let probe = invoke(
+            Command::new("/usr/bin/journalctl")
+                .env("LC_ALL", "C")
+                .args(["--system", "--no-pager", "--lines=0"]),
+            5,
+        )?;
+        ensure!(!probe.timeout, "journalctl 权限检查超时");
+        ensure!(
+            probe.exit == 0,
+            "journalctl 权限检查失败 {}",
+            probe.stderr.trim()
+        );
+        out.stderr = probe.stderr;
     }
     finish(out, cursor)
 }
@@ -75,6 +100,7 @@ fn physical(token: &str) -> Option<&str> {
 fn classify(message: &str, node: Option<&str>) -> Option<(Kind, Option<String>)> {
     let lower = message.to_ascii_lowercase();
     let has = |terms: &[&str]| terms.iter().any(|s| lower.contains(s));
+    let tokens = || lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
     let kind = if has(&[
         "disconnect",
         "device offline",
@@ -85,13 +111,18 @@ fn classify(message: &str, node: Option<&str>) -> Option<(Kind, Option<String>)>
     ]) || lower.ends_with(" to 0") && lower.contains("capacity change")
     {
         Kind::Disconnect
-    } else if lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|s| matches!(s, "reset" | "resetting"))
-    {
+    } else if tokens().any(|s| matches!(s, "reset" | "resetting" | "hardreset" | "softreset")) {
         Kind::Reset
-    } else if has(&["timed out", "timing out", "timeout", "time-out"])
-        && !has(&["timeout=", "set timeout", "timeout value"])
+    } else if has(&["timed out", "timing out", "time-out"])
+        || (tokens().any(|s| s == "timeout")
+            && !has(&[
+                "timeout=",
+                "timeout =",
+                "set timeout",
+                "timeout value",
+                "timeout set",
+                "timeout is",
+            ]))
     {
         Kind::Timeout
     } else if has(&[
@@ -109,11 +140,7 @@ fn classify(message: &str, node: Option<&str>) -> Option<(Kind, Option<String>)>
         .and_then(|n| n.strip_prefix("/dev/"))
         .and_then(physical)
         .into_iter()
-        .chain(
-            lower
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .filter_map(physical),
-        );
+        .chain(tokens().filter_map(physical));
     let name = names.next();
     let storage = has(&[
         "nvme",
@@ -131,7 +158,11 @@ fn classify(message: &str, node: Option<&str>) -> Option<(Kind, Option<String>)>
     }
     // A bus reset or contradictory device clues are only host-level evidence.
     let hint = name
-        .filter(|n| kind != Kind::Reset && names.all(|other| *n == other))
+        .filter(|n| {
+            kind != Kind::Reset
+                && !has(&["controller", "host bus", "bus error"])
+                && names.all(|other| *n == other)
+        })
         .map(|n| format!("/dev/{n}"));
     Some((kind, hint))
 }
@@ -246,6 +277,65 @@ mod tests {
             ..Output::default()
         };
         assert_eq!(finish(partial, None).unwrap().gaps.len(), 1);
+    }
+
+    #[test]
+    fn quiet_empty_journal_checks_permissions_without_reading_other_logs() {
+        let batch = read_with(None, 86400, |cmd, _| {
+            let mut out = Output::default();
+            if cmd.get_args().any(|a| a == "--lines=0") {
+                assert!(!cmd.get_args().any(|a| a == "--output=json"));
+                out.stderr = "No journal files were opened due to insufficient permissions".into();
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert!(batch.gaps.iter().any(|s| s.contains("permissions")));
+        assert!(batch.cursor.is_empty());
+    }
+
+    #[test]
+    fn invalid_cursor_resumes_with_bounded_lookback_and_reports_gap() {
+        let batch = read_with(Some("bad"), 86401, |cmd, _| {
+            let mut out = Output::default();
+            if cmd.get_args().any(|a| a == "--cursor=bad") {
+                out.exit = 1;
+                out.stderr = "Failed to seek to cursor".into();
+            } else {
+                assert!(cmd.get_args().any(|a| a == "--since=@1"));
+                out.stdout =
+                    r#"{"__CURSOR":"ok","MESSAGE":"CPU online","__REALTIME_TIMESTAMP":"9000000"}"#
+                        .into();
+            }
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(batch.cursor, "ok");
+        assert_eq!(batch.gaps.len(), 1);
+    }
+
+    #[test]
+    fn controller_timeouts_and_configuration_are_not_drive_errors() {
+        let node = Some("/dev/nvme0n1");
+        assert_eq!(
+            classify("nvme nvme0: controller timed out", node),
+            Some((Kind::Timeout, None))
+        );
+        assert_eq!(
+            classify("ata1: softreset failed", Some("/dev/sda")),
+            Some((Kind::Reset, None))
+        );
+        for text in [
+            "nvme_core.io_timeout=30",
+            "nvme0n1: timeout set to 30s",
+            "sda: timeout = 5",
+        ] {
+            assert_eq!(classify(text, node), None);
+        }
+        assert_eq!(
+            classify("nvme0n1: command timed out, timeout=30", node),
+            Some((Kind::Timeout, Some("/dev/nvme0n1".into())))
+        );
     }
 
     #[test]

@@ -12,9 +12,8 @@ const FILTER: &str = r#"process == "kernel" AND
 pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
     // Unified Log provides no persistent seek token. Overlap the time boundary
     // to catch late writers, deduplicate by boot and monotonic event identifiers.
-    let last = cursor
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(now - 1800);
+    let parsed = cursor.and_then(|s| s.parse::<i64>().ok());
+    let last = parsed.unwrap_or(now - 1800);
     let start = if last > now {
         now - 1800
     } else {
@@ -30,12 +29,11 @@ pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
         "--loss",
         "--start",
         &format!("@{start}"),
+        "--end",
+        &format!("@{end}"),
         "--predicate",
         FILTER,
     ]);
-    if end < now {
-        cmd.args(["--end", &format!("@{end}")]);
-    }
     let output = process::run(&mut cmd, 30)?;
     ensure!(!output.timeout, "Unified Log 查询超时 (30 秒)");
     ensure!(
@@ -54,6 +52,11 @@ pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
     if last > now || last < now - 604800 {
         batch.gaps.push("时间倒退或超过 7 天查询范围".into());
     }
+    if cursor.is_some() && parsed.is_none() {
+        batch
+            .gaps
+            .push("Unified Log 游标无效，仅回查最近 30 分钟".into());
+    }
     if end < now {
         batch.gaps.push("日志积压，已分段读取，下次继续".into());
     }
@@ -65,7 +68,10 @@ fn device(text: &str) -> Option<String> {
     let mut names = text
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter_map(|s| {
-            let mut pieces = s.strip_prefix("disk")?.split('s');
+            let mut pieces = s
+                .strip_prefix("disk")
+                .or_else(|| s.strip_prefix("rdisk"))?
+                .split('s');
             let number = pieces.next()?;
             if number.is_empty()
                 || !number.bytes().all(|b| b.is_ascii_digit())
@@ -83,7 +89,10 @@ fn parse(raw: &str) -> Result<Batch> {
     let mut batch = Batch::default();
     let mut finished = false;
     for line in raw.lines().filter(|s| !s.trim().is_empty()) {
-        let v: Value = serde_json::from_str(line)?;
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            batch.gaps.push("Unified Log 存在损坏的记录".into());
+            continue;
+        };
         if v["finished"] == 1 || v["finished"] == true {
             finished = true;
             continue;
@@ -97,11 +106,22 @@ fn parse(raw: &str) -> Result<Batch> {
             continue;
         };
         let lower = text.to_lowercase();
-        let kind = if lower.contains("reset") {
+        let tokens = || lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let kind = if tokens().any(|t| matches!(t, "reset" | "resetting" | "resets")) {
             Kind::Reset
-        } else if lower.contains("timeout")
-            || lower.contains("timed out")
+        } else if lower.contains("timed out")
             || lower.contains("not responding")
+            || (tokens().any(|t| t == "timeout")
+                && ![
+                    "timeout=",
+                    "timeout =",
+                    "timeout set",
+                    "set timeout",
+                    "timeout value",
+                    "timeout is",
+                ]
+                .iter()
+                .any(|s| lower.contains(s)))
         {
             Kind::Timeout
         } else if lower.contains("i/o error") || lower.contains("io error") {
@@ -118,15 +138,19 @@ fn parse(raw: &str) -> Result<Batch> {
             batch.gaps.push("缺少可解析时间".into());
             continue;
         };
-        let (Some(boot), Some(mach)) = (v["bootUUID"].as_str(), v["machTimestamp"].as_u64()) else {
+        let (Some(boot), Some(mach)) = (
+            v["bootUUID"].as_str().filter(|s| !s.is_empty()),
+            v["machTimestamp"].as_u64(),
+        ) else {
             batch.gaps.push("缺少日志标识".into());
             continue;
         };
-        let hint = if kind == Kind::Reset {
-            None
-        } else {
-            device(&lower)
-        };
+        let hint =
+            if kind == Kind::Reset || lower.contains("controller") || lower.contains("<private>") {
+                None
+            } else {
+                device(&lower)
+            };
         if lower.contains("<private>") {
             batch.gaps.push("日志字段被系统隐藏".into());
         }
@@ -142,6 +166,32 @@ fn parse(raw: &str) -> Result<Batch> {
     }
     ensure!(finished, "Unified Log 返回不完整，保留上次游标");
     Ok(batch)
+}
+
+#[test]
+fn raw_disk_boundaries_and_redacted_or_controller_messages() {
+    let rows = [
+        "disk1 preset timeout=15",
+        "I/O error on /dev/rdisk2s3",
+        "NVMe controller timeout on disk4",
+        "<private> I/O error disk5",
+    ];
+    let mut log = String::from("invalid line\n");
+    for (i, text) in rows.iter().enumerate() {
+        log.push_str(
+            &serde_json::json!({"timestamp":"2026-12-22 09:15:09.412702-0800",
+            "eventMessage":text,"machTimestamp":i,"bootUUID":"uuid"})
+            .to_string(),
+        );
+        log.push('\n');
+    }
+    log.push_str(r#"{"finished":true}"#);
+    let batch = parse(&log).unwrap();
+    assert_eq!(batch.events.len(), 3);
+    assert_eq!(batch.events[0].hint.as_deref(), Some("/dev/disk2"));
+    assert!(batch.events[1..].iter().all(|e| e.hint.is_none()));
+    assert_eq!(batch.gaps.len(), 2);
+    assert_eq!(device("rdisk2s2 disk20"), None);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, env, path::PathBuf, process::Command};
 const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-function Page([string]$filter, [bool]$reverse, [int]$limit) {
+function Page([string]$filter, [bool]$reverse, [int]$limit, [bool]$details = $false) {
     $q = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new('System', [System.Diagnostics.Eventing.Reader.PathType]::LogName, $filter)
     $q.ReverseDirection = $reverse
     $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($q)
@@ -17,7 +17,21 @@ function Page([string]$filter, [bool]$reverse, [int]$limit) {
         for ($i = 0; $i -lt $limit; $i++) {
             $entry = $reader.ReadEvent()
             if ($null -eq $entry) { break }
-            $entry
+            try {
+                $time = if ($entry.TimeCreated) { $entry.TimeCreated.ToFileTimeUtc() }
+                $row = @{record=$entry.RecordId; time=$time}
+                if ($details) {
+                    $row.id = $entry.Id
+                    $row.provider = $entry.ProviderName
+                    $xml = [xml]$entry.ToXml()
+                    $row.data = @(foreach ($node in $xml.GetElementsByTagName('Data')) {
+                        if ($node.InnerText.Length -le 256) {
+                            @{name=$node.GetAttribute('Name'); value=$node.InnerText}
+                        }
+                    })
+                }
+                $row
+            } finally { $entry.Dispose() }
         }
     } finally { $reader.Dispose() }
 }
@@ -27,30 +41,21 @@ $previous = [long]$env:DD_PREVIOUS
 $rotated = $false
 if ($previous -gt 0) {
     $anchor = Page ('*[System[EventRecordID={0}]]' -f $previous) $false 1
-    if (!$anchor -or $anchor.TimeCreated.ToFileTimeUtc() -ne [long]$env:DD_FILETIME) {
+    if (!$anchor -or $anchor.time -ne [long]$env:DD_FILETIME) {
         $rotated = $true
         $previous = 0
     }
 }
-$range = 'EventRecordID > {0} and EventRecordID <= {1}' -f $previous, $head.RecordId
+$range = 'EventRecordID > {0} and EventRecordID <= {1}' -f $previous, $head.record
 if (!$previous -and !$rotated) {
     $range += (" and TimeCreated[@SystemTime >= '{0}']" -f $env:DD_START)
 }
 $ids = "(Provider[@Name='disk' or @Name='Disk' or @Name='DISK'] and (EventID=7 or EventID=9 or EventID=11 or EventID=15 or EventID=51 or EventID=153 or EventID=157)) or EventID=129"
-$records = @(Page ('*[System[{0} and ({1})]]' -f $range, $ids) $false 513)
+$records = @(Page ('*[System[{0} and ({1})]]' -f $range, $ids) $false 513 $true)
 $more = $records.Count -gt 512
 if ($more) { $head = $records[511] }
-$rows = @(foreach ($rec in ($records | Select-Object -First 512)) {
-    $xml = [xml]$rec.ToXml()
-    $data = @(foreach ($node in $xml.GetElementsByTagName('Data')) {
-        if ($node.InnerText.Length -le 256) {
-            @{name=$node.GetAttribute('Name'); value=$node.InnerText}
-        }
-    })
-    $time = if ($rec.TimeCreated) { $rec.TimeCreated.ToFileTimeUtc() }
-    @{id=$rec.Id; record=$rec.RecordId; provider=$rec.ProviderName; time=$time; data=$data}
-})
-@{record=$head.RecordId; time=$head.TimeCreated.ToFileTimeUtc(); rotated=$rotated; more=$more; rows=$rows} | ConvertTo-Json -Compress -Depth 6
+$rows = @($records | Select-Object -First 512)
+@{record=$head.record; time=$head.time; rotated=$rotated; more=$more; rows=$rows} | ConvertTo-Json -Compress -Depth 6
 "#;
 
 const EPOCH: i64 = 116444736000000000;
@@ -115,18 +120,30 @@ struct Field {
 // The DR suffix can differ from the physical disk index after a hotplug.
 // Never take an index from RaidPort, HarddiskVolume, LBA or unnamed numeric data.
 fn physical_number(f: &Field) -> Option<u32> {
+    fn index(s: &str) -> Option<u32> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
     let value = f.value.trim().to_ascii_lowercase();
     if f.name.eq_ignore_ascii_case("DiskNumber") {
-        return value.parse().ok();
+        return index(&value);
     }
-    if let Some(n) = value.strip_prefix(r"\\.\physicaldrive") {
-        return n.parse().ok();
+    for prefix in [
+        r"\\.\physicaldrive",
+        r"\\?\physicaldrive",
+        r"\??\physicaldrive",
+    ] {
+        if let Some(n) = value.strip_prefix(prefix) {
+            return index(n);
+        }
     }
     let (n, dr) = value
         .strip_prefix(r"\device\harddisk")?
         .split_once(r"\dr")?;
-    dr.parse::<u32>().ok()?;
-    n.parse().ok()
+    index(dr)?;
+    index(n)
 }
 
 fn classify(provider: &str, id: u32) -> Option<(Kind, &'static str)> {
@@ -199,7 +216,9 @@ fn parse(raw: &str) -> Result<Batch> {
         };
         let mut hint = None;
         let mut serial = None;
-        if kind != Kind::Reset {
+        // 11 reports a controller error. A disk path here is context, not
+        // sufficient evidence of an error attributable to that disk.
+        if kind != Kind::Reset && r.id != 11 {
             let numbers: BTreeSet<_> = r.data.iter().filter_map(physical_number).collect();
             let serials: BTreeSet<_> = r
                 .data
@@ -294,6 +313,47 @@ mod tests {
         assert_eq!(b.events.len(), 2);
         assert!(b.events.iter().all(|e| e.hint.is_none()));
         assert!(b.gaps[0].contains("3 条"));
+        Ok(())
+    }
+
+    #[test]
+    fn physical_paths_are_strict_and_controller_errors_stay_on_host() -> Result<()> {
+        for path in [
+            r"\\.\PhysicalDrive12",
+            r"\\?\PhysicalDrive12",
+            r"\??\PhysicalDrive12",
+            r"\Device\Harddisk12\DR0",
+        ] {
+            assert_eq!(
+                physical_number(&Field {
+                    name: String::new(),
+                    value: path.into()
+                }),
+                Some(12)
+            );
+        }
+        for path in [
+            r"\Device\Harddisk+12\DR0",
+            r"\Device\Harddisk12\DR",
+            r"\Device\RaidPort12",
+            r"\\.\PhysicalDrive12\Part1",
+        ] {
+            assert_eq!(
+                physical_number(&Field {
+                    name: String::new(),
+                    value: path.into()
+                }),
+                None
+            );
+        }
+        let b = fixture(json!([
+            {"id":11,"provider":"disk","record":1,"time":116444736020000000i64,
+             "data":[{"name":"","value":r"\Device\Harddisk3\DR1"},{"name":"SerialNumber","value":"X"}]},
+            {"id":153,"provider":"TaskScheduler","record":2,"time":116444736020000000i64}
+        ]))?;
+        assert_eq!(b.events.len(), 1);
+        assert!(b.events[0].hint.is_none() && b.events[0].serial.is_none());
+        assert!(b.events[0].summary.contains("Harddisk3"));
         Ok(())
     }
 
