@@ -8,6 +8,12 @@ fn error(key: &str, at: i64) -> Value {
     json!({"source":"test","key":key,"kind":"timeout","at":at,"hint":"a","summary":"I/O timeout"})
 }
 
+fn identified(key: &str, at: i64, serial: &str) -> Value {
+    let mut e = error(key, at);
+    e["serial"] = json!(serial);
+    e
+}
+
 fn check(db: &mut Connection, now: i64, events: Vec<Value>, media: i64) -> Result<()> {
     let replay: Replay = serde_json::from_value(json!({
         "at":now, "events":events,
@@ -237,6 +243,78 @@ fn log_reader_time_cannot_extend_a_disks_own_observation() -> Result<()> {
     assert_eq!(db.query_row(
         "SELECT count(*) FROM events WHERE disk=1 AND path_from=200 AND path_to=400 AND run=2 AND assigned_run=3",
         [], |r| r.get::<_,i64>(0))?,2);
+    Ok(())
+}
+
+#[test]
+fn delayed_serials_must_agree_with_the_owner_at_occurrence() -> Result<()> {
+    for idle in [false, true] {
+        for (serial, owner) in [("A", Some(1_i64)), ("B", None)] {
+            let mut db = db::open(":memory:".as_ref())?;
+            check(&mut db, 100, vec![], 0)?;
+            check(&mut db, 200, vec![], 0)?;
+            let mut replay: Replay = serde_json::from_value(json!({
+                "at":300,"devices":[{"path":"a","kind":"nvme","raw":{"model_name":"M","serial_number":"B",
+                "user_capacity":{"bytes":1024},"smart_status":{"passed":true},
+                "nvme_smart_health_information_log":{"critical_warning":0,"media_errors":0}}}]
+            }))?;
+            if idle {
+                engine::check(&mut db, &Config::default(), "manual", Some(&replay))?;
+                replay.at = 400;
+            }
+            let events = [
+                identified("first", 130, serial),
+                identified("second", 150, serial),
+            ];
+            replay.logs = serde_json::from_value(json!({"events":events}))?;
+            let trigger = if idle { "timer" } else { "manual" };
+            engine::check(&mut db, &Config::default(), trigger, Some(&replay))?;
+            replay.at += 60;
+            replay.logs =
+                serde_json::from_value(json!({"events":[events[0],events[1],disconnect(135)]}))?;
+            engine::check(&mut db, &Config::default(), "timer", Some(&replay))?;
+            assert_eq!(db.query_row(
+                "SELECT count(*) FROM events WHERE disk IS ? AND kind='Timeout' AND corrected_run IS NULL",
+                [owner], |r| r.get::<_,i64>(0)
+            )?, 2, "serial={serial}, idle={idle}");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM snapshots", [], |r| r.get::<_, i64>(0))?,
+                3
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT max(id) FROM disks WHERE watch AND watch_io",
+                    [],
+                    |r| r.get::<_, Option<i64>>(0)
+                )?,
+                owner
+            );
+            assert_eq!(notification_count(&db)?, i64::from(owner.is_some()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_blocks_ambiguous_path_evidence_but_not_a_serial_alone() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    check(&mut db, 300, vec![], 0)?;
+    check(&mut db, 200, vec![], 0)?;
+    let mut alone = identified("alone", 230, "A");
+    alone["hint"] = Value::Null;
+    check(
+        &mut db,
+        400,
+        vec![alone, identified("ambiguous", 250, "A")],
+        0,
+    )?;
+    assert_eq!(notification_count(&db)?, 0);
+    assert_eq!(
+        db.query_row("SELECT event_key FROM events WHERE disk=1", [], |r| r
+            .get::<_, String>(0))?,
+        "alone"
+    );
     Ok(())
 }
 

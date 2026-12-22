@@ -97,6 +97,35 @@ pub(super) fn clock_rollback(db: &Connection, run: i64, now: i64) -> Result<bool
     Ok(false)
 }
 
+// Corroborate a unique serial at occurrence time. The first interval ending
+// at or after the event is the only candidate outside a clock rollback.
+// A later detach can invalidate a path-only match, not the serial itself.
+pub(super) fn compatible(
+    db: &Connection,
+    hint: &str,
+    at: i64,
+    disk: i64,
+    observations: &[Observation],
+) -> Result<bool> {
+    let (rollback, owner): (bool, Option<i64>) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM clock_gaps WHERE ?2 BETWEEN first_at AND last_at),
+          (SELECT CASE WHEN path_from < ?2 THEN disk END FROM event_intervals
+           WHERE hint=?1 AND path_to>=?2 ORDER BY path_to LIMIT 1)",
+        params![hint, at],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if rollback {
+        return Ok(false);
+    }
+    if let Some(owner) = owner {
+        return Ok(owner == disk);
+    }
+    // The current observation may close a new interval later in this run.
+    Ok(!observations
+        .iter()
+        .any(|p| p.hint == hint && p.disk.is_some_and(|d| d != disk)))
+}
+
 pub(super) fn resolve(
     db: &Connection,
     run: i64,

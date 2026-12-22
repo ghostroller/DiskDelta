@@ -127,7 +127,7 @@ pub fn ingest(
             batch.gaps.push("缺少事件标识、来源或有效时间".into());
             continue;
         }
-        let disk = event
+        let mut disk = event
             .serial
             .as_ref()
             .filter(|s| !ambiguous.contains(s.as_str()) && !disputed.contains(s.as_str()))
@@ -136,13 +136,13 @@ pub fn ingest(
                     .iter()
                     .filter(|d| d.identity.serial.as_ref() == Some(s));
                 let id = hits.next()?.id;
-                let conflict = event.hint.as_ref().is_some_and(|hint| {
-                    confirmed
-                        .iter()
-                        .any(|p| &p.hint == hint && p.disk.is_some_and(|d| d != id))
-                });
-                (hits.next().is_none() && !conflict && event.kind != Kind::Reset).then_some(id)
+                (hits.next().is_none() && event.kind != Kind::Reset).then_some(id)
             });
+        if let (Some(id), Some(hint)) = (disk, event.hint.as_deref())
+            && !paths::compatible(db, hint, event.at, id, confirmed)?
+        {
+            disk = None;
+        }
         let added = db.execute(
             "INSERT INTO events(source,event_key,at,kind,hint,serial,summary,disk,run,assigned_run)
             VALUES(?,?,?,?,?,?,?,?,?,?)
