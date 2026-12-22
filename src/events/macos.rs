@@ -22,37 +22,72 @@ fn window(last: i64, now: i64) -> (i64, i64) {
 }
 
 pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
+    read_with(cursor, now, process::capture)
+}
+
+fn read_with(
+    cursor: Option<&str>,
+    now: i64,
+    mut invoke: impl FnMut(&mut Command, u64) -> Result<process::Output>,
+) -> Result<Batch> {
     let parsed = cursor.and_then(|s| s.parse::<i64>().ok());
     let last = parsed.unwrap_or(now - 1800);
-    let (start, end) = window(last, now);
-    let mut cmd = Command::new("/usr/bin/log");
-    cmd.args([
-        "show",
-        "--style",
-        "ndjson",
-        "--loss",
-        "--start",
-        &format!("@{start}"),
-        "--end",
-        &format!("@{end}"),
-        "--predicate",
-        FILTER,
-    ]);
-    let output = process::run(&mut cmd, 30)?;
-    ensure!(!output.timeout, "Unified Log 查询超时 (30 秒)");
-    ensure!(
-        output.exit == 0,
-        "Unified Log 查询失败 {} {}",
-        output.exit,
-        output.stderr.trim()
-    );
-
-    let mut batch = parse(&output.stdout)?;
-    if !output.stderr.trim().is_empty() {
-        batch
-            .gaps
-            .push(output.stderr.trim().chars().take(256).collect());
-    }
+    let (start, initial_end) = window(last, now);
+    let mut end = initial_end;
+    let began = std::time::Instant::now();
+    let mut remaining = 30;
+    let mut batch = loop {
+        let output = invoke(
+            Command::new("/usr/bin/log").args([
+                "show",
+                "--style",
+                "ndjson",
+                "--loss",
+                "--start",
+                &format!("@{start}"),
+                "--end",
+                &format!("@{end}"),
+                "--predicate",
+                FILTER,
+            ]),
+            remaining,
+        )?;
+        ensure!(!output.timeout, "Unified Log 查询超时 (30 秒)");
+        ensure!(
+            output.exit == 0,
+            "Unified Log 查询失败 {} {}",
+            output.exit,
+            output.stderr.trim().chars().take(256).collect::<String>()
+        );
+        if output.truncated {
+            // Retry one smaller window within the same time budget. A partial
+            // response may suggest a split point but must never move the cursor.
+            ensure!(
+                end - start > 3 && end == initial_end,
+                "Unified Log 单批超过 8 MiB，保留上次游标"
+            );
+            remaining = std::time::Duration::from_secs(30)
+                .saturating_sub(began.elapsed())
+                .as_secs();
+            ensure!(remaining > 0, "Unified Log 查询超时 (30 秒)");
+            end = output
+                .stdout
+                .rsplit('\n')
+                .skip(1)
+                .take(32)
+                .find_map(|line| timestamp(&serde_json::from_str::<Value>(line).ok()?))
+                .filter(|t| *t > start + 2 && *t < end)
+                .unwrap_or(start + ((end - start) / 8).max(3));
+            continue;
+        }
+        let mut batch = parse(&output.stdout)?;
+        if !output.stderr.trim().is_empty() {
+            batch
+                .gaps
+                .push(output.stderr.trim().chars().take(256).collect());
+        }
+        break batch;
+    };
     if last > now || last < now - 604800 {
         batch.gaps.push("时间倒退或超过 7 天查询范围".into());
     }
@@ -68,21 +103,93 @@ pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
     Ok(batch)
 }
 
+fn timestamp(v: &Value) -> Option<i64> {
+    DateTime::parse_from_str(v["timestamp"].as_str()?, "%Y-%m-%d %H:%M:%S%.f%z")
+        .ok()
+        .map(|t| t.timestamp())
+}
+
 #[test]
-fn three_days_offline_catch_up_with_bounded_overlapping_pages() {
+fn three_days_offline_catch_up_with_bounded_overlapping_pages() -> Result<()> {
     let mut cursor = 1_800_000_000;
     let mut now = cursor + 72 * 3600;
     for _ in 0..144 {
-        let (start, end) = window(cursor, now);
-        assert_eq!(start, cursor - 2);
-        assert!(end <= now && end > cursor && end - start <= 3602);
+        let end = now.min(cursor + 3600);
+        let batch = read_with(Some(&cursor.to_string()), now, |cmd, seconds| {
+            assert_eq!(seconds, 30);
+            let args = cmd
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--start", &format!("@{}", cursor - 2)])
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--end", &format!("@{end}")])
+            );
+            Ok(process::Output {
+                stdout: r#"{"finished":1}"#.into(),
+                ..Default::default()
+            })
+        })?;
+        assert_eq!(batch.cursor, end.to_string());
+        assert_eq!(batch.gaps.is_empty(), end == now);
         if now == end {
-            return;
+            return Ok(());
         }
         cursor = end;
         now += 1800;
     }
     panic!("did not catch up");
+}
+
+#[test]
+fn oversized_unified_page_retries_a_shorter_complete_window() -> Result<()> {
+    let mut calls = 0;
+    let batch = read_with(Some("2"), 9000, |cmd, seconds| {
+        calls += 1;
+        let has = |arg: &str| cmd.get_args().any(|a| a == arg);
+        assert!(has("@0") && seconds <= 30);
+        if calls == 1 {
+            assert!(has("@3602"));
+            return Ok(process::Output {
+                stdout: "{\"timestamp\":\"1970-01-01 00:10:00.100000+0000\"}\n{\"partial".into(),
+                truncated: true,
+                ..Default::default()
+            });
+        }
+        assert!(has("@600"));
+        let complete = r#"{"timestamp":"1970-01-01 00:05:00.000000+0000","eventMessage":"disk1 timeout","bootUUID":"b","machTimestamp":1}
+{"finished":1}"#;
+        Ok(process::Output {
+            stdout: complete.into(),
+            ..Default::default()
+        })
+    })?;
+    assert_eq!(calls, 2);
+    assert_eq!(batch.cursor, "600");
+    assert_eq!(batch.events[0].at, 300);
+    assert!(batch.gaps.iter().any(|s| s.contains("积压")));
+    Ok(())
+}
+
+#[test]
+fn no_cursor_advance_on_incomplete_or_twice_oversized_pages() {
+    for truncated in [false, true] {
+        let mut calls = 0;
+        let result = read_with(Some("100"), 8_000, |_, _| {
+            calls += 1;
+            Ok(process::Output {
+                stdout: "{}".into(),
+                truncated,
+                ..Default::default()
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, if truncated { 2 } else { 1 });
+    }
 }
 
 fn device(text: &str) -> Option<String> {
@@ -152,10 +259,7 @@ fn parse(raw: &str) -> Result<Batch> {
         } else {
             continue;
         };
-        let Some(time) = v["timestamp"]
-            .as_str()
-            .and_then(|s| DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%z").ok())
-        else {
+        let Some(at) = timestamp(&v) else {
             batch.gaps.push("缺少可解析时间".into());
             continue;
         };
@@ -176,7 +280,7 @@ fn parse(raw: &str) -> Result<Batch> {
             batch.gaps.push("日志字段被系统隐藏".into());
         }
         batch.events.push(Event {
-            at: time.timestamp(),
+            at,
             key: format!("{boot}/{mach}/{}/{}", v["threadID"], v["traceID"]),
             source: "Unified Log/kernel".into(),
             kind,

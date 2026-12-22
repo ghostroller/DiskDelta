@@ -51,14 +51,12 @@ if (!$previous -and !$rotated) {
     $range += (" and TimeCreated[@SystemTime >= '{0}']" -f $env:DD_START)
 }
 $ids = "(Provider[@Name='disk' or @Name='Disk' or @Name='DISK'] and (EventID=7 or EventID=9 or EventID=11 or EventID=15 or EventID=51 or EventID=153 or EventID=157)) or EventID=129"
-$records = @(Page ('*[System[{0} and ({1})]]' -f $range, $ids) $false 513 $true)
-$more = $records.Count -gt 512
-if ($more) { $head = $records[511] }
-$rows = @($records | Select-Object -First 512)
-@{record=$head.record; time=$head.time; rotated=$rotated; more=$more; rows=$rows} | ConvertTo-Json -Compress -Depth 6
+$rows = @(Page ('*[System[{0} and ({1})]]' -f $range, $ids) $false ([int]$env:DD_LIMIT) $true)
+@{record=$head.record; time=$head.time; rotated=$rotated; rows=$rows} | ConvertTo-Json -Compress -Depth 6
 "#;
 
 const EPOCH: i64 = 116444736000000000;
+const LIMIT: usize = 512;
 
 fn anchor(cursor: &str) -> Option<(i64, i64)> {
     let (record, time) = cursor.split_once(':')?;
@@ -68,6 +66,14 @@ fn anchor(cursor: &str) -> Option<(i64, i64)> {
 }
 
 pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
+    read_with(cursor, now, process::checked)
+}
+
+fn read_with(
+    cursor: Option<&str>,
+    now: i64,
+    invoke: impl FnOnce(&mut Command) -> Result<String>,
+) -> Result<Batch> {
     let cursor = cursor.filter(|s| !s.is_empty());
     let (previous, filetime) = cursor.and_then(anchor).unwrap_or_default();
     let start = chrono::DateTime::from_timestamp(now.saturating_sub(86400), 0)
@@ -75,15 +81,16 @@ pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let shell = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let raw = process::checked(
+    let raw = invoke(
         Command::new(shell)
             .args(["-NonInteractive", "-NoProfile", "-Command", SCRIPT])
             .env("DD_PREVIOUS", previous.to_string())
             .env("DD_FILETIME", filetime.to_string())
+            .env("DD_LIMIT", (LIMIT + 1).to_string())
             .env("DD_START", start),
     )
     .context("Windows System 日志读取失败，请检查 PowerShell 及日志权限")?;
-    let mut batch = parse(&raw)?;
+    let mut batch = parse(&raw, (previous, filetime))?;
     if cursor.is_some() && previous == 0 {
         batch
             .gaps
@@ -97,7 +104,6 @@ struct Page {
     record: i64,
     time: i64,
     rotated: bool,
-    more: bool,
     rows: Vec<serde_json::Value>,
 }
 
@@ -180,15 +186,36 @@ fn classify(provider: &str, id: u32) -> Option<(Kind, &'static str)> {
     }
 }
 
-fn parse(raw: &str) -> Result<Batch> {
-    let page: Page = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+fn parse(raw: &str, previous: (i64, i64)) -> Result<Batch> {
+    let mut page: Page = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .context("Windows System 日志输出格式无效")?;
     ensure!(
         page.record > 0 && page.time >= EPOCH,
         "Windows 日志缺少有效游标"
     );
+    let more = page.rows.len() > LIMIT;
+    // A malformed timestamp at the page boundary must not poison the cursor
+    // and cause the same 512 records to be retried indefinitely.
+    let (record, time) = if more {
+        page.rows.truncate(LIMIT);
+        page.rows
+            .iter()
+            .rev()
+            .find_map(|row| {
+                let id = row["record"].as_i64()?;
+                let time = row["time"].as_i64()?;
+                (id > 0 && id <= page.record && time >= EPOCH).then_some((id, time))
+            })
+            .context("System 分页中缺少可用游标")?
+    } else {
+        (page.record, page.time)
+    };
+    ensure!(
+        page.rotated || record > previous.0 || (!more && (record, time) == previous),
+        "System 日志游标不连续，保留上次游标"
+    );
     let mut batch = Batch {
-        cursor: format!("{}:{}", page.record, page.time),
+        cursor: format!("{record}:{time}"),
         ..Default::default()
     };
     if page.rotated {
@@ -196,7 +223,7 @@ fn parse(raw: &str) -> Result<Batch> {
             .gaps
             .push("System 日志轮转或清空，已从现存记录重新读取".into())
     }
-    if page.more {
+    if more {
         batch
             .gaps
             .push("System 日志达到单次 512 条上限，下次继续".into())
@@ -274,7 +301,11 @@ mod tests {
     use serde_json::json;
 
     fn fixture(rows: serde_json::Value) -> Result<Batch> {
-        parse(&json!({"record":100,"time":116444736100000000i64,"rotated":false,"more":false,"rows":rows}).to_string())
+        parse(
+            &json!({"record":100,"time":116444736100000000i64,"rotated":false,"rows":rows})
+                .to_string(),
+            (0, 0),
+        )
     }
 
     #[test]
@@ -358,16 +389,68 @@ mod tests {
     }
 
     #[test]
-    fn reset_or_page_boundary_reports_gap_without_losing_cursor() -> Result<()> {
+    fn reset_can_reuse_record_numbers_but_never_old_keys() -> Result<()> {
         let b = parse(
-            r#"{"record":999,"time":116444736040000000,"rotated":true,"more":true,"rows":[]}"#,
+            r#"{"record":999,"time":116444736040000000,"rotated":true,"rows":[{"record":999,"time":116444736040000000,"provider":"stornvme","id":129}]}"#,
+            (999, 116444736030000000),
         )?;
-        assert_eq!(b.gaps.len(), 2);
+        assert_eq!(b.gaps.len(), 1);
         assert_eq!(b.cursor, "999:116444736040000000");
+        assert_eq!(b.events[0].key, "System:999:116444736040000000");
         assert_eq!(anchor(&b.cursor), Some((999, 116444736040000000)));
         assert_eq!(anchor("-1:0"), None);
         assert_eq!(anchor("broken"), None);
-        assert!(parse("{}").is_err());
+        assert!(parse("{}", (0, 0)).is_err());
+        assert!(
+            parse(
+                r#"{"record":1,"time":116444736040000000,"rotated":false,"rows":[]}"#,
+                (2, EPOCH)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_boundary_does_not_stall_or_drop_the_lookahead_record() -> Result<()> {
+        let mut rows: Vec<_> = (1..=513_i64)
+            .map(|id| {
+                json!({
+                    "record":id, "time":EPOCH+id, "provider":"stornvme", "id":129
+                })
+            })
+            .collect();
+        rows[511]["time"] = serde_json::Value::Null;
+        let command_env = |cmd: &Command, name: &str| {
+            cmd.get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, v)| v)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let first = read_with(Some("broken"), 90_000, |cmd| {
+            assert_eq!(command_env(cmd, "DD_LIMIT"), "513");
+            assert_eq!(command_env(cmd, "DD_PREVIOUS"), "0");
+            assert_eq!(command_env(cmd, "DD_START"), "1970-01-01T01:00:00Z");
+            Ok(json!({"record":600,"time":EPOCH+600,"rotated":false,"rows":rows}).to_string())
+        })?;
+        assert_eq!(first.events.len(), 511);
+        assert_eq!(anchor(&first.cursor), Some((511, EPOCH + 511)));
+        assert!(first.gaps.iter().any(|g| g.contains("上限")));
+        assert!(first.gaps.iter().any(|g| g.contains("游标无效")));
+        let second = read_with(Some(&first.cursor), 91_800, |cmd| {
+            assert_eq!(command_env(cmd, "DD_PREVIOUS"), "511");
+            assert_eq!(command_env(cmd, "DD_FILETIME"), (EPOCH + 511).to_string());
+            Ok(
+                json!({"record":600,"time":EPOCH+600,"rotated":false,"rows":&rows[511..]})
+                    .to_string(),
+            )
+        })?;
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].key, format!("System:513:{}", EPOCH + 513));
+        assert_eq!(anchor(&second.cursor), Some((600, EPOCH + 600)));
         Ok(())
     }
 }

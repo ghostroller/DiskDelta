@@ -88,33 +88,44 @@ fn read_with(
 ) -> Result<Batch> {
     let cursor = cursor.filter(|s| !s.is_empty());
     let mut out = invoke(&mut query(cursor, now), 15)?;
+    let mut seek_warning = String::new();
     if cursor.is_some()
         && !out.timeout
         && (out.exit != 0 && out.stderr.contains("cursor")
             || out.exit == 0 && out.stdout.trim().is_empty())
     {
         // A rejected cursor or an absent anchor should not permanently block new events.
+        seek_warning = out.stderr.trim().chars().take(240).collect();
         out = invoke(&mut query(None, now), 15)?;
     }
     ensure!(!out.timeout, "journalctl 超时");
-    // JSON implies --quiet on systemd. An empty result alone cannot distinguish
-    // an idle journal from one whose files we do not have permission to open.
-    if out.stdout.trim().is_empty() && out.stderr.trim().is_empty() {
+    let quiet = out.stderr.trim().is_empty();
+    let mut batch = finish(out, cursor)?;
+    if !seek_warning.is_empty() {
+        batch.gaps.push(format!("journalctl: {seek_warning}"));
+    }
+    // JSON implies --quiet. Even a nonempty page may come from just the
+    // accessible journal files. Check diagnostics without reading any entries.
+    if quiet {
         let probe = invoke(
             Command::new("/usr/bin/journalctl")
                 .env("LC_ALL", "C")
                 .args(["--system", "--no-pager", "--lines=0"]),
             5,
-        )?;
-        ensure!(!probe.timeout, "journalctl 权限检查超时");
-        ensure!(
-            probe.exit == 0,
-            "journalctl 权限检查失败 {}",
-            probe.stderr.trim()
         );
-        out.stderr = probe.stderr;
+        match probe {
+            Err(e) => batch.gaps.push(format!("journalctl 权限检查失败 {e:#}")),
+            Ok(p) if p.timeout => batch.gaps.push("journalctl 权限检查超时".into()),
+            Ok(p) if p.exit != 0 || !p.stderr.trim().is_empty() => {
+                let detail: String = p.stderr.trim().chars().take(240).collect();
+                batch
+                    .gaps
+                    .push(format!("journalctl 权限检查 ({}) {detail}", p.exit));
+            }
+            _ => {}
+        }
     }
-    finish(out, cursor)
+    Ok(batch)
 }
 
 fn finish(out: Output, cursor: Option<&str>) -> Result<Batch> {
@@ -383,6 +394,9 @@ mod tests {
     fn invalid_cursor_resumes_with_bounded_lookback_and_reports_gap() {
         let batch = read_with(Some("bad"), 86401, |cmd, _| {
             let mut out = Output::default();
+            if cmd.get_args().any(|a| a == "--lines=0") {
+                return Ok(out);
+            }
             if cmd.get_args().any(|a| a == "--cursor=bad") {
                 out.exit = 1;
                 out.stderr = "Failed to seek to cursor".into();
@@ -396,7 +410,79 @@ mod tests {
         })
         .unwrap();
         assert_eq!(batch.cursor, "ok");
-        assert_eq!(batch.gaps.len(), 1);
+        assert!(batch.gaps.iter().any(|g| g.contains("轮转")));
+        assert!(batch.gaps.iter().any(|g| g.contains("Failed to seek")));
+    }
+
+    #[test]
+    fn nonempty_page_does_not_mask_partial_access_or_lose_readable_events() -> Result<()> {
+        for timeout in [false, true] {
+            let mut calls = 0;
+            let batch = read_with(Some("old"), 100, |cmd, seconds| {
+                calls += 1;
+                let has = |arg: &str| cmd.get_args().any(|a| a == arg);
+                assert!(has("--system"));
+                if calls == 1 {
+                    assert!(has("--cursor=old") && has("_TRANSPORT=kernel") && has("--until=@100"));
+                    assert!(!has("-k") && !has("--lines=0"));
+                    return Ok(Output {
+                        stdout: concat!(
+                            r#"{"__CURSOR":"old"}"#, "\n",
+                            r#"{"__CURSOR":"new","MESSAGE":"I/O error, dev sda","__REALTIME_TIMESTAMP":"12000000"}"#
+                        ).into(), ..Default::default()
+                    });
+                }
+                assert!(has("--lines=0") && !has("--output=json"));
+                assert_eq!(seconds, 5);
+                Ok(Output {
+                    timeout,
+                    stderr: "Some journal files were not opened due to insufficient permissions"
+                        .into(),
+                    ..Default::default()
+                })
+            })?;
+            assert_eq!(calls, 2);
+            assert_eq!(batch.cursor, "new");
+            assert_eq!(batch.events[0].key, "journal:new");
+            assert!(batch.gaps[0].contains(if timeout { "超时" } else { "permissions" }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_fallback_retains_permission_warning_and_never_commits_a_failed_read() -> Result<()>
+    {
+        for denied in [false, true] {
+            let mut calls = 0;
+            let result = read_with(Some("removed"), 90_000, |cmd, _| {
+                calls += 1;
+                if calls == 1 {
+                    return Ok(Output {
+                        stderr: "Permission denied".into(),
+                        ..Default::default()
+                    });
+                }
+                if cmd.get_args().any(|arg| arg == "--lines=0") {
+                    return Ok(Output::default());
+                }
+                assert!(cmd.get_args().any(|arg| arg == "--since=@3600"));
+                let row = r#"{"__CURSOR":"current","__REALTIME_TIMESTAMP":3000000,"MESSAGE":"CPU online"}"#;
+                Ok(Output {
+                    exit: i32::from(denied),
+                    stdout: row.into(),
+                    ..Default::default()
+                })
+            });
+            assert_eq!(calls, if denied { 2 } else { 3 });
+            if denied {
+                assert!(result.is_err());
+            } else {
+                let batch = result?;
+                assert_eq!(batch.cursor, "current");
+                assert!(batch.gaps.iter().any(|g| g.contains("Permission denied")));
+            }
+        }
+        Ok(())
     }
 
     #[test]
