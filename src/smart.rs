@@ -67,10 +67,14 @@ pub fn scan(raw: &str) -> Result<(Vec<Device>, Option<String>)> {
     ))
 }
 
+fn checks_standby(device: &Device) -> bool {
+    !device.kind.starts_with("nvme") && !device.kind.starts_with("snt")
+}
+
 pub fn args(device: &Device) -> Vec<String> {
     // -c reports NVMe temperature thresholds and ATA SCT capabilities.
     let mut args = vec!["-j", "-i", "-H", "-A", "-c"];
-    if !device.kind.starts_with("nvme") && !device.kind.starts_with("snt") {
+    if checks_standby(device) {
         // 2 would also mean open failed. The dedicated code avoids guessing from it.
         args.extend(["-n", "standby,3"]);
     }
@@ -498,20 +502,7 @@ fn unreadable(json: &Value, detail: &str, standby_exit: bool) -> State {
     let lower = detail.to_lowercase();
     let contains = |keys: &[&str]| keys.iter().any(|k| lower.contains(k));
     let mode = &json["power_mode"];
-    if standby_exit
-        || mode
-            .as_str()
-            .or_else(|| mode["string"].as_str())
-            .is_some_and(|m| {
-                matches!(
-                    m.to_ascii_uppercase().as_str(),
-                    "SLEEP" | "STANDBY" | "STANDBY_Y"
-                )
-            })
-        || contains(&["in standby", "in sleep mode"])
-    {
-        State::Standby
-    } else if contains(&[
+    if contains(&[
         "permission denied",
         "operation not permitted",
         "access is denied",
@@ -531,6 +522,18 @@ fn unreadable(json: &Value, detail: &str, standby_exit: bool) -> State {
         State::Missing
     } else if contains(&["timed out", "timeout"]) {
         State::Timeout
+    } else if mode
+        .as_str()
+        .or_else(|| mode["string"].as_str())
+        .is_some_and(|m| {
+            matches!(
+                m.to_ascii_uppercase().as_str(),
+                "SLEEP" | "STANDBY" | "STANDBY_Y"
+            )
+        })
+        || contains(&["in standby", "in sleep mode"])
+    {
+        State::Standby
     } else if json["smart_support"]["available"] == false
         || json["smart_support"]["enabled"] == false
         || contains(&[
@@ -544,17 +547,25 @@ fn unreadable(json: &Value, detail: &str, standby_exit: bool) -> State {
         ])
     {
         State::Unsupported
+    } else if standby_exit && mode.is_null() {
+        State::Standby
     } else {
         State::Failed
     }
 }
 
 pub fn parse(raw: &str, stderr: &str, exit: i32) -> Reading {
-    parse_with_sct(raw, stderr, exit).0
+    // Historical input without a known command needs explicit power evidence.
+    parse_with_sct(raw, stderr, exit, None).0
 }
 
 /// Also return the resolved ATA device type if a separate SCT read is useful.
-pub(crate) fn parse_with_sct(raw: &str, stderr: &str, exit: i32) -> (Reading, Option<String>) {
+pub(crate) fn parse_with_sct(
+    raw: &str,
+    stderr: &str,
+    exit: i32,
+    device: Option<&Device>,
+) -> (Reading, Option<String>) {
     let mut notes = Vec::new();
     let json: Value = serde_json::from_str(raw).unwrap_or_else(|err| {
         notes.push(format!("smartctl JSON 无效：{err}"));
@@ -586,6 +597,13 @@ pub(crate) fn parse_with_sct(raw: &str, stderr: &str, exit: i32) -> (Reading, Op
         notes.push(stderr.trim().to_string());
     }
     let msg = messages(&json);
+    // Only our -n standby,3 invocation reserves this exit. Never synthesize
+    // it by OR-ing two different failure codes, or override a diagnostic.
+    let standby_exit = device.is_some_and(checks_standby)
+        && matches!((exit, reported), (3, 0 | 3) | (0, 3))
+        && msg.trim().is_empty()
+        && stderr.trim().is_empty()
+        && (json.is_object() || raw.trim().is_empty());
     if !msg.is_empty() {
         notes.push(msg);
     }
@@ -605,7 +623,7 @@ pub(crate) fn parse_with_sct(raw: &str, stderr: &str, exit: i32) -> (Reading, Op
     // A low-power skip, permission error or timeout must not replace a valid
     // baseline just because some incidental values were returned.
     let detail = notes.join(" / ");
-    let problem = unreadable(&json, &detail, exit == 3 || reported == 3);
+    let problem = unreadable(&json, &detail, standby_exit);
     let measured = metrics
         .keys()
         .filter(|k| {
@@ -901,13 +919,37 @@ mod tests {
     }
 
     #[test]
+    fn standby_code_must_not_hide_contradictory_exit_or_diagnostic() {
+        let device = Device {
+            path: "a".into(),
+            kind: "sat".into(),
+        };
+        for (reported, exit, diagnostic, expected) in [
+            (1, 2, "", State::Failed),
+            (3, 4, "", State::Failed),
+            (3, 3, "read failed", State::Failed),
+            (3, 3, "Unknown USB bridge", State::Unsupported),
+            (3, 3, "Device is in STANDBY mode, exit(3)", State::Standby),
+            (3, 3, "", State::Standby),
+        ] {
+            let raw = json!({"smartctl":{"exit_status":reported}});
+            let (r, _) = parse_with_sct(&raw.to_string(), diagnostic, exit, Some(&device));
+            assert_eq!(r.state, expected);
+        }
+    }
+
+    #[test]
     fn collection_errors_are_not_health_assessments() {
         for (code, message, state) in [
             (2, "Permission denied", State::Denied),
             (2, "No such device", State::Missing),
             (2, "Unknown USB bridge", State::Unsupported),
             (2, "Device is in STANDBY mode", State::Standby),
-            (3, "", State::Standby),
+            (3, "", State::Failed),
+            (3, "Permission denied", State::Denied),
+            (3, "No such device", State::Missing),
+            (3, "Unknown USB bridge", State::Unsupported),
+            (3, "Command timed out", State::Timeout),
             (2, "read failed", State::Failed),
             (2, "command timed out", State::Timeout),
         ] {

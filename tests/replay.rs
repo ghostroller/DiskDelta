@@ -690,6 +690,70 @@ fn complementary_partial_keys_cannot_claim_the_same_history_twice() {
 }
 
 #[test]
+fn exit_three_does_not_hide_denials_or_repeat_notifications_on_retry() {
+    for kind in ["nvme", "sntjmicron", "ata", "sat"] {
+        for reported in [false, true] {
+            let lab = Lab::new();
+            let mut bad = json!({"path":"a","kind":kind,"raw":{}});
+            if reported {
+                bad["raw"]["smartctl"] =
+                    json!({"exit_status":3,"messages":[{"string":"Permission denied"}]});
+            } else {
+                bad["exit"] = json!(3);
+                bad["stderr"] = json!("Permission denied");
+            }
+            let devices = vec![bad, drive("b", "B", 0)];
+            let first = lab.tick(0, "timer", devices.clone());
+            assert!(
+                first.contains("权限不足") && first.contains("Permission denied"),
+                "{kind} {reported}: {first}"
+            );
+            assert_eq!(
+                lab.query::<i64>("SELECT retry_at FROM slots WHERE path='a'"),
+                3600
+            );
+            assert_eq!(
+                lab.query::<i64>("SELECT count(*) FROM snapshots WHERE path='b' AND valid"),
+                1
+            );
+            lab.tick(3599, "timer", devices.clone());
+            assert_eq!(lab.query::<i64>("SELECT count(*) FROM snapshots"), 2);
+            assert!(lab.tick(3600, "timer", devices).is_empty());
+            let denied = lab.query::<i64>(
+                "SELECT count(*) FROM snapshots WHERE path='a' AND NOT valid
+                 AND json_extract(reading,'$.state')='Denied'",
+            );
+            assert_eq!(denied, 2);
+            assert_eq!(lab.query::<i64>("SELECT count(*) FROM notifications"), 1);
+        }
+    }
+}
+
+#[test]
+fn bare_exit_three_is_standby_only_when_the_query_requested_it() {
+    let lab = Lab::new();
+    let devices = vec![
+        json!({"path":"nv","kind":"nvme","exit":3,"raw":{}}),
+        json!({"path":"bridge","kind":"sntasmedia","raw":{"smartctl":{"exit_status":3}}}),
+        json!({"path":"ata","kind":"ata","exit":3,"raw":{}}),
+        json!({"path":"sat","kind":"sat","raw":{"smartctl":{"exit_status":3}}}),
+        json!({"path":"sleep","kind":"sat","exit":3,"raw":{"power_mode":{"string":"STANDBY"}}}),
+        json!({"path":"active","kind":"sat","exit":3,"raw":{"power_mode":"ACTIVE OR IDLE"}}),
+    ];
+    lab.check(0, devices);
+    let states = lab.query::<String>(
+        "SELECT group_concat(json_extract(reading,'$.state'))
+         FROM (SELECT reading FROM snapshots ORDER BY id)",
+    );
+    assert_eq!(states, "Failed,Failed,Standby,Standby,Standby,Failed");
+    assert_eq!(lab.query::<i64>("SELECT count(*) FROM notifications"), 3);
+    assert_eq!(
+        lab.query::<i64>("SELECT count(*) FROM slots WHERE retry_at=3600"),
+        6
+    );
+}
+
+#[test]
 fn standby_and_no_identity_retain_history_without_confirming_recovery() {
     let l = Lab::new();
     l.check(0, vec![drive("a", "A", 0)]);

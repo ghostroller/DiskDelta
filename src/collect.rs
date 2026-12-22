@@ -184,7 +184,8 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
         ..Output::default()
     });
     let at = replay.map_or_else(|| chrono::Utc::now().timestamp(), |r| r.at);
-    let (mut reading, sct) = smart::parse_with_sct(&output.stdout, &output.stderr, output.exit);
+    let (mut reading, sct) =
+        smart::parse_with_sct(&output.stdout, &output.stderr, output.exit, Some(&device));
     if replay.is_none()
         && !output.timeout
         && !output.truncated
