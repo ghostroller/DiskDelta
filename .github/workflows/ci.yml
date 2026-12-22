@@ -9,7 +9,7 @@ jobs:
   verify:
     name: Rust stable / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -32,3 +32,17 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      # Verify the standalone CLI above before installing any desktop libraries.
+      - name: Install X11, Wayland and OpenGL dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            pkg-config libssl-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev fonts-noto-cjk
+      - run: cargo clippy --locked --all-targets --features gui -- -D warnings
+      - run: cargo test --locked --features gui
+      - name: Build CLI and GUI together
+        run: cargo build --release --locked --features gui --bins
