@@ -501,6 +501,133 @@ impl Lab {
 }
 
 #[test]
+fn watch_uses_triggered_media_counter_without_requiring_background_values() {
+    let lab = Lab::new();
+    for (at, count) in [(0, 0), (1800, 1)] {
+        let mut d = drive("a", "A", count);
+        d["raw"]["temperature"] = json!({"current":42,"op_limit_max":60});
+        d["raw"]["power_on_time"] = json!({"hours":100});
+        lab.check(at, vec![d]);
+    }
+    let view = diskdelta::query::overview(&lab.db()).unwrap();
+    let disk = &view.disks[0];
+    assert!(disk.watch_smart && !disk.watch_io);
+    assert_eq!(
+        disk.watch_fields.keys().collect::<Vec<_>>(),
+        ["media_errors"]
+    );
+    for (at, stable) in [(3600, 1), (5400, 2)] {
+        lab.check(at, vec![drive("a", "A", 1)]);
+        assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), stable);
+    }
+    assert!(
+        lab.check(7200, vec![drive("a", "A", 1)])
+            .contains("恢复每 360 分钟")
+    );
+    let reason = lab.query::<String>("SELECT reason FROM snapshots WHERE at=3600");
+    assert!(
+        reason.contains("temperature 缺失") && !reason.contains("未确认解除 temperature"),
+        "{reason}"
+    );
+    assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 0);
+}
+
+#[test]
+fn watch_keeps_existing_legacy_requirements_even_on_new_growth() {
+    let lab = Lab::new();
+    lab.check(0, vec![drive("a", "A", 0)]);
+    lab.db()
+        .execute_batch(
+            "UPDATE disks SET watch=1,watch_smart=1,
+       watch_fields='{\"temperature\":\"°C\",\"media_errors\":\"count\"}';
+       UPDATE snapshots SET rule='v5';",
+        )
+        .unwrap();
+    for i in 1..=5 {
+        lab.check(i * 1800, vec![drive("a", "A", 1)]);
+        assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 0);
+    }
+    assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 1);
+    assert!(
+        lab.query::<String>("SELECT watch_fields FROM disks")
+            .contains("temperature")
+    );
+}
+
+#[test]
+fn watch_with_unknown_legacy_cause_still_rejects_newly_missing_fields() {
+    for (smart, io) in [(true, false), (true, true), (false, false)] {
+        let lab = Lab::new();
+        let mut d = drive("a", "A", 0);
+        d["raw"]["temperature"] = json!({"current":42});
+        lab.check(0, vec![d]);
+        lab.db()
+            .execute(
+                "UPDATE disks SET watch=1,watch_smart=?,watch_io=?,stable=2,watch_fields='{}'",
+                rusqlite::params![smart, io],
+            )
+            .unwrap();
+        lab.check(1800, vec![drive("a", "A", 0)]);
+        assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 1);
+        assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 0);
+    }
+}
+
+#[test]
+fn watch_keeps_required_fields_across_a_timeout_and_a_log_gap() {
+    let lab = Lab::new();
+    lab.check(0, vec![drive("a", "A", 0)]);
+    lab.input(json!({"at":60,"devices":[drive("a","A",1)],"events":[event("one",30,"io","a"),event("two",40,"timeout","a")]}),&[]);
+    for at in [120, 180] {
+        lab.check(at, vec![drive("a", "A", 1)]);
+    }
+    assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 2);
+    lab.check(
+        240,
+        vec![json!({"path":"a","kind":"nvme","raw":"","timeout":true})],
+    );
+    let mut incomplete = drive("a", "A", 1);
+    incomplete["raw"]["nvme_smart_health_information_log"]["media_errors"] = Value::Null;
+    lab.input(
+        json!({"at":300,"devices":[incomplete],"gaps":["missing log"]}),
+        &[],
+    );
+    assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 0);
+    assert_eq!(
+        lab.query::<i64>("SELECT count(*) FROM snapshots WHERE disk IS NULL"),
+        1
+    );
+    let raised = lab.check(360, vec![drive("a", "A", 5)]);
+    assert!(
+        raised.contains("首尾差值 +4") && !raised.contains("次/小时"),
+        "{raised}"
+    );
+    assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 1);
+}
+
+#[test]
+fn watch_for_io_alone_does_not_inherit_healthy_smart_fields() {
+    let lab = Lab::new();
+    let mut d = drive("a", "A", 0);
+    d["raw"]["temperature"] = json!({"current":42});
+    lab.check(0, vec![d.clone()]);
+    lab.input(json!({"at":60,"devices":[d],"events":[event("one",30,"io","a"),event("two",40,"timeout","a")]}),&[]);
+    let view = diskdelta::query::overview(&lab.db()).unwrap();
+    let disk = &view.disks[0];
+    assert!(disk.watch_io && !disk.watch_smart);
+    assert!(disk.watch_fields.is_empty(), "{:?}", disk.watch_fields);
+    lab.input(
+        json!({"at":120,"devices":[drive("a","A",0)],"gaps":["missing log"]}),
+        &[],
+    );
+    assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 0);
+    for at in [180, 240, 300] {
+        lab.check(at, vec![drive("a", "A", 0)]);
+    }
+    assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 0);
+}
+
+#[test]
 fn only_affected_disk_is_rechecked_and_recovers_after_three() {
     let l = Lab::new();
     let both = |n| vec![drive("a", "A", n), drive("b", "B", 0)];

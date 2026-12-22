@@ -25,27 +25,40 @@ pub struct Report {
     pub warnings: BTreeMap<String, Warning>,
     pub growth: Vec<String>,
     pub interrupted: bool,
+    pub(crate) comparison_gap: bool,
     pub media_growth: bool,
+    /// Rising media counters have no active warning bit to identify them.
+    pub(crate) media_counters: Vec<String>,
     pub repeated_io: bool,
     pub new_io: bool,
     pub log_gap: bool,
     pub transition: Option<String>,
 }
 
+/// Map a warning or growth cause to the measurement and, if applicable, the
+/// exact threshold needed to check it again. High and low limits are distinct.
+pub(crate) fn evidence<'a>(key: &'a str, metrics: &Metrics) -> (&'a str, Option<&'a str>) {
+    match key {
+        "temperature_limit" | "temperature_min" => ("temperature", Some(key)),
+        "available_spare" => ("available_spare", Some("spare_threshold")),
+        // Keep an explicit device threshold even if wear also reached 100%.
+        "percentage_used" if metrics.contains_key("percentage_used_threshold") => {
+            ("percentage_used", Some("percentage_used_threshold"))
+        }
+        "percentage_used_threshold" => ("percentage_used", Some(key)),
+        k if k.starts_with("critical_warning_") => ("critical_warning", None),
+        _ => (key, None),
+    }
+}
+
 /// A previous alarm is clearable only when the evidence for that specific
 /// condition is present again. An unrelated missing field is immaterial.
 pub(crate) fn resolved(key: &str, r: &Reading) -> bool {
-    let m = &r.metrics;
-    match key {
-        "temperature_limit" | "temperature_min" => {
-            m.contains_key("temperature") && m.contains_key(key)
-        }
-        "available_spare" => m.contains_key("available_spare") && m.contains_key("spare_threshold"),
-        "percentage_used_threshold" => m.contains_key("percentage_used") && m.contains_key(key),
-        k if k.starts_with("critical_warning_") => m.contains_key("critical_warning"),
-        k if k.starts_with("ata_failure_") => m.get(k).is_some_and(|v| v.value == 0),
-        _ => m.contains_key(key),
-    }
+    let (field, limit) = evidence(key, &r.metrics);
+    r.metrics
+        .get(field)
+        .is_some_and(|m| !field.starts_with("ata_failure_") || m.value == 0)
+        && limit.is_none_or(|k| r.metrics.contains_key(k))
 }
 
 pub(crate) fn cumulative(key: &str) -> bool {
@@ -235,7 +248,9 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                 && !k.starts_with("ata_normalized_")
             {
                 out.notes.push(format!("{k} 缺失或单位变化，中断比较"));
-                out.interrupted = true;
+                // Stop only that comparison. Cadence separately validates
+                // the fields required for this disk's active observation.
+                out.comparison_gap = true;
             }
         }
     }
@@ -298,7 +313,10 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                     }
                 }
                 if old.is_some_and(|o| o.value < v) {
-                    out.media_growth |= !link(key);
+                    if !link(key) {
+                        out.media_growth = true;
+                        out.media_counters.push(key.clone());
+                    }
                     out.growth.push(detail.clone());
                 }
                 if v > 0 || bad || unit_changed {

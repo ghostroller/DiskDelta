@@ -304,6 +304,65 @@ esac
 }
 
 #[test]
+fn watch_requires_only_the_violated_limit_and_its_measurement() {
+    for (fault, group, field, expected) in [
+        (
+            thresholds(30, 50, 65),
+            "temperature",
+            "op_limit_max",
+            ["temperature", "temperature_limit"],
+        ),
+        (
+            thresholds(30, 50, 3),
+            "temperature",
+            "op_limit_min",
+            ["temperature", "temperature_min"],
+        ),
+        (
+            thresholds(30, 5, 35),
+            "spare_available",
+            "threshold_percent",
+            ["available_spare", "spare_threshold"],
+        ),
+        (
+            thresholds(105, 50, 35),
+            "endurance_used",
+            "threshold_percent",
+            ["percentage_used", "percentage_used_threshold"],
+        ),
+    ] {
+        let lab = Replay::new();
+        lab.read(0, fault, "manual");
+        let view = diskdelta::query::overview(&lab.db()).unwrap();
+        assert_eq!(
+            view.disks[0].watch_fields.keys().collect::<Vec<_>>(),
+            expected
+        );
+        let mut incomplete = thresholds(30, 50, 35);
+        incomplete["raw"][group][field] = Value::Null;
+        for i in 1..=4 {
+            lab.read(i, incomplete.clone(), "manual");
+            assert_eq!(lab.watch(), (true, 0));
+        }
+        let mut recovered = thresholds(30, 50, 35);
+        if group == "temperature" {
+            let other = if field == "op_limit_max" {
+                "op_limit_min"
+            } else {
+                "op_limit_max"
+            };
+            recovered["raw"][group][other] = Value::Null;
+        } else {
+            recovered["raw"]["temperature"] = Value::Null;
+        }
+        for i in 5..=7 {
+            lab.read(i, recovered.clone(), "manual");
+        }
+        assert_eq!(lab.watch(), (false, 0));
+    }
+}
+
+#[test]
 fn sata_thresholds_keep_previous_values_without_repeating_the_first_delta() {
     let lab = Replay::new();
     assert!(lab.read(0, thresholds(85, 14, 26), "manual").is_empty());

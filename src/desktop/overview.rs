@@ -107,17 +107,41 @@ fn observation(ui: &mut Ui, d: &DiskView, target: Option<u32>) {
             d.disk.stable
         ),
     );
+    ui.label(muted(recovery_conditions(
+        d.watch_smart,
+        d.watch_io,
+        &d.watch_fields,
+    )));
+}
+
+fn recovery_conditions(
+    smart: bool,
+    io: bool,
+    required: &std::collections::BTreeMap<String, String>,
+) -> String {
     let mut conditions = String::from("解除条件    连续完整读取，无新增异常且警告已解除");
-    if d.watch_io {
+    if io {
         conditions.push_str("，I/O 日志覆盖完整");
     }
-    if !d.watch_fields.is_empty() {
-        let fields = d.watch_fields.keys().map(|k| metric(k)).collect::<Vec<_>>();
-        conditions.push_str(&format!("。需复核{}等字段，单位须一致", fields.join("、")));
-    } else if d.watch_smart {
-        conditions.push_str("。SMART 观察依据不完整，未记录具体复核字段");
+    if !required.is_empty() {
+        let fields = required.keys().map(|k| metric(k)).collect::<Vec<_>>();
+        conditions.push_str(&format!("。需复核{}，单位须一致", fields.join("、")));
+    } else if smart || !io {
+        conditions.push_str("。旧记录未注明复核字段，若比上次缺少指标或单位变化，本次不计稳定");
     }
-    ui.label(muted(conditions));
+    conditions
+}
+
+#[test]
+fn only_an_unknown_legacy_cause_shows_missing_review_fields() {
+    let mut fields = std::collections::BTreeMap::new();
+    let io = recovery_conditions(false, true, &fields);
+    assert!(io.contains("I/O 日志覆盖完整") && !io.contains("旧记录"));
+    assert!(recovery_conditions(true, true, &fields).contains("旧记录"));
+    assert!(recovery_conditions(false, false, &fields).contains("旧记录"));
+    fields.insert("media_errors".into(), "count".into());
+    let smart = recovery_conditions(true, false, &fields);
+    assert!(smart.contains("需复核介质错误") && !smart.contains("温度") && !smart.contains("I/O"));
 }
 
 pub fn draw(

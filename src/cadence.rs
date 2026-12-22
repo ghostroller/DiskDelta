@@ -125,6 +125,22 @@ pub fn due(
     Ok(now >= due || now < at - 150)
 }
 
+/// Extend the existing requirements, including any from older rule versions.
+/// Normal readings taken alongside an incident are not clearance conditions.
+fn require_evidence(required: &mut BTreeMap<String, String>, r: &Reading, report: &Report) {
+    for cause in report.warnings.keys().chain(&report.media_counters) {
+        let (field, limit) = crate::analysis::evidence(cause, &r.metrics);
+        for key in std::iter::once(field).chain(limit) {
+            if let Some(m) = r.metrics.get(key) {
+                required.entry(key.into()).or_insert_with(|| m.unit.clone());
+            } else if key == "health_passed" {
+                // Exit mask 8 can be the only evidence of vendor failure.
+                required.entry(key.into()).or_insert_with(|| "bool".into());
+            }
+        }
+    }
+}
+
 pub fn update(
     db: &Connection,
     cfg: &Config,
@@ -133,46 +149,45 @@ pub fn update(
     r: &Reading,
     report: &mut Report,
 ) -> Result<Option<String>> {
-    let (was, mut stable, fields, mut watch_io): (bool, u32, String, bool) = db.query_row(
-        "SELECT watch,stable,watch_fields,watch_io FROM disks WHERE id=?",
-        [disk],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
+    let (was, mut stable, fields, mut watch_io, had_smart): (bool, u32, String, bool, bool) = db
+        .query_row(
+            "SELECT watch,stable,watch_fields,watch_io,watch_smart FROM disks WHERE id=?",
+            [disk],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
     let mut required: BTreeMap<String, String> = serde_json::from_str(&fields)?;
     let mut watch = was;
     let smart_fault = report.media_growth || !report.warnings.is_empty();
+    let incomplete_log = watch_io && report.log_gap;
+    if incomplete_log {
+        report
+            .notes
+            .push("日志覆盖不完整，本次不计入 I/O 观察期稳定次数".into());
+    }
     if report.repeated_io || smart_fault {
         watch = true;
         watch_io |= report.repeated_io;
         stable = 0;
-        for (key, m) in &r.metrics {
-            if matches!(
-                key.as_str(),
-                "critical_warning"
-                    | "health_passed"
-                    | "pending"
-                    | "offline_uncorrectable"
-                    | "media_errors"
-                    | "reallocated"
-                    | "percentage_used"
-                    | "percentage_used_threshold"
-                    | "available_spare"
-                    | "spare_threshold"
-                    | "temperature"
-                    | "temperature_limit"
-                    | "temperature_min"
-            ) || (key.starts_with("ata_failure_") && m.value == 1)
-            {
-                required.insert(key.clone(), m.unit.clone());
-            }
-        }
+        require_evidence(&mut required, r, report);
     } else if watch && (report.new_io || !report.growth.is_empty()) {
         stable = 0;
-    } else if watch && watch_io && report.log_gap {
-        report
-            .notes
-            .push("日志覆盖不完整，本次不计入 I/O 观察期稳定次数".into());
     } else if watch && r.valid() {
+        // Unknown legacy causes keep their previous conservative check.
+        // A purely I/O-triggered watch legitimately has no SMART requirements.
+        if required.is_empty() && (had_smart || !watch_io) && report.comparison_gap {
+            report.interrupted = true;
+            report
+                .notes
+                .push("旧观察未记录复核字段，缺失或单位变化时不计稳定".into());
+        }
         for (key, unit) in &required {
             if r.metrics.get(key).is_some_and(|m| {
                 m.unit == *unit && (!key.starts_with("ata_failure_") || m.value == 0)
@@ -186,7 +201,7 @@ pub fn update(
         }
         if report.interrupted {
             stable = 0;
-        } else if r.state == State::Read {
+        } else if r.state == State::Read && !incomplete_log {
             stable += 1;
             if stable >= cfg.stable_checks {
                 watch = false;
