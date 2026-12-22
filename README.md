@@ -2,14 +2,14 @@
 
 DiskDelta v0.2.3 追踪本机硬盘的 SMART 变化和系统存储异常。桌面版按需打开，命令行版可独立运行。系统计划唤起 CLI，串行读取到期盘、增量读取日志、保存快照并按需通知，完成后退出。手动检查所有可枚举的盘。正常检查无输出。
 
-- [桌面版](#桌面版) · [安装与检查](#安装与检查) · [运行与排查](#运行与排查) · [判断规则](#判断规则) · [离线回放](#离线回放)
+- [下载最新版](https://github.com/ghostroller/DiskDelta/releases/latest) · [桌面版](#桌面版) · [安装与检查](#安装与检查) · [运行与排查](#运行与排查) · [判断规则](#判断规则) · [离线回放](#离线回放)
 - [需求与验收清单](DiskDelta-Requirements.md) · [开发计划与交付记录](docs/PLAN.md) · [测试结果和实机待验项](docs/VALIDATION.md)
 
 ![三份示例回放中的介质错误变化和同盘超时](docs/images/overview.png)
 
 ## 桌面版
 
-使用 Rust stable 和相应平台的 C 工具链。在仓库根目录构建同版本的两个程序。
+直接使用请先查看[三平台安装流程](#安装与检查)。从源码构建需要 Rust stable 和相应平台的 C 工具链。在仓库根目录构建同版本的两个程序。
 
 ```sh
 cargo build --locked --release --features gui --bins
@@ -37,14 +37,26 @@ cargo test --locked --features gui
 
 ## 安装与检查
 
-使用 Rust stable（1.89 或以上）和目标平台的 C 编译工具链。SQLite 随程序编译。运行时安装支持 JSON 的 smartmontools，建议使用 7.5。程序只调用只读查询，不启用 SMART、不启动自检、不修改盘上数据。
+从 [GitHub Releases](https://github.com/ghostroller/DiskDelta/releases/latest) 下载一份对应平台的安装包或便携包，以及 `SHA256SUMS.txt`。二者都含同版本 CLI 和 GUI，解压后请保留两个程序的相对位置。GitHub 列出的 Source code 是源码。
+
+| 平台 | 安装包 | 便携包 | 核对 SHA-256 |
+| --- | --- | --- | --- |
+| [macOS](#macos) | `macos-universal.pkg` | `macos-universal.zip` | `shasum -a 256 文件名` |
+| [Linux x86_64](#linux) | `linux-x86_64.deb` | `linux-x86_64.tar.gz` | `sha256sum 文件名` |
+| [Windows x64](#windows) | `windows-x86_64-setup.exe` | `windows-x86_64.zip` | `Get-FileHash 文件名 -Algorithm SHA256` |
+
+表内为文件名后缀。安装前请将命令输出与校验清单中该文件的值逐位比对。macOS 应用采用临时签名，安装包未签名或公证，Windows 安装器也未做发行者签名。请确认下载来源可信并遵循设备安全策略。
+
+安装不会自动采集、注册 DiskDelta 计划或覆盖配置。首次使用应先安装支持 JSON 的 [smartmontools](https://www.smartmontools.org/)，建议使用 7.5。打开“计划与诊断”检查依赖，再手动执行一次检查。硬盘和日志访问可能需要管理员权限。仅需查看示例时可直接使用[离线回放](#离线回放)。程序只调用只读查询，不启用 SMART、不启动自检、不修改盘上数据。
+
+**源码构建**可使用 Rust stable（1.89 或以上）和目标平台的 C 编译工具链。SQLite 随程序编译。
 
 ```sh
 cargo build --release --locked
 cargo test --locked
 ```
 
-默认构建只生成 CLI，无需桌面库。先手动验证，再按需安装计划。系统计划以 root 或 SYSTEM 运行。请使用管理员控制的可执行文件、smartctl、配置和数据目录，避免让普通用户可写的副本被系统计划执行。
+默认构建只生成 CLI，无需桌面库。打包与 CI 操作见[发行流程](docs/RELEASING.md)。先手动验证，再按需安装计划。下方各平台命令中，`schedule install` 仅在希望自动检查时执行。系统计划以 root 或 SYSTEM 运行。请使用管理员控制的可执行文件、smartctl、配置和数据目录，避免让普通用户可写的副本被系统计划执行。
 
 **从 v0.2.2 升级**时同时替换 CLI 和 GUI，数据库仍为版本 8，无需迁移。新快照使用规则 v6，旧快照和已排队的通知保留原文。
 
@@ -54,56 +66,61 @@ cargo test --locked
 
 ### macOS
 
-安装 Xcode 命令行工具与 smartmontools（例如 `brew install smartmontools`）。默认数据目录为 `/Library/Application Support/DiskDelta`。程序会查找 Apple Silicon 和 Intel 的常见安装位置。系统任务可在无人登录时采集。
+双击 `.pkg` 按提示安装，或将 ZIP 中的 `DiskDelta.app` 放入“应用程序”。两种包同时支持 Apple Silicon 和 Intel。打开应用前安装 smartmontools（例如 `brew install smartmontools`）。仅从源码编译时需要 Xcode 命令行工具。默认数据目录为 `/Library/Application Support/DiskDelta`。程序会查找 Apple Silicon 和 Intel 的常见安装位置。系统任务可在无人登录时采集。
 
 ```sh
-sudo install -d -m 755 /usr/local/bin
-sudo install -m 755 target/release/diskdelta /usr/local/bin/diskdelta
-sudo /usr/local/bin/diskdelta doctor
-sudo /usr/local/bin/diskdelta check
-sudo /usr/local/bin/diskdelta status
-sudo /usr/local/bin/diskdelta schedule install
-sudo /usr/local/bin/diskdelta schedule status
-# 停用时执行
-# sudo /usr/local/bin/diskdelta schedule uninstall
+cli=/Applications/DiskDelta.app/Contents/MacOS/diskdelta
+sudo "$cli" doctor
+sudo "$cli" check
+sudo "$cli" status
+# 有需要时启用自动检查
+sudo "$cli" schedule install
+sudo "$cli" schedule status
+# sudo "$cli" schedule uninstall
 ```
+
+卸载前先用上面的命令移除已启用的计划，再退出并移除 `/Applications/DiskDelta.app`。数据目录保留。
 
 launchd 在 `/Library/LaunchDaemons` 管理 `local.diskdelta.boot` 和 `local.diskdelta.timer`。启动项在加载后等待 120 秒，首次安装或更新加载也可能触发。周期项使用日历触发，每小时第 0、30 分钟运行。通知投递给本机控制台用户，依赖 osascript 和系统通知权限。
 
 ### Linux
 
-使用 systemd 和 journald。Debian / Ubuntu 构建需要 C 工具链，运行可安装 `smartmontools libnotify-bin`。桌面通知还使用 loginctl、runuser 及活动用户的 D-Bus。默认数据目录为 `/var/lib/diskdelta`。
+在 Debian / Ubuntu 的下载目录中运行下方第一行，由 apt 解析依赖。安装后从应用菜单打开 DiskDelta。其他 glibc 兼容发行版可解压 tar.gz，参阅[包内说明](packaging/linux/INSTALL.txt)安装 smartmontools、字体和图形运行库并执行 `./diskdelta-gui`。系统计划和日志依赖 systemd 与 journald。桌面通知还使用 loginctl、runuser 及活动用户的 D-Bus。默认数据目录为 `/var/lib/diskdelta`。
 
 ```sh
-sudo install -m 755 target/release/diskdelta /usr/local/bin/diskdelta
-sudo /usr/local/bin/diskdelta doctor
-sudo /usr/local/bin/diskdelta check
-sudo /usr/local/bin/diskdelta status
-sudo /usr/local/bin/diskdelta schedule install
-sudo /usr/local/bin/diskdelta schedule status
-# sudo /usr/local/bin/diskdelta schedule uninstall
+sudo apt install ./DiskDelta-0.2.3-linux-x86_64.deb
+sudo /usr/bin/diskdelta doctor
+sudo /usr/bin/diskdelta check
+sudo /usr/bin/diskdelta status
+# 有需要时启用自动检查
+sudo /usr/bin/diskdelta schedule install
+sudo /usr/bin/diskdelta schedule status
+# 卸载前先移除已启用的计划，再移除软件包
+# sudo /usr/bin/diskdelta schedule uninstall
+# sudo apt remove diskdelta
 ```
 
 系统级 `diskdelta-boot.timer` 使用 OnBootSec=2min，开机已超过两分钟时首次启用可立即触发。另一个 `diskdelta-timer.timer` 在每小时第 0、30 分钟唤起，启用 Persistent。对应 service 均为一次性任务。没有桌面也能采集，通知需要 seat0 上活动的 X11 或 Wayland 用户。
 
 ### Windows
 
-使用 Rust MSVC 和 Visual Studio C++ Build Tools 构建。安装 smartmontools，默认查找 `C:\Program Files\smartmontools\bin\smartctl.exe`。调度和日志使用系统 Windows PowerShell、ScheduledTasks 模块及 System 日志。默认数据目录为 `%ProgramData%\DiskDelta`。以下命令在管理员 PowerShell 中执行。
+运行 `setup.exe`，按提示以管理员权限安装到 Program Files，从开始菜单启动 DiskDelta。便携版解压后运行 `diskdelta-gui.exe`。仅从源码编译时需要 Rust MSVC 和 Visual Studio C++ Build Tools。另行安装 smartmontools，默认查找 `C:\Program Files\smartmontools\bin\smartctl.exe`。调度和日志使用系统 Windows PowerShell、ScheduledTasks 模块及 System 日志。默认数据目录为 `%ProgramData%\DiskDelta`。以下命令在管理员 PowerShell 中执行。
 
 ```powershell
 $dest = Join-Path $env:ProgramFiles 'DiskDelta'
-New-Item -ItemType Directory -Path $dest -Force | Out-Null
 $exe = Join-Path $dest 'diskdelta.exe'
-Copy-Item .\target\release\diskdelta.exe $exe -Force
 & $exe doctor
 & $exe check
 & $exe status
+# 有需要时启用自动检查
 & $exe schedule install
 & $exe schedule status
 # & $exe schedule uninstall
 ```
 
-安装三项 SYSTEM 任务。DiskDelta-Boot 开机延迟两分钟，DiskDelta-Timer 从午夜起每 30 分钟重复并启用错过后补跑，DiskDelta-Logon 登录时补发通知。任务路径避免百分号和双引号。WTS 消息框仅面向本地已登录控制台，不覆盖仅远程桌面的会话。
+卸载前先停用已注册的计划，再通过“设置 → 应用 → 已安装的应用”卸载 DiskDelta。便携版仅删除程序文件。默认数据目录会保留。
+
+启用计划时安装三项 SYSTEM 任务。DiskDelta-Boot 开机延迟两分钟，DiskDelta-Timer 从午夜起每 30 分钟重复并启用错过后补跑，DiskDelta-Logon 登录时补发通知。任务路径避免百分号和双引号。WTS 消息框仅面向本地已登录控制台，不覆盖仅远程桌面的会话。
 
 CLI 将限时运行的外部命令放入 Windows 作业对象，超时后一起清理子进程。启动时使用[进程快照 API](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/nf-processsnapshot-psscapturesnapshot)定位新进程的线程，该 API 要求 Windows 8.1 或 Server 2012 R2 及以上。若外层任务限制嵌套作业，命令会报告启动失败，请核对调度环境。
 

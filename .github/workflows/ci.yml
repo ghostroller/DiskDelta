@@ -1,6 +1,24 @@
 name: CI
 
-"on": [push, pull_request]
+"on":
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Publish from main. Enter the Cargo.toml version without v"
+        required: true
+        type: string
+
+# An explicit release run can replace the CI run for the same commit.
+concurrency:
+  group: diskdelta-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 permissions:
   contents: read
@@ -14,11 +32,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             toolchain: stable
-          - os: macos-latest
+          - os: macos-15
             toolchain: stable
-          - os: windows-latest
+          - os: windows-2025
             toolchain: stable-x86_64-pc-windows-msvc
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
@@ -36,9 +54,11 @@ jobs:
       - name: Install X11, Wayland and OpenGL dependencies
         if: runner.os == 'Linux'
         run: |
+          mkdir -p target/standalone
+          cp target/release/diskdelta target/standalone/
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            pkg-config libssl-dev libgl1-mesa-dev libegl1-mesa-dev \
+            dpkg-dev desktop-file-utils pkg-config libssl-dev libgl1-mesa-dev libegl1-mesa-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev fontconfig fonts-noto-cjk \
@@ -52,6 +72,52 @@ jobs:
         run: |
           cargo build --locked --release --features gui --example desktop-smoke
           sh scripts/smoke-linux.sh
-      - name: Verify macOS app bundle
+      - name: Build and inspect the Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sh scripts/package-linux.sh
+          apt-get -s install ./dist/DiskDelta-*-linux-x86_64.deb
+      - name: Build and inspect the universal macOS installer
         if: runner.os == 'macOS'
-        run: sh scripts/package-macos.sh
+        run: |
+          rustup target add x86_64-apple-darwin
+          sh scripts/package-macos.sh --universal
+      - name: Build and inspect the Windows x64 installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and !(Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup' }
+          }
+          ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: packages-${{ runner.os }}
+          path: dist/DiskDelta-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Check all six assets and publish the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: bash scripts/publish-release.sh
