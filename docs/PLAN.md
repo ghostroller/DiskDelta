@@ -1,17 +1,27 @@
-# DiskDelta 下一阶段开发计划
+# DiskDelta v0.2 开发计划与交付状态
 
-**v0.2 目标**是在 Windows、macOS 和 Linux 提供按需打开的桌面界面，并补齐影响判断和追溯的已知缺口。以 [v0.2 需求及验收清单](../DiskDelta-Requirements.md) 为准。下列任务尚未实施。
+**v0.2 目标**是在 Windows、macOS 和 Linux 提供按需打开的桌面界面，并补齐影响判断和追溯的已知缺口。以 [v0.2 需求及验收清单](../DiskDelta-Requirements.md) 为准。A1–A7、B1–B6 的核心实现和自动化回归已完成。平台实际覆盖、资源测量和未验项目见[本版验证记录](VALIDATION.md)。
 
-**现有基础**为 `efd4f7c` 的 Rust CLI、SQLite 版本 5、判断规则 v2、系统计划、通知队列及离线回放。v0.1 已按采集存储、比较判断、自动运行、事件关联的顺序实现 F1–F5，已测范围见[验证记录](VALIDATION.md)。保留默认 CLI 构建、现有命令、数据目录和旧快照。继续排除专门权限隔离、跨系统历史同步或合并、固件风险预警、自检、写盘和修复。
+**开发基线**为 `efd4f7c` 的 Rust CLI、SQLite 版本 5、判断规则 v2、系统计划、通知队列及离线回放。v0.1 已按采集存储、比较判断、自动运行、事件关联的顺序实现 F1–F5，当时的验证范围见[v0.1 记录](VALIDATION-v0.1.md)。保留默认 CLI 构建、现有命令、数据目录和旧快照。继续排除专门权限隔离、跨系统历史同步或合并、固件风险预警、自检、写盘和修复。
 
 ## 可行性与实现边界
 
-| 当前实现 | 下一步设计 |
+| v0.1 实现 | v0.2 实现 |
 | --- | --- |
 | [main.rs](../src/main.rs) 串联功能，状态、历史、差异和事件直接打印 | 从现有模块提取最小 Rust 共享库，查询返回结构化结果。CLI 负责文本格式，GUI 负责展示。不解析终端文本，不复制判断规则。 |
 | [db::open](../src/db.rs) 会创建或升级数据库 | 增加独立只读入口，检查库版本和数据来源，短事务查询。GUI 打开、刷新、翻页不进入初始化或迁移流程。旧库由现有 CLI 管理升级。 |
 | [schedule::manage](../src/schedule.rs) 用当前程序路径注册任务，检查锁冲突时 CLI 可能静默成功退出 | GUI 对实机操作按参数调用配套 CLI，显式指定数据目录。给 GUI 返回结构化执行结果、跳过原因和运行编号，保留原有 CLI 文本及退出行为。不得注册 GUI 自身。 |
-| 当前构建无桌面依赖，系统检查不要求登录 | 暂定新增可选的 `diskdelta-gui` 二进制，桌面依赖通过 Cargo 功能开关隔离。先用 Rust 的 eframe/egui 做最小验证，依据中文字体、缩放、无障碍、平台依赖及资源实测确定选型。不开本地 HTTP 服务，不增加驻留进程。 |
+| 当前构建无桌面依赖，系统检查不要求登录 | 新增可选的 `diskdelta-gui` 二进制，桌面依赖通过 Cargo 功能开关隔离。采用 Rust 的 eframe/egui、系统中文字体和按需重绘，支持 X11 和 Wayland 构建。不开本地 HTTP 服务，不增加驻留进程。 |
+
+## 交付索引
+
+| 任务 | 实现入口 | 验证入口 |
+| --- | --- | --- |
+| A1、A3、A4 | [事件处理](../src/events/)与[库迁移](../src/006.sql) | [迟到与更正回放](../tests/event_timing.rs)、Linux 模拟 sysfs 测试 |
+| A2、A5、A6 | [SMART 解析](../src/smart.rs)、[判断依据](../src/analysis.rs)、[检查频率](../src/cadence.rs) | [ATA 故障、阈值与旧库](../tests/ata_watch.rs) |
+| A7、B2 | [采集](../src/collect.rs)、[共享查询](../src/query.rs) | [证据、分页与 CLI 一致性](../tests/query.rs) |
+| B1、B3、B4 | [桌面程序](../src/desktop/)、[构建矩阵](../.github/workflows/ci.yml) | [窗口交互与对齐](../src/desktop/tests.rs)、[三平台启动说明](../README.md#桌面版) |
+| B5、B6 | [主动操作](../src/desktop/actions.rs)、[配套 CLI 返回值](../src/control.rs) | [检查锁、版本和部分失败](../tests/desktop_cli.rs)、[调度器测试](../src/schedule.rs) |
 
 ## 执行顺序
 
