@@ -1,0 +1,134 @@
+//! Drive the actual egui widgets with a virtual display, without starting
+//! native services or requiring a window server in CI.
+use super::*;
+use diskdelta::{collect::Replay, db, engine};
+use std::{fs, time::Duration};
+
+fn source(dir: &tempfile::TempDir) -> Source {
+    Source {
+        dir: dir.path().to_owned(),
+        offline: true,
+    }
+}
+fn fixtures(dir: &tempfile::TempDir) {
+    let mut db = db::open(&dir.path().join("replay.sqlite")).unwrap();
+    for json in [
+        include_str!("../../examples/check-1.json"),
+        include_str!("../../examples/check-2.json"),
+        include_str!("../../examples/check-3.json"),
+    ] {
+        let fixture: Replay = serde_json::from_str(json).unwrap();
+        engine::check(&mut db, &Default::default(), "manual", Some(&fixture)).unwrap();
+    }
+}
+
+fn frame(app: &mut Desktop, ctx: &Context, w: f32, events: Vec<Event>) -> String {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 760.))),
+        events,
+        ..Default::default()
+    };
+    let out = ctx.run(input, |ctx| app.draw(ctx));
+    out.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn wait(app: &mut Desktop, ctx: &Context) {
+    if let Some(rx) = app.reader.take() {
+        app.page = Some(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+    }
+    frame(app, ctx, 1120., vec![]);
+}
+
+#[test]
+fn four_screens_read_real_replay_without_touching_the_live_store() {
+    let dir = tempfile::tempdir().unwrap();
+    fixtures(&dir);
+    let file = dir.path().join("replay.sqlite");
+    let bytes = fs::read(&file).unwrap();
+    let ctx = Context::default();
+    setup(&ctx);
+    let mut app = Desktop::new(&ctx, source(&dir));
+    wait(&mut app, &ctx);
+    for (tab, expected) in [
+        (
+            Tab::Overview,
+            vec!["增长加快", "Example NVMe", "0.5 次/小时", "2 次/小时"],
+        ),
+        (Tab::History, vec!["起点", "终点", "仅异常", "采集历史"]),
+        (Tab::Events, vec!["控制器重置", "请求超时", "主机或控制器"]),
+        (Tab::Settings, vec!["离线回放", "配置", "通知"]),
+    ] {
+        app.filter.show(tab, None);
+        app.reload(&ctx);
+        wait(&mut app, &ctx);
+        for w in [840., 1120.] {
+            let text = frame(&mut app, &ctx, w, vec![]);
+            for needle in &expected {
+                assert!(text.contains(needle), "{needle} missing on {tab:?}: {text}");
+            }
+            assert!(!text.contains("立即检查"));
+            assert!(!app.tasks.busy());
+            assert!(app.reader.is_none());
+        }
+    }
+    assert_eq!(bytes, fs::read(file).unwrap());
+    assert!(!dir.path().join("diskdelta.sqlite").exists());
+}
+
+#[test]
+fn keyboard_navigation_and_refresh_leave_empty_directory_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    setup(&ctx);
+    let mut app = Desktop::new(&ctx, source(&dir));
+    wait(&mut app, &ctx);
+    for key in [Key::Tab, Key::Tab, Key::Enter] {
+        frame(
+            &mut app,
+            &ctx,
+            1120.,
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    assert_eq!(app.filter.tab, Tab::History);
+    wait(&mut app, &ctx);
+    assert!(frame(&mut app, &ctx, 840., vec![]).contains("暂无检查记录"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn raw_is_loaded_only_on_request_and_comparisons_cannot_cross_disks() {
+    let dir = tempfile::tempdir().unwrap();
+    fixtures(&dir);
+    let s = source(&dir);
+    let mut f = Filter {
+        tab: Tab::History,
+        ..Default::default()
+    };
+    let p = load(&s, &f).unwrap();
+    assert!(p.evidence.is_none());
+    assert_eq!(p.comparison.unwrap().unwrap().from.id, 2);
+    f.pair = [Some(1), Some(3)];
+    f.mode = 1;
+    f.evidence = Some(Evidence::Raw(1));
+    let p = load(&s, &f).unwrap();
+    assert!(p.evidence.unwrap().contains("DEMO-A"));
+    assert_eq!(p.comparison.unwrap().unwrap().rows[0].delta, "+5");
+    f.show(Tab::History, Some(4));
+    assert_eq!(f.pair, [None, None]);
+    assert!(f.evidence.is_none());
+    f.pair = [Some(1), Some(3)];
+    assert!(load(&s, &f).unwrap().comparison.unwrap().is_err());
+}

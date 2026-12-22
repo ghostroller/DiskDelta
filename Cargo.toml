@@ -1,10 +1,21 @@
 [package]
 name = "diskdelta"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 
+default-run = "diskdelta"
+
+[[bin]]
+name = "diskdelta-gui"
+path = "src/desktop/main.rs"
+required-features = ["gui"]
+
+[features]
+gui = ["dep:eframe"]
+
 [dependencies]
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }

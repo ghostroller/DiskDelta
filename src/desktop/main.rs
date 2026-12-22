@@ -1,0 +1,334 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+mod actions;
+mod chart;
+mod data;
+mod evidence;
+mod overview;
+mod style;
+#[cfg(test)]
+mod tests;
+use clap::Parser;
+use data::*;
+use diskdelta::{config, model::local};
+use eframe::egui::*;
+use std::{path::PathBuf, sync::mpsc};
+use style::*;
+
+#[derive(Parser)]
+#[command(version, about = "DiskDelta 桌面版")]
+struct Cli {
+    /// 本机数据目录
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// 只读打开回放库并禁用所有实机操作
+    #[arg(long)]
+    offline: bool,
+}
+
+fn main() -> eframe::Result {
+    let cli = Cli::parse();
+    let dir = cli.data_dir.unwrap_or_else(config::default_dir);
+    let source = Source {
+        dir: std::path::absolute(&dir).unwrap_or(dir),
+        offline: cli.offline,
+    };
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1120., 760.])
+            .with_min_inner_size([840., 570.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DiskDelta",
+        options,
+        Box::new(move |cc| {
+            setup(&cc.egui_ctx);
+            Ok(Box::new(Desktop::new(&cc.egui_ctx, source)))
+        }),
+    )
+}
+
+type ReadResult = Result<Page, String>;
+struct Desktop {
+    source: Source,
+    filter: Filter,
+    page: Option<ReadResult>,
+    reader: Option<mpsc::Receiver<ReadResult>>,
+    edit_dir: Option<String>,
+    key: String,
+    metrics: bool,
+    raw_offset: usize,
+    tasks: actions::Actions,
+}
+const MENU: [(Tab, &str, Icon); 4] = [
+    (Tab::Overview, "硬盘总览", Icon::Drive),
+    (Tab::History, "快照对比", Icon::Compare),
+    (Tab::Events, "系统事件", Icon::Pulse),
+    (Tab::Settings, "计划与诊断", Icon::Sliders),
+];
+
+impl Desktop {
+    fn new(ctx: &Context, source: Source) -> Self {
+        let mut app = Self {
+            source,
+            filter: Default::default(),
+            page: None,
+            reader: None,
+            edit_dir: None,
+            key: String::new(),
+            metrics: false,
+            raw_offset: 0,
+            tasks: Default::default(),
+        };
+        app.reload(ctx);
+        app
+    }
+    fn reload(&mut self, ctx: &Context) {
+        let (tx, rx) = mpsc::channel();
+        self.reader = Some(rx);
+        self.page = None;
+        let (source, filter, ctx) = (self.source.clone(), self.filter.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = load(&source, &filter).map_err(|e| format!("{e:#}"));
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn sidebar(&mut self, ctx: &Context) {
+        let compact = ctx.content_rect().width() < 980.;
+        SidePanel::left("side")
+            .exact_width(if compact { 158. } else { 192. })
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(WHITE)
+                    .inner_margin(Margin::symmetric(15, 26)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(12.);
+                    ui.label(heading("DiskDelta", 23.));
+                });
+                ui.add_space(30.);
+                for (tab, name, symbol) in MENU {
+                    if nav(ui, name, symbol, self.filter.tab == tab) {
+                        let disk = if tab == Tab::History {
+                            self.page
+                                .as_ref()
+                                .and_then(|res| res.as_ref().ok())
+                                .and_then(|p| p.selected)
+                        } else {
+                            None
+                        };
+                        self.filter.show(tab, disk);
+                    }
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    if ui
+                        .add_enabled(!self.tasks.busy(), Link::new("切换目录"))
+                        .clicked()
+                    {
+                        self.edit_dir = Some(self.source.dir.display().to_string());
+                    }
+                    ui.add(Label::new(muted(self.source.dir.display().to_string())).truncate())
+                        .on_hover_text(self.source.dir.display().to_string());
+                    ui.label(heading(
+                        if self.source.offline {
+                            "离线回放"
+                        } else {
+                            "本机数据"
+                        },
+                        14.,
+                    ));
+                    ui.add_space(4.);
+                    ui.separator();
+                });
+            });
+    }
+    fn directory(&mut self, ctx: &Context) {
+        let Some(input) = &mut self.edit_dir else {
+            return;
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        Modal::new(Id::new("source")).show(ctx, |ui| {
+            ui.set_width(440.);
+            ui.label(heading("打开本机数据目录", 18.));
+            ui.label(muted(if self.source.offline {
+                "仅打开该目录中的 replay.sqlite"
+            } else {
+                "使用该目录的 diskdelta.sqlite 与 config.toml"
+            }));
+            ui.add(TextEdit::singleline(input).desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                accept = ui
+                    .add_enabled(!input.trim().is_empty(), Button::new("使用此目录"))
+                    .clicked();
+                cancel = ui.button("取消").clicked();
+            });
+        });
+        if accept && let Ok(dir) = std::path::absolute(&input) {
+            self.source.dir = dir;
+            self.tasks = Default::default();
+            self.filter = Default::default();
+            self.key.clear();
+            self.reload(ctx);
+        }
+        if accept || cancel || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.edit_dir = None;
+        }
+    }
+    fn body(&mut self, ui: &mut Ui) {
+        let tab = self.filter.tab;
+        let title = MENU.iter().find(|e| e.0 == tab).unwrap().1;
+        ui.horizontal(|ui| {
+            ui.label(heading(title, 25.));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.source.offline && tab == Tab::Overview {
+                    self.tasks.check(ui, &self.source);
+                }
+                if action(ui, "刷新", false).clicked() {
+                    self.tasks.invalidate_config();
+                    self.reload(ui.ctx());
+                }
+            });
+        });
+        self.tasks.feedback(ui);
+        let Some(page) = &self.page else {
+            ui.label(muted("正在读取本机记录…"));
+            return;
+        };
+        if let Ok(page) = page
+            && let Some(run) = &page.home.last
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(muted(format!(
+                    "最近{}检查   {}    运行 #{}",
+                    trigger(&run.trigger),
+                    local(run.at),
+                    run.id
+                )));
+                if page.home.pending > 0 {
+                    ui.label(muted(format!(
+                        "{}通知 {} 条",
+                        if self.source.offline {
+                            "模拟"
+                        } else {
+                            "待发"
+                        },
+                        page.home.pending
+                    )));
+                }
+            });
+        }
+        ui.add_space(10.);
+        ScrollArea::vertical()
+            .id_salt((tab as u8, self.filter.offset))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if tab == Tab::Settings {
+                    self.tasks.settings(
+                        ui,
+                        &self.source,
+                        page.as_ref().ok().map(|p| p.home.pending),
+                    );
+                    return;
+                }
+                match page {
+                    Err(message) => welcome(ui, &self.source, Some(message)),
+                    Ok(p) if p.home.last.is_none() => welcome(ui, &self.source, None),
+                    Ok(p) => match tab {
+                        Tab::Overview => overview::draw(
+                            ui,
+                            p,
+                            &mut self.filter,
+                            &mut self.key,
+                            &mut self.metrics,
+                        ),
+                        Tab::History => evidence::history(ui, p, &mut self.filter),
+                        Tab::Events => evidence::events(ui, p, &mut self.filter),
+                        Tab::Settings => unreachable!(),
+                    },
+                }
+            });
+    }
+}
+
+fn welcome(ui: &mut Ui, source: &Source, message: Option<&str>) {
+    let missing = message.is_none_or(|s| s.starts_with("暂无数据"));
+    card(ui, |ui| {
+        ui.label(heading(
+            if missing {
+                "暂无检查记录"
+            } else {
+                "暂时无法读取数据"
+            },
+            19.,
+        ));
+        if !missing && let Some(msg) = message {
+            ui.colored_label(WARN, msg);
+        }
+        ui.label(source.dir.display().to_string());
+        if source.offline {
+            ui.label("当前为只读回放。请切换到含有 replay.sqlite 的目录。");
+        } else if missing {
+            ui.label("请先安装 smartmontools。首次检查将读取本机硬盘的 SMART 信息并建立比较基线。");
+        } else {
+            ui.label("请核对目录、读取权限与数据库版本。历史库可用配套 CLI 升级。");
+        }
+    });
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+impl Desktop {
+    fn draw(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.reader {
+            match rx.try_recv() {
+                Ok(page) => {
+                    self.page = Some(page);
+                    self.reader = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.page = Some(Err("读取线程中断，请刷新".into()));
+                    self.reader = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.tasks.receive() {
+            self.reload(ctx);
+        }
+        let before = self.filter.clone();
+        self.sidebar(ctx);
+        let margin = if ctx.content_rect().width() < 980. {
+            18
+        } else {
+            29
+        };
+        CentralPanel::default()
+            .frame(Frame::new().fill(CANVAS).inner_margin(margin))
+            .show(ctx, |ui| self.body(ui));
+        if let Some(Ok(p)) = &self.page
+            && let Some(content) = &p.evidence
+            && evidence::raw(ctx, content, &mut self.raw_offset)
+        {
+            self.filter.evidence = None;
+        }
+        self.tasks.confirmation(ctx, &self.source);
+        self.directory(ctx);
+        if before.evidence != self.filter.evidence {
+            self.raw_offset = 0;
+        }
+        if self.filter != before {
+            self.reload(ctx);
+        }
+    }
+}

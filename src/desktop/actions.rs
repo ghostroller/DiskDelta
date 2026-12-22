@@ -1,0 +1,398 @@
+//! Explicit desktop operations run in the paired CLI, including registration.
+//! The GUI can exit while a one-shot check continues to its normal commit.
+use super::{data::Source, style::*};
+use anyhow::{Context as _, Result, ensure};
+use diskdelta::{
+    config::Config,
+    control::{Outcome, Reply},
+};
+use eframe::egui::*;
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    Check,
+    Status,
+    Install,
+    Uninstall,
+    Doctor,
+    Flush,
+}
+impl Task {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Status => "status",
+            Self::Install => "install",
+            Self::Uninstall => "uninstall",
+            Self::Doctor => "doctor",
+            Self::Flush => "flush",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Check => "立即检查",
+            Self::Status => "查询计划",
+            Self::Install => "安装计划",
+            Self::Uninstall => "卸载计划",
+            Self::Doctor => "检查依赖",
+            Self::Flush => "补发通知",
+        }
+    }
+}
+
+fn paired_cli() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name(if cfg!(windows) {
+        "diskdelta.exe"
+    } else {
+        "diskdelta"
+    }))
+}
+
+fn invoke(path: &Path, source: &Source, action: Task) -> Result<Reply> {
+    ensure!(!source.offline, "回放模式禁止实机操作");
+    ensure!(
+        path.is_file(),
+        "未找到 {}。请将同版本 CLI 和 GUI 放在同一目录。",
+        path.display()
+    );
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
+        .arg("--data-dir")
+        .arg(&source.dir)
+        .args(["desktop", env!("CARGO_PKG_VERSION"), action.command()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("配套 CLI 启动失败，请核对执行权限")?;
+    ensure!(
+        output.status.success(),
+        "CLI 异常退出，请核对程序版本和权限"
+    );
+    let reply: Reply =
+        serde_json::from_slice(&output.stdout).context("CLI 返回内容不兼容，请使用同版本程序")?;
+    if action == Task::Check && matches!(reply.outcome, Outcome::Done | Outcome::Partial) {
+        ensure!(reply.run.is_some(), "未返回本次检查的运行编号");
+    }
+    Ok(reply)
+}
+fn perform(source: &Source, task: Task, call: impl Fn(Task) -> Result<Reply>) -> Result<Reply> {
+    ensure!(!source.offline, "回放模式禁止实机操作");
+    let mut reply = call(task)?;
+    if matches!(task, Task::Install | Task::Uninstall) {
+        match call(Task::Status) {
+            Ok(status) => {
+                if status.outcome != Outcome::Done && reply.outcome == Outcome::Done {
+                    reply.outcome = Outcome::Partial;
+                }
+                reply.lines.extend(status.lines);
+            }
+            Err(e) => {
+                if reply.outcome == Outcome::Done {
+                    reply.outcome = Outcome::Partial;
+                }
+                reply.lines.push(format!("无法复核计划状态。{e:#}"));
+            }
+        }
+    }
+    Ok(reply)
+}
+
+#[derive(Default)]
+pub struct Actions {
+    busy: Option<(Task, mpsc::Receiver<Result<Reply>>)>,
+    result: Option<(Task, Reply)>,
+    confirm: Option<Task>,
+    config: Option<Result<Config>>,
+}
+impl Actions {
+    pub fn busy(&self) -> bool {
+        self.busy.is_some()
+    }
+    fn start(&mut self, ctx: &Context, source: &Source, task: Task) {
+        if source.offline || self.busy() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let source = source.clone();
+        self.busy = Some((task, rx));
+        self.result = None;
+        std::thread::spawn(move || {
+            let result = perform(&source, task, |action| {
+                invoke(&paired_cli()?, &source, action)
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+    pub fn check(&mut self, ui: &mut Ui, source: &Source) {
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            if action(ui, "立即检查", true).clicked() {
+                self.start(ui.ctx(), source, Task::Check);
+            }
+        });
+    }
+    pub fn receive(&mut self) -> bool {
+        let Some((task, rx)) = &self.busy else {
+            return false;
+        };
+        let task = *task;
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("命令执行中断")),
+        };
+        self.result = Some((
+            task,
+            result.unwrap_or_else(|e| Reply::new(Outcome::Failed, vec![format!("{e:#}")])),
+        ));
+        self.busy = None;
+        matches!(task, Task::Check | Task::Flush)
+    }
+    pub fn feedback(&mut self, ui: &mut Ui) {
+        if let Some((task, _)) = &self.busy {
+            ui.colored_label(ACCENT, format!("正在执行{}，请稍候…", task.label()));
+        }
+        let Some((task, reply)) = &self.result else {
+            return;
+        };
+        let (text, color) = match reply.outcome {
+            Outcome::Done => ("已完成", ACCENT),
+            Outcome::Skipped => ("已跳过", WARN),
+            Outcome::Failed => ("执行失败", DANGER),
+            Outcome::Partial => ("部分完成", WARN),
+        };
+        let mut dismiss = false;
+        Frame::new()
+            .fill(WHITE)
+            .stroke(Stroke::new(1.0_f32, LINE))
+            .inner_margin(14)
+            .corner_radius(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.colored_label(color, format!("{}    {text}", task.label()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dismiss = ui.link("收起").clicked();
+                    });
+                });
+                ScrollArea::vertical()
+                    .id_salt("results")
+                    .max_height(138.)
+                    .show(ui, |ui| {
+                        for line in &reply.lines {
+                            ui.label(line);
+                        }
+                        if reply.outcome == Outcome::Failed {
+                            ui.label(muted(permission_hint()));
+                        }
+                    });
+            });
+        if dismiss {
+            self.result = None;
+        }
+    }
+    pub fn settings(&mut self, ui: &mut Ui, source: &Source, pending: Option<i64>) {
+        card(ui, |ui| {
+            ui.label(heading("系统计划", 18.));
+            ui.label(muted("定时检查由操作系统运行，关闭窗口后仍然生效。"));
+            ui.label(format!("数据目录    {}", source.dir.display()));
+            if let Ok(exe) = paired_cli() {
+                ui.label(format!("配套 CLI    {}", exe.display()));
+            }
+            if source.offline {
+                ui.label(muted(
+                    "离线回放只供查看。已停用实际检查、任务管理和通知操作。",
+                ));
+            } else {
+                ui.add_enabled_ui(!self.busy(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if action(ui, "查询计划", false).clicked() {
+                            self.start(ui.ctx(), source, Task::Status);
+                        }
+                        for task in [Task::Install, Task::Uninstall] {
+                            if action(ui, task.label(), false).clicked() {
+                                self.confirm = Some(task);
+                            }
+                        }
+                    });
+                });
+                ui.label(muted(permission_hint()));
+            }
+        });
+        ui.add_space(5.);
+        card(ui, |ui| {
+            ui.label(heading("检查设置", 18.));
+            ui.label(muted(
+                "配置来自所选目录的 config.toml。未配置的项目使用默认值。",
+            ));
+            match self.config.get_or_insert_with(|| Config::read(&source.dir)) {
+                Ok(cfg) => {
+                    Grid::new("config")
+                        .num_columns(2)
+                        .spacing([28., 12.])
+                        .show(ui, |ui| {
+                            for (label, value) in [
+                                ("常规检查", format!("每 {} 分钟", cfg.normal_minutes)),
+                                (
+                                    "观察期",
+                                    format!(
+                                        "每 {} 分钟，连续 {} 次稳定后恢复",
+                                        cfg.watch_minutes, cfg.stable_checks
+                                    ),
+                                ),
+                                ("失败重试", format!("{} 分钟后", cfg.retry_minutes)),
+                                ("重复提醒", format!("间隔 {} 小时", cfg.remind_hours)),
+                                (
+                                    "smartctl",
+                                    format!(
+                                        "{}    超时 {} 秒",
+                                        cfg.smartctl.display(),
+                                        cfg.timeout_seconds
+                                    ),
+                                ),
+                            ] {
+                                ui.label(muted(label));
+                                ui.label(value);
+                                ui.end_row();
+                            }
+                        });
+                }
+                Err(e) => {
+                    ui.colored_label(WARN, format!("{e:#}"));
+                }
+            }
+        });
+        if !source.offline {
+            ui.add_space(5.);
+            card(ui, |ui| {
+                ui.label(heading("依赖与通知", 18.));
+                if let Some(n) = pending {
+                    ui.label(format!("待投递通知 {n} 条"));
+                }
+                ui.add_enabled_ui(!self.busy(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for task in [Task::Doctor, Task::Flush] {
+                            if action(ui, task.label(), false).clicked() {
+                                self.start(ui.ctx(), source, task);
+                            }
+                        }
+                    });
+                });
+            });
+        }
+    }
+    pub fn invalidate_config(&mut self) {
+        self.config = None;
+    }
+    pub fn confirmation(&mut self, ctx: &Context, source: &Source) {
+        let Some(task) = self.confirm else { return };
+        let mut go = false;
+        let modal = Modal::new(Id::new("confirm")).show(ctx, |ui| {
+            ui.set_width(460.);
+            ui.label(heading(task.label(), 19.));
+            ui.label(if task == Task::Install {
+                "将安装或更新系统级开机和定时任务。请确认程序与配置位于管理员控制的目录。"
+            } else {
+                "将移除本机的 DiskDelta 系统计划。已有历史、配置和通知记录会保留。"
+            });
+            if let Ok(cli) = paired_cli() {
+                ui.label(format!("程序    {}", cli.display()));
+            }
+            ui.label(format!("目录    {}", source.dir.display()));
+            ui.label(muted(permission_hint()));
+            ui.horizontal(|ui| {
+                if action(ui, "取消", false).clicked() {
+                    self.confirm = None;
+                }
+                go = action(ui, "确认执行", true).clicked();
+            });
+        });
+        if modal.should_close() {
+            self.confirm = None;
+        }
+        if go && self.confirm.take().is_some() {
+            self.start(ctx, source, task);
+        }
+    }
+}
+fn permission_hint() -> &'static str {
+    if cfg!(windows) {
+        "系统计划需要管理员权限。可在管理员 PowerShell 中运行同目录的 diskdelta.exe schedule 命令。"
+    } else if cfg!(target_os = "macos") {
+        "系统计划需要管理员权限。可在终端用 sudo 运行配套 CLI 的 schedule 命令，并检查系统通知授权。"
+    } else {
+        "系统计划需要管理员权限。可在终端用 sudo 运行配套 CLI 的 schedule 命令，并确认 systemd 可用。"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dry_run_operations_cannot_launch_a_child() {
+        let source = Source {
+            dir: PathBuf::new(),
+            offline: true,
+        };
+        for task in [
+            Task::Check,
+            Task::Doctor,
+            Task::Status,
+            Task::Install,
+            Task::Uninstall,
+            Task::Flush,
+        ] {
+            assert!(perform(&source, task, |_| panic!("attempted real operation")).is_err());
+        }
+    }
+    #[test]
+    fn changes_requery_status_even_when_a_job_is_refused() {
+        let source = Source {
+            dir: "目录 1".into(),
+            offline: false,
+        };
+        for task in [Task::Install, Task::Uninstall] {
+            let reply = perform(&source, task, |op| {
+                Ok(Reply::new(
+                    if op == Task::Status {
+                        Outcome::Done
+                    } else {
+                        Outcome::Failed
+                    },
+                    vec![op.command().to_string()],
+                ))
+            })
+            .unwrap();
+            assert_eq!(reply.outcome, Outcome::Failed);
+            assert_eq!(reply.lines, [task.command(), "status"]);
+        }
+    }
+    #[test]
+    fn repeated_click_cannot_start_a_second_command() {
+        let (_sender, rx) = mpsc::channel();
+        let mut actions = Actions {
+            busy: Some((Task::Check, rx)),
+            ..Default::default()
+        };
+        actions.start(
+            &Context::default(),
+            &Source {
+                dir: PathBuf::new(),
+                offline: false,
+            },
+            Task::Doctor,
+        );
+        assert_eq!(actions.busy.unwrap().0, Task::Check);
+    }
+}
