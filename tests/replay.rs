@@ -579,3 +579,23 @@ fn clock_correction_does_not_reissue_the_same_warning_or_hide_a_changed_one() {
         4
     );
 }
+
+#[test]
+fn pending_alert_cooldown_is_limited_to_one_occupant() {
+    let l = Lab::new();
+    let mut d = drive("a", "A", 0);
+    d["raw"]["serial_number"] = Value::Null;
+    d["raw"]["temperature"] = json!({"current":65,"op_limit_max":60});
+    assert!(l.check(0, vec![d.clone()]).contains("温度"));
+    assert!(l.check(30, vec![d.clone()]).is_empty());
+    l.check(60, vec![]);
+    let new = l.check(120, vec![d.clone()]);
+    assert!(new.contains("温度") && new.contains("待确认"), "{new}");
+    d["raw"]["model_name"] = json!("replacement");
+    let changed = l.check(180, vec![d.clone()]);
+    assert!(
+        changed.contains("温度") && changed.contains("待确认"),
+        "{changed}"
+    );
+    assert!(l.check(240, vec![d]).is_empty());
+}

@@ -82,6 +82,31 @@ pub fn record(
     let r = &c.reading;
     let path = &c.device.path;
     let slot = format!("path:{path}:{}", c.device.kind);
+    // Only a continuous occupancy can share path-scoped reminders. Keep
+    // disk-scoped history and pending deliveries across removals.
+    if !c.enumerated {
+        db.execute("DELETE FROM issues WHERE subject=?", [&slot])?;
+        return Ok(());
+    }
+    if disk.is_some() {
+        db.execute(
+            "DELETE FROM issues WHERE subject=? AND kind='health'",
+            [&slot],
+        )?;
+    } else if let Some(previous) = db
+        .query_row(
+            "SELECT n.reading FROM slots s JOIN snapshots n ON n.id=s.last_snapshot
+         WHERE s.path=? AND s.kind=? AND EXISTS(SELECT 1 FROM issues WHERE subject=?)",
+            params![path, c.device.kind, slot],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        let last: crate::model::Reading = serde_json::from_str(&previous)?;
+        if last.state == State::Missing || last.identity.merge(&r.identity).is_none() {
+            db.execute("DELETE FROM issues WHERE subject=?", [&slot])?;
+        }
+    }
     let subject = disk
         .map(|d| format!("disk:{d}"))
         .unwrap_or_else(|| slot.clone());
@@ -136,7 +161,6 @@ pub fn record(
     }
     let problem = match r.state {
         State::Standby => return Ok(()),
-        State::Missing if !c.enumerated => return Ok(()),
         State::Read if disk.is_some() => String::new(),
         State::Read => "身份缺失或冲突，待确认".into(),
         _ => format!(
