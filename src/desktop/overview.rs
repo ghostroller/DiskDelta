@@ -8,65 +8,86 @@ use eframe::egui::*;
 fn status(ui: &mut Ui, d: &DiskView) {
     let latest = &d.latest;
     let name = d.disk.identity.model.as_deref().unwrap_or(&latest.path);
-    ui.vertical(|ui| {
-        ui.set_width((ui.available_width() * 0.31).max(142.));
-        ui.add(Label::new(heading(name, 16.)).truncate())
-            .on_hover_text(d.disk.identity.label());
-        ui.add(
-            Label::new(muted(format!(
-                "盘 {}    {}    {}",
-                d.disk.id,
-                latest.path,
-                d.disk.identity.serial.as_deref().unwrap_or("")
-            )))
-            .truncate(),
-        )
-        .on_hover_text(&latest.path);
-    });
-    ui.vertical(|ui| {
-        ui.set_width(82.);
-        let state = if d.present {
-            latest.reading.state.label()
+    let width = ui.available_width();
+    let narrow = width < 700.;
+    let time = |at: Option<i64>| {
+        let full = at.map(local).unwrap_or_else(|| "暂无".into());
+        let compact = if narrow {
+            full.get(5..16)
         } else {
-            "未发现"
+            full.get(..16)
         };
-        ui.colored_label(
-            if d.present && latest.reading.state == State::Read {
+        (compact.unwrap_or(&full).to_owned(), full)
+    };
+    let valid = time(d.valid.as_ref().map(|s| s.at));
+    let due = time(d.present.then_some(d.disk.due));
+    let state = if d.present {
+        latest.reading.state.label()
+    } else {
+        "未发现"
+    };
+    let path = format!(
+        "盘 {}    {}    {}",
+        d.disk.id,
+        latest.path,
+        d.disk.identity.serial.as_deref().unwrap_or("")
+    );
+    let columns = [
+        (
+            width * 0.32,
+            heading(name, 16.),
+            d.disk.identity.label(),
+            muted(&path),
+            path,
+        ),
+        (
+            width * 0.15,
+            RichText::new(state).color(if d.present && latest.reading.state == State::Read {
                 INK
             } else {
                 WARN
+            }),
+            state.into(),
+            if d.disk.watch {
+                RichText::new("观察期").color(WARN)
+            } else {
+                RichText::new("常规").color(ACCENT)
             },
-            state,
-        );
-        ui.colored_label(
-            if d.disk.watch { WARN } else { ACCENT },
-            if d.disk.watch { "观察期" } else { "常规" },
-        );
-    });
-    let narrow = ui.available_width() < 375.;
-    let time = |at| {
-        let text = local(at);
-        if narrow {
-            text.get(5..16).unwrap_or(&text).to_string()
-        } else {
-            text.get(..16).unwrap_or(&text).to_string()
-        }
-    };
-    for (desc, value) in [
-        ("最近有效", d.valid.as_ref().map(|s| time(s.at))),
+            d.disk.identity.label(),
+        ),
         (
-            if !latest.valid {
+            width * 0.2,
+            muted("最近有效"),
+            valid.1.clone(),
+            valid.0.into(),
+            valid.1,
+        ),
+        (
+            width * 0.2,
+            muted(if !latest.valid {
                 "下次重试"
             } else {
                 "下次到期"
-            },
-            d.present.then(|| time(d.disk.due)),
+            }),
+            due.1.clone(),
+            due.0.into(),
+            due.1,
         ),
-    ] {
+    ];
+    for (width, first, hint, second, detail) in columns {
         ui.vertical(|ui| {
-            ui.set_width(if narrow { 92. } else { 135. });
-            ui.label(muted(desc));
-            ui.label(value.unwrap_or_else(|| "暂无".into()));
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 3.;
+            for (text, tooltip) in [(first, hint), (second, detail)] {
+                ui.allocate_ui_with_layout(
+                    vec2(width, 20.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(Label::new(text).selectable(false).truncate())
+                            .on_hover_text(tooltip);
+                    },
+                );
+            }
         });
     }
 }
@@ -131,7 +152,7 @@ pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &m
                                     .max_rect(area)
                                     .layout(Layout::left_to_right(Align::Center)),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing = vec2(14., 5.);
+                                    ui.spacing_mut().item_spacing = vec2(10., 5.);
                                     status(ui, disk);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.colored_label(
@@ -239,7 +260,7 @@ pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &m
                         for (name, m) in &s.reading.metrics {
                             ui.label(metric(name)).on_hover_text(name);
                             ui.label(m.value.to_string());
-                            ui.label(muted(&m.unit));
+                            ui.label(muted(unit_name(&m.unit))).on_hover_text(&m.unit);
                             ui.end_row();
                         }
                     });
@@ -263,14 +284,7 @@ pub fn draw(ui: &mut Ui, d: &Page, f: &mut Filter, key: &mut String, metrics: &m
             )));
         });
         for line in s.reason.split(" / ").filter(|s| !s.is_empty()) {
-            if let Some((k, rest)) = line.split_once(' ')
-                && metric(k) != k
-            {
-                ui.label(format!("{}    {}", metric(k), rest))
-                    .on_hover_text(line);
-            } else {
-                ui.label(line);
-            }
+            ui.label(reason_line(line)).on_hover_text(line);
         }
         if disk.disk.watch {
             ui.colored_label(

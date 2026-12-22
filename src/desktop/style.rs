@@ -1,4 +1,4 @@
-use eframe::egui::*;
+use eframe::egui::{emath::GuiRounding, *};
 
 pub const INK: Color32 = Color32::from_rgb(25, 39, 54);
 pub const MUTED: Color32 = Color32::from_rgb(93, 110, 127);
@@ -51,7 +51,7 @@ pub fn setup(ctx: &Context) {
         let mut face = FontData::from_static(CJK.get_or_init(|| bytes));
         #[cfg(target_os = "macos")]
         {
-            face.tweak.y_offset_factor = 0.19;
+            face.tweak.y_offset_factor = 0.245;
         }
         face.index = index;
         // Load the bold face only where the collection includes it.
@@ -119,6 +119,14 @@ pub fn heading(text: impl Into<String>, size: f32) -> RichText {
 pub fn muted(text: impl Into<String>) -> RichText {
     RichText::new(text).size(13.).color(MUTED)
 }
+// Reserve the tallest control's height before positioning shorter siblings.
+pub fn toolbar(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::left_to_right(Align::Center).with_main_wrap(true),
+        contents,
+    );
+}
 pub fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     Frame::new()
         .inner_margin(20)
@@ -176,14 +184,14 @@ fn icon(p: &Painter, at: Pos2, symbol: Icon, color: Color32) {
     match symbol {
         Icon::Drive => {
             p.rect_stroke(
-                Rect::from_min_max(pt(1., 9.), pt(17., 16.)),
+                Rect::from_min_max(pt(1., 9.), pt(17., 15.5)),
                 2.,
                 s,
                 StrokeKind::Middle,
             );
-            line(&[(1., 10.), (4., 3.), (14., 3.), (17., 10.)]);
-            p.circle_filled(pt(5., 12.5), 1., color);
-            line(&[(10., 12.5), (14., 12.5)]);
+            line(&[(1., 10.), (4., 2.5), (14., 2.5), (17., 10.)]);
+            p.circle_filled(pt(5., 12.25), 1., color);
+            line(&[(10., 12.25), (14., 12.25)]);
         }
         Icon::Compare => {
             line(&[(1., 6.), (16., 6.), (12., 2.)]);
@@ -224,12 +232,19 @@ pub fn nav(ui: &mut Ui, label: &str, symbol: Icon, selected: bool) -> bool {
         p.rect_stroke(r, 8., Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
     }
     let color = if selected { ACCENT } else { MUTED };
-    icon(p, r.left_center() + vec2(14., -9.), symbol, color);
-    p.text(
-        r.left_center() + vec2(45., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(15.),
+    // Use visible glyph bounds. CJK collections have different ascenders and
+    // descenders even at the same em size, particularly on scaled displays.
+    let text = p.layout_no_wrap(label.to_owned(), FontId::proportional(15.), color);
+    let center = r.left_center().round_to_pixels(p.pixels_per_point());
+    icon(p, center + vec2(14., -9.), symbol, color);
+    let y = if text.mesh_bounds.is_positive() {
+        text.mesh_bounds.center().y
+    } else {
+        text.size().y / 2.
+    };
+    p.galley(
+        (center + vec2(45., -y)).round_to_pixels(p.pixels_per_point()),
+        text,
         color,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()

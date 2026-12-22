@@ -35,18 +35,16 @@ fn disk_picker(ui: &mut Ui, p: &Page, f: &mut Filter) {
         });
 }
 fn pager(ui: &mut Ui, p: &Page, f: &mut Filter) {
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(f.offset > 0, Button::new("上一页"))
-            .clicked()
-        {
-            f.offset = f.offset.saturating_sub(PAGE);
-        }
-        ui.label(muted(format!("第 {} 页", f.offset / PAGE + 1)));
-        if ui.add_enabled(p.more, Button::new("下一页")).clicked() {
-            f.offset += PAGE;
-        }
-    });
+    if ui
+        .add_enabled(f.offset > 0, Button::new("上一页"))
+        .clicked()
+    {
+        f.offset = f.offset.saturating_sub(PAGE);
+    }
+    ui.label(muted(format!("第 {} 页", f.offset / PAGE + 1)));
+    if ui.add_enabled(p.more, Button::new("下一页")).clicked() {
+        f.offset += PAGE;
+    }
 }
 
 fn comparison(ui: &mut Ui, c: &Comparison) {
@@ -90,7 +88,7 @@ fn comparison(ui: &mut Ui, c: &Comparison) {
                 ui.end_row();
                 for row in &c.rows {
                     ui.label(metric(&row.key)).on_hover_text(&row.key);
-                    ui.label(&row.unit);
+                    ui.label(unit_name(&row.unit)).on_hover_text(&row.unit);
                     ui.label(&row.old);
                     ui.label(&row.new);
                     ui.label(heading(&row.delta, 14.));
@@ -103,7 +101,7 @@ fn comparison(ui: &mut Ui, c: &Comparison) {
 fn snapshot(ui: &mut Ui, s: &Snapshot, f: &mut Filter) {
     let unconfirmed = s.disk.is_none();
     ui.push_id(s.id, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        toolbar(ui, 32., |ui| {
             ui.label(heading(format!("#{}    {}", s.id, local(s.at)), 15.));
             ui.colored_label(if s.valid { INK } else { WARN }, s.reading.state.label());
             if !unconfirmed {
@@ -135,14 +133,21 @@ fn snapshot(ui: &mut Ui, s: &Snapshot, f: &mut Filter) {
             ui.label(&s.reading.detail);
         }
         if !s.reason.is_empty() {
-            ui.label(&s.reason);
+            ui.label(
+                s.reason
+                    .split(" / ")
+                    .map(reason_line)
+                    .collect::<Vec<_>>()
+                    .join("。"),
+            )
+            .on_hover_text(&s.reason);
         }
     });
 }
 
 pub fn history(ui: &mut Ui, p: &Page, f: &mut Filter) {
     card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        toolbar(ui, 32., |ui| {
             disk_picker(ui, p, f);
             if p.selected.is_some() {
                 for (i, name) in ["全部", "仅变化", "仅异常"].into_iter().enumerate() {
@@ -179,7 +184,7 @@ pub fn history(ui: &mut Ui, p: &Page, f: &mut Filter) {
     });
     ui.add_space(6.);
     card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        toolbar(ui, 32., |ui| {
             ui.label(heading("采集历史", 18.));
             pager(ui, p, f);
         });
@@ -195,7 +200,7 @@ pub fn history(ui: &mut Ui, p: &Page, f: &mut Filter) {
 
 pub fn events(ui: &mut Ui, p: &Page, f: &mut Filter) {
     card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        toolbar(ui, 32., |ui| {
             for (i, name) in ["系统事件", "日志缺口", "扫描异常"].into_iter().enumerate()
             {
                 if ui.selectable_value(&mut f.event_view, i, name).changed() {
@@ -206,7 +211,7 @@ pub fn events(ui: &mut Ui, p: &Page, f: &mut Filter) {
                 disk_picker(ui, p, f);
             }
         });
-        pager(ui, p, f);
+        toolbar(ui, 32., |ui| pager(ui, p, f));
         if p.events.is_empty() && p.runs.is_empty() {
             ui.label(muted("没有匹配的记录。"));
         }

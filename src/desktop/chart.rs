@@ -1,4 +1,7 @@
-use super::{data::metric, style::*};
+use super::{
+    data::{metric, unit_name},
+    style::*,
+};
 use diskdelta::{
     model::local,
     query::{self, Snapshot},
@@ -48,11 +51,12 @@ pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
     };
     let low = values().min().unwrap();
     let high = values().max().unwrap();
-    ui.horizontal_wrapped(|ui| {
+    let mut next = key.clone();
+    toolbar(ui, 34., |ui| {
         ui.label(heading(latest.value.unwrap().to_string(), 25.));
         ui.label(muted(format!(
             "{}    最近有效于 {}",
-            unit,
+            unit_name(unit),
             local(latest.at)
         )));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -62,12 +66,17 @@ pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
                 .truncate()
                 .show_ui(ui, |ui| {
                     for k in keys {
-                        ui.selectable_value(key, k.to_string(), metric(k))
+                        ui.selectable_value(&mut next, k.to_string(), metric(k))
                             .on_hover_text(k);
                     }
                 });
         });
     });
+    if next != *key {
+        *key = next;
+        ui.ctx().request_repaint();
+        return;
+    }
     if values().count() < 2 {
         ui.add_space(15.);
         ui.label(muted(
@@ -170,7 +179,7 @@ pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
                 local(p.at),
                 metric(key),
                 p.value.unwrap(),
-                unit,
+                unit_name(unit),
                 p.break_reason.unwrap_or("")
             ));
         }

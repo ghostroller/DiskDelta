@@ -206,10 +206,21 @@ impl Actions {
         card(ui, |ui| {
             ui.label(heading("系统计划", 18.));
             ui.label(muted("定时检查由操作系统运行，关闭窗口后仍然生效。"));
-            ui.label(format!("数据目录    {}", source.dir.display()));
-            if let Ok(exe) = paired_cli() {
-                ui.label(format!("配套 CLI    {}", exe.display()));
-            }
+            Grid::new("locations")
+                .num_columns(2)
+                .min_col_width(60.)
+                .max_col_width((ui.available_width() - 90.).max(100.))
+                .spacing([20., 6.])
+                .show(ui, |ui| {
+                    ui.label(muted("数据目录"));
+                    ui.label(source.dir.display().to_string());
+                    ui.end_row();
+                    if let Ok(exe) = paired_cli() {
+                        ui.label(muted("配套 CLI"));
+                        ui.label(exe.display().to_string());
+                        ui.end_row();
+                    }
+                });
             if source.offline {
                 ui.label(muted(
                     "离线回放只供查看。已停用实际检查、任务管理和通知操作。",
@@ -240,7 +251,9 @@ impl Actions {
                 Ok(cfg) => {
                     Grid::new("config")
                         .num_columns(2)
-                        .spacing([28., 12.])
+                        .min_col_width(60.)
+                        .max_col_width((ui.available_width() - 90.).max(100.))
+                        .spacing([20., 12.])
                         .show(ui, |ui| {
                             for (label, value) in [
                                 ("常规检查", format!("每 {} 分钟", cfg.normal_minutes)),
@@ -376,6 +389,35 @@ mod tests {
             .unwrap();
             assert_eq!(reply.outcome, Outcome::Failed);
             assert_eq!(reply.lines, [task.command(), "status"]);
+        }
+    }
+    #[test]
+    fn escape_cancels_both_schedule_changes_without_a_command() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let source = Source {
+            dir: "目录 1".into(),
+            offline: false,
+        };
+        for task in [Task::Install, Task::Uninstall] {
+            let mut actions = Actions {
+                confirm: Some(task),
+                ..Default::default()
+            };
+            let _ = ctx.run(Default::default(), |ctx| actions.confirmation(ctx, &source));
+            assert_eq!(actions.confirm, Some(task));
+            let input = RawInput {
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| actions.confirmation(ctx, &source));
+            assert!(actions.confirm.is_none() && !actions.busy() && actions.result.is_none());
         }
     }
     #[test]

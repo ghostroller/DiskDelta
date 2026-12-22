@@ -105,14 +105,14 @@ impl Desktop {
             .frame(
                 Frame::new()
                     .fill(WHITE)
-                    .inner_margin(Margin::symmetric(15, 26)),
+                    .inner_margin(Margin::symmetric(15, if compact { 18 } else { 29 })),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                toolbar(ui, 36., |ui| {
                     ui.add_space(12.);
                     ui.label(heading("DiskDelta", 23.));
                 });
-                ui.add_space(30.);
+                ui.add_space(20.);
                 for (tab, name, symbol) in MENU {
                     if nav(ui, name, symbol, self.filter.tab == tab) {
                         let disk = if tab == Tab::History {
@@ -184,7 +184,10 @@ impl Desktop {
     fn body(&mut self, ui: &mut Ui) {
         let tab = self.filter.tab;
         let title = MENU.iter().find(|e| e.0 == tab).unwrap().1;
-        ui.horizontal(|ui| {
+        if !ui.fonts_mut(|fonts| fonts.has_glyph(&FontId::proportional(14.), '盘')) {
+            ui.colored_label(WARN, "Chinese font missing. Install Noto Sans CJK (Linux) or Chinese system fonts and restart DiskDelta.");
+        }
+        toolbar(ui, 36., |ui| {
             ui.label(heading(title, 25.));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.source.offline && tab == Tab::Overview {
@@ -205,23 +208,35 @@ impl Desktop {
             && let Some(run) = &page.home.last
         {
             ui.horizontal_wrapped(|ui| {
+                let outcome = if !run.problem.is_empty() {
+                    "扫描异常"
+                } else if !run.log_gap.is_empty() {
+                    "日志有缺口"
+                } else if page.home.slots.iter().any(|s| {
+                    s.snapshot.run == run.id
+                        && (!s.snapshot.valid
+                            || s.snapshot.disk.is_none()
+                            || s.snapshot.reading.state != diskdelta::model::State::Read)
+                }) {
+                    "采集不完整"
+                } else {
+                    "已完成"
+                };
                 ui.label(muted(format!(
-                    "最近{}检查   {}    运行 #{}",
+                    "最近{}检查   {}    运行 #{}    {outcome}",
                     trigger(&run.trigger),
                     local(run.at),
                     run.id
                 )));
-                if page.home.pending > 0 {
-                    ui.label(muted(format!(
-                        "{}通知 {} 条",
-                        if self.source.offline {
-                            "模拟"
-                        } else {
-                            "待发"
-                        },
-                        page.home.pending
-                    )));
-                }
+                ui.label(muted(format!(
+                    "{}通知 {} 条",
+                    if self.source.offline {
+                        "模拟"
+                    } else {
+                        "待发"
+                    },
+                    page.home.pending
+                )));
             });
         }
         ui.add_space(10.);

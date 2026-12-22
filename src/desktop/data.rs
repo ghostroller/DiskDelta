@@ -169,3 +169,33 @@ pub fn metric(key: &str) -> &str {
         _ => key,
     }
 }
+
+pub fn unit_name(unit: &str) -> &str {
+    match unit {
+        "count" => "次",
+        "sectors" => "扇区",
+        "h" => "小时",
+        "bool" => "布尔值",
+        "bits" => "位掩码",
+        _ => unit,
+    }
+}
+
+pub fn reason_line(line: &str) -> String {
+    if let Some((k, rest)) = line.split_once(' ')
+        && metric(k) != k
+    {
+        let text = rest
+            .replace(" count ", " 次 ")
+            .replace(" sectors ", " 扇区 ");
+        if k == "health_passed" {
+            text.split_once(" bool ")
+                .map(|(_, desc)| desc.to_owned())
+                .unwrap_or(text)
+        } else {
+            format!("{}    {}", metric(k), text.replace(" bits ", "  "))
+        }
+    } else {
+        line.to_owned()
+    }
+}

@@ -156,3 +156,47 @@ fn unconfirmed_only_drive_keeps_health_evidence_on_both_views() {
         assert!(!text.contains("设为起点"));
     }
 }
+
+#[test]
+fn navigation_icons_and_visible_text_share_a_center_on_scaled_displays() {
+    let ctx = Context::default();
+    setup(&ctx);
+    for scale in [1., 1.25, 1.5, 2.] {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(158., 400.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                for (_, label, icon) in MENU {
+                    nav(ui, label, icon, false);
+                }
+            });
+        });
+        let mut icons = Rect::NOTHING;
+        let mut count = 0;
+        for shape in out.shapes {
+            match shape.shape {
+                Shape::Text(t) => {
+                    let center = t.pos.y + t.galley.mesh_bounds.center().y;
+                    assert!(icons.is_positive());
+                    assert!(
+                        (center - icons.center().y).abs() * scale <= 1.,
+                        "{} at {scale}",
+                        t.galley.text()
+                    );
+                    icons = Rect::NOTHING;
+                    count += 1;
+                }
+                Shape::Rect(r) if r.rect.width() > 30. => {}
+                s => icons |= s.visual_bounding_rect(),
+            }
+        }
+        assert_eq!(count, MENU.len());
+    }
+}
