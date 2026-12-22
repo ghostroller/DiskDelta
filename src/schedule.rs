@@ -43,17 +43,17 @@ fn path_text(path: &Path) -> Result<&str> {
 
 // Never replace or delete an unrelated file that happens to have the same name.
 fn managed(path: &Path) -> Result<Option<String>> {
+    ensure!(!path.is_symlink(), "拒绝修改符号链接 {}", path.display());
     if !path.try_exists()? {
-        ensure!(!path.is_symlink(), "拒绝写入符号链接 {}", path.display());
         return Ok(None);
     }
+    ensure!(path.is_file(), "{} 不是常规文件", path.display());
     let data = fs::read_to_string(path)?;
     ensure!(
-        !path.is_symlink()
-            && data.lines().next().is_some_and(|line| matches!(
-                line,
-                "# Managed by DiskDelta" | "<!-- Managed by DiskDelta -->"
-            )),
+        matches!(
+            data.lines().next(),
+            Some("# Managed by DiskDelta" | "<!-- Managed by DiskDelta -->")
+        ),
         "已有其他文件占用 {}，未改动该文件",
         path.display()
     );
@@ -70,7 +70,7 @@ impl Scheduler<'_> {
     fn exec(&self, cmd: &mut Command) -> Result<String> {
         let out = (self.run)(cmd)?;
         ensure!(!out.timeout, "{:?} 超时", cmd.get_program());
-        // launchctl returns ESRCH (113 in the launchd namespace) for an absent job.
+        // launchctl print returns 113 for an absent job.
         if out.exit == 113
             && cmd.get_program() == "/bin/launchctl"
             && cmd.get_args().next().is_some_and(|arg| arg == "print")
@@ -90,13 +90,13 @@ impl Scheduler<'_> {
 
     fn systemd(&self, action: Action, root: &Path) -> Result<()> {
         let ctl = |args: &[&str]| self.exec(Command::new("systemctl").args(args));
+        // The ':' command prefix disables $ expansion. Escape unit specifiers separately.
         let quote = |s: &str| {
             format!(
                 "\"{}\"",
                 s.replace('\\', "\\\\")
                     .replace('"', "\\\"")
                     .replace('%', "%%")
-                    .replace('$', "$$")
             )
         };
         for (kind, when) in [
@@ -113,7 +113,7 @@ impl Scheduler<'_> {
                     fs::write(
                         &service,
                         format!(
-                            "# Managed by DiskDelta\n[Service]\nType=oneshot\nExecStart={} --data-dir {} check --trigger {kind}\n",
+                            "# Managed by DiskDelta\n[Service]\nType=oneshot\nExecStart=:{} --data-dir {} check --trigger {kind}\n",
                             quote(self.exe),
                             quote(self.dir)
                         ),
@@ -138,6 +138,9 @@ impl Scheduler<'_> {
                     if installed || has_service {
                         ctl(&["daemon-reload"])?;
                     }
+                }
+                Action::Status if !installed || !has_service => {
+                    println!("{unit} 定时器配置={installed} 服务配置={has_service}");
                 }
                 Action::Status => {
                     let state = ctl(&[
@@ -197,10 +200,10 @@ impl Scheduler<'_> {
                     );
                     if old.as_ref() != Some(&data) {
                         ensure!(!loaded || old.is_some(), "已有同名任务 {label}");
-                        fs::write(&file, data)?;
                         if loaded {
                             ctl(&["bootout", &target])?;
                         }
+                        fs::write(&file, data)?;
                     } else if loaded {
                         continue;
                     }
@@ -244,7 +247,7 @@ Register-ScheduledTask -TaskName $name -TaskPath '\' -Description $owner -Action
 $ErrorActionPreference = 'Stop'
 $owner = 'Managed by DiskDelta'
 $name = $env:DD_NAME
-$task = Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $name
+$task = Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\' -and $_.TaskName -eq $name }}
 if ($task -and $task.Description -ne $owner) {{ throw 'Task name in use' }}
 {body}
 "#
@@ -420,7 +423,7 @@ mod tests {
                 assert!(read("diskdelta-boot.timer")?.contains("OnBootSec=2min"));
                 assert!(read("diskdelta-timer.timer")?.contains("00,30:00\nPersistent=true"));
                 assert!(read("diskdelta-boot.service")?.contains(
-                    r#""/Disk & Delta" --data-dir "/data <&> %%u $$HOME" check --trigger boot"#
+                    r#"ExecStart=:"/Disk & Delta" --data-dir "/data <&> %%u $HOME" check --trigger boot"#
                 ));
             }
             manage(Action::Uninstall)?;
