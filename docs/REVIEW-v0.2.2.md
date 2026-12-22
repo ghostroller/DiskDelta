@@ -2,7 +2,7 @@
 
 2026-12-23，在 `e39b06a` 上核对[需求](../DiskDelta-Requirements.md)和[开发计划](PLAN.md)。S01–S11 是可复现的功能缺口，S12、S13 涉及策略选择，S14 是实测优化机会。修复顺序和验收条件见计划。本文记录修复前的结果。
 
-macOS Apple Silicon 上重跑 `cargo fmt --check`、`cargo test --locked --offline` 和加 `--features gui` 的测试，分别 151、175 项通过，无忽略。含 GUI 的数字已包含共享测试。没有访问真实 SMART、系统日志、通知服务、用户数据库或启动任务。[实机待验](VALIDATION.md#实机待验)沿用原清单。
+macOS Apple Silicon 上重跑 `cargo fmt --check`、`cargo test --locked --offline` 和加 `--features gui` 的测试，分别 151、175 项通过，无忽略。含 GUI 的数字已包含共享测试。没有访问真实 SMART、系统日志、通知服务、用户数据库或启动任务。[实机待验](VALIDATION-v0.2.2.md#实机待验)沿用原清单。
 
 ## 复现约定
 
