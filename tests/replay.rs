@@ -165,6 +165,139 @@ fn rates_failure_preserves_valid_baseline_and_reset_breaks_segment() {
 }
 
 #[test]
+fn a_failed_read_interrupts_rates_without_losing_the_counter_baseline() {
+    let l = Lab::new();
+    let both = |n| vec![drive("a", "A", n), drive("b", "B", n)];
+    l.check(0, both(0));
+    l.check(21600, both(3));
+    let mut next = both(4);
+    next[0]["timeout"] = json!(true);
+    l.check(23000, next);
+    l.check(25200, both(5));
+    let note = l.query::<String>("SELECT reason FROM snapshots WHERE disk=1 AND run=4");
+    for expected in ["3 → 5", "+2", "计数上升", "采集无效"] {
+        assert!(note.contains(expected), "{note}");
+    }
+    assert!(!note.contains("次/小时") && !note.contains("增长加快"));
+    let diff = l.run(&["diff", "--disk", "1"]);
+    assert!(diff.contains("采集无效") && diff.contains("+2") && diff.contains("计数上升"));
+    l.check(27000, both(7));
+    let a = l.query::<String>("SELECT reason FROM snapshots WHERE disk=1 AND run=5");
+    let b = l.query::<String>("SELECT reason FROM snapshots WHERE disk=2 AND run=5");
+    assert!(a.contains("4 次/小时") && !a.contains("增长加快"), "{a}");
+    assert!(b.contains("增长加快"), "{b}");
+    l.check(27900, both(9));
+    let a = l.query::<String>("SELECT reason FROM snapshots WHERE disk=1 AND run=6");
+    assert!(
+        a.contains("增长加快") && a.contains("4 次/小时") && a.contains("8 次/小时"),
+        "{a}"
+    );
+}
+
+#[test]
+fn smart_exit_failure_overrides_contradictory_health_without_losing_raw_evidence() {
+    for json_status in [false, true] {
+        let l = Lab::new();
+        let mut d = drive("a", "A", 0);
+        l.check(0, vec![d.clone()]);
+        if json_status {
+            d["raw"]["smartctl"] = json!({"exit_status":8});
+        } else {
+            d["exit"] = json!(8);
+        }
+        let out = l.check(60, vec![d.clone()]);
+        assert!(out.contains("证据冲突") && out.contains("失败"), "{out}");
+        let raw: Value = serde_json::from_str(&l.run(&["raw", "2"])).unwrap();
+        assert_eq!(raw["smart_status"]["passed"], true);
+        for flag in ["--abnormal-only", "--changed-only"] {
+            let diff = l.run(&["diff", "--disk", "1", flag]);
+            assert!(
+                diff.contains("证据冲突")
+                    && diff.contains("健康检查失败")
+                    && !diff.contains("健康检查通过"),
+                "{diff}"
+            );
+        }
+        for at in [120, 180, 240] {
+            l.check(at, vec![d.clone()]);
+        }
+        assert_eq!(l.query::<i64>("SELECT stable FROM disks"), 0);
+        assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 1);
+        d["raw"]["smart_status"] = Value::Null;
+        l.check(300, vec![d]);
+        let reason = l.query::<String>("SELECT reason FROM snapshots ORDER BY id DESC LIMIT 1");
+        assert!(
+            reason.contains("失败")
+                && !reason.contains("证据冲突")
+                && !reason.contains("健康检查通过")
+        );
+        let good = drive("a", "A", 0);
+        l.check(360, vec![good]);
+        let reason = l.query::<String>("SELECT reason FROM snapshots ORDER BY id DESC LIMIT 1");
+        assert!(reason.contains("健康检查通过") && !reason.contains("证据冲突"));
+    }
+}
+
+#[test]
+fn access_issues_follow_the_confirmed_disk_across_swaps_and_moves() {
+    let l = Lab::new();
+    let partial = |path, serial| {
+        let mut d = drive(path, serial, 0);
+        d["exit"] = json!(4);
+        d
+    };
+    assert!(l.check(0, vec![partial("a", "A")]).contains("D / A"));
+    assert!(l.check(60, vec![partial("a", "B")]).contains("D / B"));
+    assert!(l.check(120, vec![partial("a", "B")]).is_empty());
+    assert!(l.check(180, vec![partial("b", "B")]).is_empty());
+    assert!(l.check(240, vec![drive("b", "B", 0)]).is_empty());
+    assert!(l.check(300, vec![partial("b", "B")]).contains("部分可读"));
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 3);
+}
+
+#[test]
+fn each_warning_has_its_own_evidence_clearance_and_reminder_time() {
+    let l = Lab::new();
+    let read = |at, mask: Option<u8>, temp, limit: Option<i64>| {
+        let mut d = drive("a", "A", 0);
+        d["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(mask);
+        d["raw"]["temperature"] = json!({"current":temp,"op_limit_max":limit});
+        l.check(at, vec![d])
+    };
+    let first = read(0, Some(8), 65, Some(60));
+    assert!(
+        first.contains("介质只读") && first.contains("上限 60"),
+        "{first}"
+    );
+    assert!(read(60, Some(8), 65, None).is_empty());
+    assert!(read(120, Some(8), 65, Some(60)).is_empty());
+    assert!(read(180, None, 65, Some(60)).is_empty());
+    let extra = read(240, Some(12), 65, Some(60));
+    assert!(
+        extra.contains("可靠性下降") && !extra.contains("介质只读") && !extra.contains("上限"),
+        "{extra}"
+    );
+    assert!(read(300, Some(8), 65, Some(60)).is_empty());
+    let worse = read(360, Some(8), 70, Some(60));
+    assert!(
+        worse.contains("65 → 70") && !worse.contains("介质只读"),
+        "{worse}"
+    );
+    assert!(read(420, Some(8), 40, Some(60)).is_empty());
+    let back = read(480, Some(12), 70, Some(60));
+    assert!(
+        back.contains("可靠性下降") && back.contains("上限") && !back.contains("介质只读"),
+        "{back}"
+    );
+    let due = read(86400, Some(12), 70, Some(60));
+    assert!(
+        due.contains("介质只读") && !due.contains("可靠性下降") && !due.contains("上限"),
+        "{due}"
+    );
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 5);
+}
+
+#[test]
 fn persistent_warning_reminders_and_new_evidence() {
     let l = Lab::new();
     let mut n = drive("n", "N", 0);
@@ -582,7 +715,7 @@ fn clock_correction_does_not_reissue_the_same_warning_or_hide_a_changed_one() {
     assert!(l.check(80000, vec![n]).contains("介质只读"));
     assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 3);
     assert_eq!(
-        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v4'"),
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v5'"),
         4
     );
 }
@@ -662,10 +795,7 @@ fn sequential_wwn_conflict_survives_restarts_and_path_changes() {
     );
 }
 
-#[test]
-fn upgrade_recovers_v7_cross_run_conflicts_without_rewriting_history() {
-    let l = Lab::new();
-    let db = l.db();
+fn init_v7(db: &Connection) {
     for sql in [
         include_str!("../src/001.sql"),
         include_str!("../src/002.sql"),
@@ -677,6 +807,13 @@ fn upgrade_recovers_v7_cross_run_conflicts_without_rewriting_history() {
     ] {
         db.execute_batch(sql).unwrap();
     }
+}
+
+#[test]
+fn upgrade_recovers_v7_cross_run_conflicts_without_rewriting_history() {
+    let l = Lab::new();
+    let db = l.db();
+    init_v7(&db);
     for (run, disk, wwn) in [(1, Some(1), 10), (2, None, 11)] {
         let raw = with_wwn("a", wwn, 0)["raw"].to_string();
         let reading = diskdelta::smart::parse(&raw, "", 0);
@@ -716,6 +853,59 @@ fn upgrade_recovers_v7_cross_run_conflicts_without_rewriting_history() {
         l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v4' AND reason='original'"),
         2
     );
+}
+
+#[test]
+fn upgrade_splits_old_cooldowns_without_lending_them_to_a_replacement() {
+    let l = Lab::new();
+    let db = l.db();
+    init_v7(&db);
+    let partial = |serial, mask| {
+        let mut d = drive("a", serial, 0);
+        d["exit"] = json!(4);
+        d["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(mask);
+        d
+    };
+    let raw = partial("A", 8)["raw"].to_string();
+    let mut r = diskdelta::smart::parse(&raw, "", 4);
+    r.warning_causes.clear();
+    db.execute(
+        "INSERT INTO disks(identity,due) VALUES(?,0)",
+        [serde_json::to_string(&r.identity).unwrap()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO runs(at,trigger,scan,problem) VALUES(10,'manual','','');
+        UPDATE disks SET watch=1,watch_smart=1;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshots(run,disk,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
+        VALUES(1,1,10,'a','nvme',?,'',4,?,1,'v4','original')",
+        rusqlite::params![raw, serde_json::to_string(&r).unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO issues VALUES('disk:1','health',?,10),('path:a:nvme','access',?,10)",
+        rusqlite::params![r.warnings[0], format!("{} {} ", r.state.label(), r.detail)],
+    )
+    .unwrap();
+    db.execute_batch("INSERT INTO notifications(at,disk,snapshot,body) VALUES(10,1,1,'health'),(10,1,1,'partial');").unwrap();
+    drop(db);
+    assert!(l.check(60, vec![partial("A", 8)]).is_empty());
+    let changed = l.check(120, vec![partial("A", 12)]);
+    assert!(
+        changed.contains("可靠性下降")
+            && !changed.contains("介质只读")
+            && !changed.contains("部分可读"),
+        "{changed}"
+    );
+    let replacement = l.check(180, vec![partial("B", 8)]);
+    assert!(
+        replacement.contains("介质只读") && replacement.contains("部分可读"),
+        "{replacement}"
+    );
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 5);
 }
 
 #[test]

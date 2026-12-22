@@ -37,6 +37,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     if version < 8 {
         tx.execute_batch(include_str!("008.sql"))?;
         restore_conflicts(&tx)?;
+        crate::alerts::restore_cooldowns(&tx)?;
     }
     tx.commit()?;
     Ok(db)
@@ -286,7 +287,10 @@ pub fn status(db: &Connection) -> Result<()> {
 pub fn samples(db: &Connection, id: Option<i64>) -> Result<Vec<crate::analysis::Sample>> {
     let Some(id) = id else { return Ok(vec![]) };
     let mut stmt = db.prepare(
-        "SELECT at,reading FROM snapshots WHERE disk=? AND valid ORDER BY id DESC LIMIT 2",
+        "SELECT s.at,s.reading,coalesce((
+            SELECT NOT n.valid FROM snapshots n WHERE n.disk=s.disk AND n.id>s.id
+            ORDER BY n.id LIMIT 1),0)
+         FROM snapshots s WHERE s.disk=? AND s.valid ORDER BY s.id DESC LIMIT 2",
     )?;
     let mut rows = stmt.query([id])?;
     let mut out = vec![];
@@ -295,6 +299,7 @@ pub fn samples(db: &Connection, id: Option<i64>) -> Result<Vec<crate::analysis::
         out.push(crate::analysis::Sample {
             at: r.get(0)?,
             metrics: reading.metrics,
+            interrupted: r.get(2)?,
         });
     }
     Ok(out)

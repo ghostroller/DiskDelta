@@ -99,6 +99,14 @@ pub struct Metric {
 
 pub type Metrics = BTreeMap<String, Metric>;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WarningCause {
+    VendorHealth,
+    Ata(String),
+    AtaPrefailure,
+    Nvme(u8),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Reading {
     pub identity: Identity,
@@ -106,6 +114,9 @@ pub struct Reading {
     pub detail: String,
     pub metrics: Metrics,
     pub warnings: Vec<String>,
+    /// Older snapshots contain the SMART messages without their cause keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warning_causes: Vec<WarningCause>,
 }
 
 impl Reading {

@@ -362,10 +362,16 @@ fn ata_failed_attribute_includes_normalized_values_and_threshold() {
     let attr = &mut first["raw"]["ata_smart_attributes"]["table"][0];
     attr["value"] = json!(19);
     attr["when_failed"] = json!("now");
-    let warning = lab.read(60, first, "manual");
+    let warning = lab.read(60, first.clone(), "manual");
     for expected in ["ATA #167", "50 → 19", "归一化", "阈值 20", "备份"] {
         assert!(warning.contains(expected), "{expected}: {warning}");
     }
+    let mut incomplete = first.clone();
+    incomplete["raw"]["ata_smart_attributes"]["table"][0]["value"] = Value::Null;
+    assert!(lab.read(120, incomplete, "manual").is_empty());
+    assert!(lab.read(180, first.clone(), "manual").is_empty());
+    first["raw"]["ata_smart_attributes"]["table"][0]["value"] = json!(15);
+    assert!(lab.read(240, first, "manual").contains("19 → 15"));
 }
 
 #[test]

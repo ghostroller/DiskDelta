@@ -1,20 +1,28 @@
 //! Pure comparisons. The caller supplies prior valid samples, newest first.
 use crate::model::{Metric, Metrics, Reading, State};
+use std::collections::BTreeMap;
 
-pub const RULE_VERSION: &str = "v4";
+pub const RULE_VERSION: &str = "v5";
 
 pub struct Sample {
     pub at: i64,
     pub metrics: Metrics,
+    /// An invalid same-disk observation follows this valid baseline.
+    pub interrupted: bool,
+}
+
+#[derive(Debug)]
+pub struct Warning {
+    /// Only current evidence belongs in the cooldown signature.
+    pub signature: String,
+    /// The message may additionally include earlier readings and differences.
+    pub detail: String,
 }
 
 #[derive(Default, Debug)]
 pub struct Report {
     pub notes: Vec<String>,
-    /// Current evidence for reminder deduplication. No historical delta here.
-    pub warnings: Vec<String>,
-    /// User-visible evidence, including any comparable previous readings.
-    pub warning_details: Vec<String>,
+    pub warnings: BTreeMap<String, Warning>,
     pub growth: Vec<String>,
     pub interrupted: bool,
     pub media_growth: bool,
@@ -22,6 +30,22 @@ pub struct Report {
     pub new_io: bool,
     pub log_gap: bool,
     pub transition: Option<String>,
+}
+
+/// A previous alarm is clearable only when the evidence for that specific
+/// condition is present again. An unrelated missing field is immaterial.
+pub(crate) fn resolved(key: &str, r: &Reading) -> bool {
+    let m = &r.metrics;
+    match key {
+        "temperature_limit" | "temperature_min" => {
+            m.contains_key("temperature") && m.contains_key(key)
+        }
+        "available_spare" => m.contains_key("available_spare") && m.contains_key("spare_threshold"),
+        "percentage_used_threshold" => m.contains_key("percentage_used") && m.contains_key(key),
+        k if k.starts_with("critical_warning_") => m.contains_key("critical_warning"),
+        k if k.starts_with("ata_failure_") => m.get(k).is_some_and(|v| v.value == 0),
+        _ => m.contains_key(key),
+    }
 }
 
 fn cumulative(key: &str) -> bool {
@@ -47,6 +71,16 @@ pub(crate) fn counter(key: &str) -> bool {
 
 fn link(key: &str) -> bool {
     matches!(key, "crc_errors" | "command_timeout")
+}
+
+pub(crate) fn interrupted_growth(key: &str) -> Option<&'static str> {
+    if link(key) {
+        Some("区间内采集无效，链路异常计数上升，无法确定期间增量，请检查线缆或控制器")
+    } else if cumulative(key) {
+        Some("区间内采集无效，介质错误计数上升，无法确定期间增量，仍需关注")
+    } else {
+        None
+    }
 }
 
 fn threshold(metrics: &Metrics, key: &str, unit: &str) -> Option<i128> {
@@ -161,8 +195,18 @@ fn rate((delta, seconds): (i128, i64)) -> String {
 
 pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
     let mut out = Report {
-        warnings: r.warnings.clone(),
-        warning_details: r.warnings.clone(),
+        warnings: crate::smart::warning_causes(r)
+            .into_iter()
+            .map(|(key, detail)| {
+                (
+                    key,
+                    Warning {
+                        signature: "active".into(),
+                        detail,
+                    },
+                )
+            })
+            .collect(),
         ..Default::default()
     };
     if !r.valid() {
@@ -214,8 +258,16 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                 {
                     let before = previous
                         .get(1)
+                        .filter(|first| !first.interrupted)
                         .and_then(|first| interval(first, p.at, &p.metrics[key], key));
-                    if let Some(first) = before.filter(|x| x.0 > 0) {
+                    if p.interrupted
+                        && let Some(note) = interrupted_growth(key)
+                    {
+                        detail = format!(
+                            "{key} {} → {v} {}，首尾差值 +{}，{note}",
+                            p.metrics[key].value, m.unit, current.0
+                        );
+                    } else if let Some(first) = before.filter(|x| x.0 > 0) {
                         detail.push_str(&format!("，前段 {}，本段 {}", rate(first), rate(current)));
                         if faster(current, first) {
                             detail.push_str("，增长加快");
@@ -240,19 +292,30 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
             | "percentage_used"
             | "available_spare" => {
                 if bad {
-                    out.warning_details.push(detail.clone());
                     if matches!(key.as_str(), "pending" | "offline_uncorrectable")
                         && old.is_some_and(|o| o.value < v)
                     {
                         out.media_growth |= !link(key);
                         out.growth.push(detail.clone());
                     }
-                    // Keep the persistent signature independent of its first delta.
-                    out.warnings.push(format!(
-                        "{key} {v} {} {}",
-                        m.unit,
-                        explain(key, None, &r.metrics).0
-                    ));
+                    let cause = match key.as_str() {
+                        "temperature"
+                            if threshold(&r.metrics, "temperature_min", &m.unit)
+                                .is_some_and(|limit| v <= limit) =>
+                        {
+                            "temperature_min"
+                        }
+                        "temperature" => "temperature_limit",
+                        "percentage_used" if v < 100 => "percentage_used_threshold",
+                        _ => key.as_str(),
+                    };
+                    out.warnings.insert(
+                        cause.into(),
+                        Warning {
+                            signature: format!("{v} {}", m.unit),
+                            detail: detail.clone(),
+                        },
+                    );
                 }
                 if bad || old.is_some_and(|o| o.value != v) {
                     out.notes.push(detail);
@@ -260,24 +323,25 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
             }
             "health_passed" | "critical_warning" => {
                 if bad {
-                    out.warning_details.push(detail.clone());
+                    for (cause, warning) in &mut out.warnings {
+                        if cause.starts_with(key) {
+                            warning.detail.push_str(&format!("，{detail}"));
+                        }
+                    }
                 }
                 out.notes.push(detail);
             }
             k if k.starts_with("ata_normalized_") => {
                 let suffix = &k["ata_normalized_".len()..];
-                if r.metrics
-                    .get(&format!("ata_failure_{suffix}"))
-                    .is_some_and(|v| v.value == 1)
-                {
+                if let Some(warning) = out.warnings.get_mut(&format!("ata_failure_{suffix}")) {
                     let label = suffix.replacen('_', " ", 1);
                     let detail = if let Some(old) = old {
                         format!("ATA #{label} {} → {v} {}", old.value, m.unit)
                     } else {
                         format!("ATA #{label} {v} {}", m.unit)
                     };
-                    out.warnings.push(format!("{key} {v} {}", m.unit));
-                    out.warning_details.push(detail.clone());
+                    warning.signature = v.to_string();
+                    warning.detail.push_str(&format!("，{detail}"));
                     out.notes.push(detail);
                 }
             }
@@ -296,6 +360,7 @@ mod tests {
     fn sample(at: i64, v: i128, unit: &str) -> Sample {
         Sample {
             at,
+            interrupted: false,
             metrics: Metrics::from([(
                 "media_errors".into(),
                 Metric {
@@ -316,6 +381,29 @@ mod tests {
             prev,
         )
     }
+    #[test]
+    fn legacy_exit_warnings_survive_without_health_or_attribute_metrics() {
+        for code in [8, 16, 24] {
+            let mut r = crate::smart::parse("{}", "", code);
+            let typed: Reading = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+            assert_eq!(analyze(0, &typed, &[]).warnings.len(), r.warnings.len());
+            r.warning_causes.clear();
+            r.metrics.clear();
+            let legacy: Reading =
+                serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+            let report = analyze(0, &legacy, &[]);
+            assert!(!report.warnings.is_empty());
+            for text in &r.warnings {
+                assert!(
+                    report
+                        .warnings
+                        .values()
+                        .any(|warning| &warning.detail == text)
+                );
+            }
+        }
+    }
+
     #[test]
     fn two_intervals_with_real_durations() {
         let r = evaluate(
@@ -356,6 +444,7 @@ mod tests {
             sample(20, 0, "count"),
             Sample {
                 at: 1,
+                interrupted: false,
                 metrics: Metrics::new(),
             },
         ] {

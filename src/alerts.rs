@@ -3,10 +3,89 @@ use crate::{
     analysis::Report,
     collect::Capture,
     config::Config,
-    model::{State, local},
+    model::{Identity, Reading, State, local},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+
+fn signature(r: &Reading, disk: Option<i64>, text: &str) -> Result<String> {
+    if text.is_empty() || disk.is_some() {
+        Ok(text.into())
+    } else {
+        Ok(serde_json::to_string(&(&r.identity, text))?)
+    }
+}
+
+/// Split v7 cooldowns only when one notification snapshot proves the subject.
+/// In particular, a path's current occupant cannot inherit an old access issue.
+pub(crate) fn restore_cooldowns(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT i.subject,i.kind,i.signature,i.last_alert,min(s.id)
+         FROM issues i JOIN notifications n ON n.at=i.last_alert
+         JOIN snapshots s ON s.id=n.snapshot
+         WHERE (i.kind='health' AND i.subject=coalesce('disk:'||s.disk,'path:'||s.path||':'||s.kind))
+            OR (i.kind='access' AND s.disk IS NOT NULL AND i.subject='path:'||s.path||':'||s.kind)
+         GROUP BY i.subject,i.kind HAVING min(s.id)=max(s.id)"
+    )?;
+    let prior = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (subject, kind, old, at, id) in prior {
+        if kind == "access" {
+            db.execute(
+                "INSERT OR IGNORE INTO issues SELECT 'disk:'||disk,'access',?,? FROM snapshots WHERE id=?",
+                params![old, at, id],
+            )?;
+            db.execute(
+                "DELETE FROM issues WHERE subject=? AND kind='access'",
+                [subject],
+            )?;
+            continue;
+        }
+        let (disk, stored, parsed) = db.query_row(
+            "SELECT disk,reading,raw,stderr,exit FROM snapshots WHERE id=?",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, String>(1)?,
+                    crate::smart::parse(
+                        &row.get::<_, String>(2)?,
+                        &row.get::<_, String>(3)?,
+                        row.get(4)?,
+                    ),
+                ))
+            },
+        )?;
+        let Ok(mut r) = serde_json::from_str::<Reading>(&stored) else {
+            continue;
+        };
+        // Keep verified SCT thresholds and the actual state from the snapshot.
+        r.warning_causes = parsed.warning_causes;
+        r.warnings = parsed.warnings;
+        for (key, warning) in crate::analysis::analyze(at, &r, &[]).warnings {
+            db.execute(
+                "INSERT OR IGNORE INTO issues VALUES(?,?,?,?)",
+                params![
+                    subject,
+                    format!("health:{key}"),
+                    signature(&r, disk, &warning.signature)?,
+                    at
+                ],
+            )?;
+        }
+    }
+    db.execute("DELETE FROM issues WHERE kind='health'", [])?;
+    Ok(())
+}
 
 pub fn enqueue(
     db: &Connection,
@@ -46,10 +125,23 @@ pub fn changed(
         }
         return Ok(false);
     }
-    if let Some((s, t)) = existing
+    // A bridge can still report "now" while omitting its normalized value.
+    // Keep the last numeric evidence so its return is not a new failure.
+    let mut signature = signature;
+    if let Some((old, _)) = &existing
+        && kind.starts_with("health:ata_failure_")
+        && old != signature
+        && (signature == "active"
+            || serde_json::from_str::<(Identity, String)>(old).is_ok_and(|(id, _)| {
+                serde_json::to_string(&(id, "active")).is_ok_and(|s| s == signature)
+            }))
+    {
+        signature = old;
+    }
+    if let Some((s, t)) = &existing
         && s == signature
     {
-        if at < t {
+        if at < *t {
             // Re-anchor the cooldown after a clock correction. A backward
             // jump is not new evidence and must not silence reminders forever.
             db.execute(
@@ -83,25 +175,12 @@ pub fn record(
     let slot = format!("path:{path}:{}", c.device.kind);
     // Only a continuous occupancy can share path-scoped reminders. Keep
     // disk-scoped history and pending deliveries across removals.
-    if !c.enumerated {
+    if !c.enumerated || disk.is_some() {
         db.execute("DELETE FROM issues WHERE subject=?", [&slot])?;
+    }
+    if !c.enumerated {
         return Ok(());
     }
-    if disk.is_some() {
-        db.execute(
-            "DELETE FROM issues WHERE subject=? AND kind='health'",
-            [&slot],
-        )?;
-    }
-    // Scope the signatures themselves to the available identity. An intervening
-    // standby or failed read need not carry any of the previous identity fields.
-    let signature = |text: String| -> Result<String> {
-        if text.is_empty() || disk.is_some() {
-            Ok(text)
-        } else {
-            Ok(serde_json::to_string(&(&r.identity, text))?)
-        }
-    };
     let subject = disk
         .map(|d| format!("disk:{d}"))
         .unwrap_or_else(|| slot.clone());
@@ -111,14 +190,32 @@ pub fn record(
         path.clone()
     };
     let mut new = report.growth.clone();
-    let warnings = signature(report.warnings.join("，"))?;
-    if (!warnings.is_empty() || (r.state == State::Read && !report.interrupted))
-        && changed(db, &subject, "health", &warnings, c.at, cfg)?
-    {
-        for detail in &report.warning_details {
-            if !new.contains(detail) {
-                new.push(detail.clone());
+    if r.state == State::Read {
+        let prior = db
+            .prepare("SELECT kind FROM issues WHERE subject=? AND kind GLOB 'health:*'")?
+            .query_map([&subject], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for kind in prior {
+            let key = &kind["health:".len()..];
+            if !report.warnings.contains_key(key) && crate::analysis::resolved(key, r) {
+                db.execute(
+                    "DELETE FROM issues WHERE subject=? AND kind=?",
+                    params![subject, kind],
+                )?;
             }
+        }
+    }
+    for (key, warning) in &report.warnings {
+        if changed(
+            db,
+            &subject,
+            &format!("health:{key}"),
+            &signature(r, disk, &warning.signature)?,
+            c.at,
+            cfg,
+        )? && !new.contains(&warning.detail)
+        {
+            new.push(warning.detail.clone());
         }
     }
     if let Some(transition) = &report.transition {
@@ -165,7 +262,14 @@ pub fn record(
             if disk.is_none() { "待确认" } else { "" }
         ),
     };
-    if changed(db, &slot, "access", &signature(problem.clone())?, c.at, cfg)? {
+    if changed(
+        db,
+        &subject,
+        "access",
+        &signature(r, disk, &problem)?,
+        c.at,
+        cfg,
+    )? {
         enqueue(
             db,
             c.at,

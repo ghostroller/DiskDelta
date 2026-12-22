@@ -1,5 +1,5 @@
 //! Pure smartctl adapter. Device enumeration never opens each candidate for SMART.
-use crate::model::{Device, Identity, Metric, Metrics, Reading, State};
+use crate::model::{Device, Identity, Metric, Metrics, Reading, State, WarningCause};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
@@ -156,7 +156,12 @@ fn add(metrics: &mut Metrics, key: &str, unit: &str, value: i128) {
     );
 }
 
-fn ata_metrics(json: &Value, status: u8, metrics: &mut Metrics, warnings: &mut Vec<String>) {
+fn ata_metrics(
+    json: &Value,
+    status: u8,
+    metrics: &mut Metrics,
+    warnings: &mut Vec<(WarningCause, String)>,
+) {
     let mut has_prefailure = false;
     let mut all_clear = true;
     let mut named_failure = false;
@@ -205,7 +210,10 @@ fn ata_metrics(json: &Value, status: u8, metrics: &mut Metrics, warnings: &mut V
         if a["when_failed"] == "now" {
             named_failure |= prefailure != Some(false);
             let threshold = limit.map_or_else(String::new, |v| format!(" {v}"));
-            warnings.push(format!("ATA #{id} {name} 已达厂商失败阈值{threshold}"));
+            warnings.push((
+                WarningCause::Ata(failure),
+                format!("ATA #{id} {name} 已达厂商失败阈值{threshold}"),
+            ));
         }
         let Some(raw) = number(&a["raw"]["value"])
             .or_else(|| number(&a["raw"]["string"]))
@@ -388,42 +396,87 @@ fn temperature_limits(json: &Value, out: &mut Metrics, notes: &mut Vec<String>) 
     }
 }
 
-fn health_warnings(metrics: &Metrics, status: u8, warnings: &mut Vec<String>) {
-    if status & 8 != 0 || metrics.get("health_passed").is_some_and(|m| m.value == 0) {
-        warnings.push("厂商 SMART 健康检查失败".into());
+fn health_warnings(metrics: &mut Metrics, status: u8, warnings: &mut Vec<(WarningCause, String)>) {
+    // Keep the original JSON and exit statuses in the snapshot. The normalized
+    // health verdict must agree with the warning even in the comparison view.
+    if status & 8 != 0 && metrics.get("health_passed").is_some_and(|m| m.value == 1) {
+        add(metrics, "health_passed", "bool", 0);
+        warnings.push((
+            WarningCause::VendorHealth,
+            "厂商 SMART 健康检查失败，证据冲突（smart_status.passed=true，退出状态含掩码 8）"
+                .into(),
+        ));
+    } else if status & 8 != 0 || metrics.get("health_passed").is_some_and(|m| m.value == 0) {
+        warnings.push((WarningCause::VendorHealth, "厂商 SMART 健康检查失败".into()));
     }
     if status & 16 != 0 {
-        warnings.push("ATA 预故障属性已达厂商阈值".into());
+        warnings.push((
+            WarningCause::AtaPrefailure,
+            "ATA 预故障属性已达厂商阈值".into(),
+        ));
     }
     if let Some(mask) = metrics
         .get("critical_warning")
         .map(|m| m.value)
         .filter(|v| *v != 0)
     {
-        let mut causes = Vec::new();
-        for (i, reason) in [
-            "备用空间不足",
-            "温度越界",
-            "可靠性下降",
-            "介质只读",
-            "易失存储器备份失效",
-            "持久内存区域不可靠",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if mask & (1 << i) != 0 {
-                causes.push(reason);
-            }
-        }
-        if mask & 0xc0 != 0 {
-            causes.push("未知警告位");
-        }
-        warnings.push(format!(
-            "NVMe Critical Warning 0x{mask:02x}：{}",
-            causes.join("、")
-        ));
+        warnings.push((WarningCause::Nvme(mask as u8), nvme_warning(mask as u8)));
     }
+}
+
+fn nvme_warning(mask: u8) -> String {
+    let mut causes = Vec::new();
+    for (i, reason) in [
+        "备用空间不足",
+        "温度越界",
+        "可靠性下降",
+        "介质只读",
+        "易失存储器备份失效",
+        "持久内存区域不可靠",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if mask & (1 << i) != 0 {
+            causes.push(reason);
+        }
+    }
+    if mask & 0xc0 != 0 {
+        causes.push("未知警告位");
+    }
+    format!("NVMe Critical Warning 0x{mask:02x}：{}", causes.join("、"))
+}
+
+/// Keep the original combined SMART messages for history. Reminders, however,
+/// must distinguish individual NVMe bits and individual vendor attributes.
+pub(crate) fn warning_causes(r: &Reading) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (index, text) in r.warnings.iter().enumerate() {
+        let Some(cause) = r.warning_causes.get(index) else {
+            // An older snapshot can have only an exit-bit message, without
+            // health or ATA metrics. Keep it as evidence during watch recovery.
+            out.insert(format!("legacy_{index}"), text.clone());
+            continue;
+        };
+        let key = match cause {
+            WarningCause::Nvme(mask) => {
+                for bit in 0..8 {
+                    if mask & (1 << bit) != 0 {
+                        out.insert(format!("critical_warning_{bit}"), nvme_warning(1 << bit));
+                    }
+                }
+                continue;
+            }
+            WarningCause::Ata(key) => key.clone(),
+            WarningCause::AtaPrefailure if r.metrics.contains_key("ata_failure_unspecified") => {
+                "ata_failure_unspecified".into()
+            }
+            WarningCause::AtaPrefailure => continue, // already described by a named attribute
+            WarningCause::VendorHealth => "health_passed".into(),
+        };
+        out.insert(key, text.clone());
+    }
+    out
 }
 
 fn unreadable(json: &Value, detail: &str, standby_exit: bool) -> State {
@@ -512,7 +565,8 @@ pub(crate) fn parse_with_sct(raw: &str, stderr: &str, exit: i32) -> (Reading, Op
     let incomplete = !notes.is_empty();
     let mut warnings = Vec::new();
     ata_metrics(&json, status, &mut metrics, &mut warnings);
-    health_warnings(&metrics, status, &mut warnings);
+    health_warnings(&mut metrics, status, &mut warnings);
+    let (warning_causes, warnings) = warnings.into_iter().unzip();
     if !stderr.trim().is_empty() {
         notes.push(stderr.trim().to_string());
     }
@@ -582,6 +636,7 @@ pub(crate) fn parse_with_sct(raw: &str, stderr: &str, exit: i32) -> (Reading, Op
         detail: notes.join(" / "),
         metrics,
         warnings,
+        warning_causes,
     };
     let sct = json["device"]["type"]
         .as_str()

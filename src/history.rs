@@ -236,10 +236,11 @@ fn check_continuity(
         let at: i64 = sample.get(0)?;
         let valid: bool = sample.get(1)?;
         let reading: crate::model::Reading = serde_json::from_str(&sample.get::<_, String>(2)?)?;
+        let interrupted = !valid || !reading.valid();
         counters.retain_mut(|(row, value)| {
             let reason = match reading.metrics.get(&row.key) {
                 _ if at <= previous => "时间未前进",
-                _ if !valid || !reading.valid() => "采集无效",
+                _ if interrupted => "采集无效",
                 None => "字段缺失",
                 Some(m) if m.unit != row.unit => "单位变化",
                 Some(m) if m.value < *value => "计数器回落或重置",
@@ -248,7 +249,15 @@ fn check_continuity(
                     return true;
                 }
             };
-            row.reason = format!("区间内{reason}，差值仅为首尾相减，无法确定期间增量");
+            row.reason = if interrupted
+                && at > previous
+                && a.reading.metrics[&row.key].value < b.reading.metrics[&row.key].value
+                && let Some(note) = crate::analysis::interrupted_growth(&row.key)
+            {
+                note.into()
+            } else {
+                format!("区间内{reason}，差值仅为首尾相减，无法确定期间增量")
+            };
             false
         });
         if counters.is_empty() {

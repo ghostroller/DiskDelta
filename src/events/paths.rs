@@ -75,6 +75,7 @@ fn smart_evidence(db: &Connection, disk: i64, closed: i64) -> Result<bool> {
             prior = Some(analysis::Sample {
                 at,
                 metrics: reading.metrics,
+                interrupted: false,
             });
         }
     }
