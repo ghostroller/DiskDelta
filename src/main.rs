@@ -1,20 +1,6 @@
-mod alerts;
-mod analysis;
-mod cadence;
-mod collect;
-mod config;
-mod db;
-mod engine;
-mod events;
-mod history;
-mod model;
-mod notify;
-mod process;
-mod schedule;
-mod smart;
-
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use diskdelta::{alerts, collect, config, db, engine, events, history, notify, schedule};
 use std::{fs, path::PathBuf};
 
 #[derive(Parser)]
