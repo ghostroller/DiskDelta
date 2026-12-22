@@ -1,0 +1,48 @@
+{
+  "at": 1767250800,
+  "devices": [
+    {
+      "path": "/dev/example",
+      "kind": "nvme",
+      "raw": {
+        "model_name": "Example NVMe",
+        "serial_number": "DEMO-A",
+        "user_capacity": {
+          "bytes": 512000000000
+        },
+        "smart_status": {
+          "passed": true
+        },
+        "nvme_smart_health_information_log": {
+          "critical_warning": 0,
+          "media_errors": 5
+        }
+      }
+    }
+  ],
+  "events": [
+    {
+      "source": "fixture",
+      "key": "io-1",
+      "kind": "timeout",
+      "hint": "/dev/example",
+      "at": 1767250680,
+      "summary": "Command timed out"
+    },
+    {
+      "source": "fixture",
+      "key": "io-2",
+      "kind": "timeout",
+      "hint": "/dev/example",
+      "at": 1767250740,
+      "summary": "Command timed out"
+    },
+    {
+      "source": "fixture",
+      "key": "bus-1",
+      "kind": "reset",
+      "at": 1767250770,
+      "summary": "Storage controller reset"
+    }
+  ]
+}

@@ -1,0 +1,136 @@
+# DiskDelta
+
+一次性检查本机物理盘。系统计划负责唤起，程序串行读取到期盘的 SMART，增量读取存储日志，保存本机快照，必要时通知，然后退出。手动检查所有可枚举的盘。正常检查无输出。
+
+- [安装与检查](#安装与检查) · [运行与排查](#运行与排查) · [判断规则](#判断规则) · [离线回放](#离线回放)
+- [原始需求](DiskDelta-Requirements.md) · [开发计划](docs/PLAN.md) · [测试结果和实机待验项](docs/VALIDATION.md)
+
+## 安装与检查
+
+使用 Rust stable（1.89 或以上）和目标平台的 C 编译工具链。SQLite 随程序编译。运行时安装支持 JSON 的 smartmontools，建议使用 7.5。程序只调用只读查询，不启用 SMART、不启动自检、不修改盘上数据。
+
+```sh
+cargo build --release --locked
+cargo test --locked
+```
+
+先手动验证，再按需安装计划。系统计划以 root 或 SYSTEM 运行。请使用管理员控制的可执行文件、smartctl、配置和数据目录，避免让普通用户可写的副本被系统计划执行。系统任务记住安装时的程序绝对路径和数据目录，移动后重新安装。升级前可备份停止写入的本机数据库，首次打开会自动迁移。
+
+### macOS
+
+安装 Xcode 命令行工具与 smartmontools（例如 `brew install smartmontools`）。默认数据目录为 `/Library/Application Support/DiskDelta`。程序会查找 Apple Silicon 和 Intel 的常见安装位置。系统任务可在无人登录时采集。
+
+```sh
+sudo install -d -m 755 /usr/local/bin
+sudo install -m 755 target/release/diskdelta /usr/local/bin/diskdelta
+sudo /usr/local/bin/diskdelta doctor
+sudo /usr/local/bin/diskdelta check
+sudo /usr/local/bin/diskdelta status
+sudo /usr/local/bin/diskdelta schedule install
+sudo /usr/local/bin/diskdelta schedule status
+# 停用时执行
+# sudo /usr/local/bin/diskdelta schedule uninstall
+```
+
+launchd 在 `/Library/LaunchDaemons` 管理 `local.diskdelta.boot` 和 `local.diskdelta.timer`。启动项在加载后等待 120 秒，首次安装或更新加载也可能触发。周期项使用日历触发，每小时第 0、30 分钟运行。通知投递给本机控制台用户，依赖 osascript 和系统通知权限。
+
+### Linux
+
+使用 systemd 和 journald。Debian / Ubuntu 构建需要 C 工具链，运行可安装 `smartmontools libnotify-bin`。桌面通知还使用 loginctl、runuser 及活动用户的 D-Bus。默认数据目录为 `/var/lib/diskdelta`。
+
+```sh
+sudo install -m 755 target/release/diskdelta /usr/local/bin/diskdelta
+sudo /usr/local/bin/diskdelta doctor
+sudo /usr/local/bin/diskdelta check
+sudo /usr/local/bin/diskdelta status
+sudo /usr/local/bin/diskdelta schedule install
+sudo /usr/local/bin/diskdelta schedule status
+# sudo /usr/local/bin/diskdelta schedule uninstall
+```
+
+系统级 `diskdelta-boot.timer` 使用 OnBootSec=2min，开机已超过两分钟时首次启用可立即触发。另一个 `diskdelta-timer.timer` 在每小时第 0、30 分钟唤起，启用 Persistent。对应 service 均为一次性任务。没有桌面也能采集，通知需要 seat0 上活动的 X11 或 Wayland 用户。
+
+### Windows
+
+使用 Rust MSVC 和 Visual Studio C++ Build Tools 构建。安装 smartmontools，默认查找 `C:\Program Files\smartmontools\bin\smartctl.exe`。调度和日志使用系统 Windows PowerShell、ScheduledTasks 模块及 System 日志。默认数据目录为 `%ProgramData%\DiskDelta`。以下命令在管理员 PowerShell 中执行。
+
+```powershell
+$dest = Join-Path $env:ProgramFiles 'DiskDelta'
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+$exe = Join-Path $dest 'diskdelta.exe'
+Copy-Item .\target\release\diskdelta.exe $exe -Force
+& $exe doctor
+& $exe check
+& $exe status
+& $exe schedule install
+& $exe schedule status
+# & $exe schedule uninstall
+```
+
+安装三项 SYSTEM 任务。DiskDelta-Boot 开机延迟两分钟，DiskDelta-Timer 从午夜起每 30 分钟重复并启用错过后补跑，DiskDelta-Logon 登录时补发通知。任务路径避免百分号和双引号。WTS 消息框仅面向本地已登录控制台，不覆盖仅远程桌面的会话。
+
+## 运行与排查
+
+下文用 `diskdelta` 表示已安装的程序。使用同一数据目录及有相应权限的账户。普通用户可先使用 `diskdelta --data-dir ./diskdelta-data check`，对硬盘、系统日志的访问能力取决于现有系统权限。
+
+| 目的 | 命令 |
+| --- | --- |
+| 查看工具位置、依赖和可枚举路径数 | `diskdelta doctor` |
+| 忽略到期时间并手动检查 | `diskdelta check` |
+| 查询最近运行、盘 ID、采集状态、最近有效快照、下次到期与待投递数量 | `diskdelta status` |
+| 按盘查看快照 ID、规则版本和判断依据 | `diskdelta history --disk 1` |
+| 比较最近两次有效快照 | `diskdelta diff --disk 1` |
+| 比较两次指定快照，只显示变化 | `diskdelta diff --disk 1 --from 2 --to 8 --changed-only` |
+| 只看异常项 | `diskdelta diff --disk 1 --abnormal-only` |
+| 查看第 8 条快照的 smartctl 原始输出 | `diskdelta raw 8` |
+| 查看全部事件及覆盖缺口，或过滤到指定盘 | `diskdelta events`、`diskdelta events --disk 1` |
+| 尝试投递待发通知 | `diskdelta flush` |
+| 管理计划 | `diskdelta schedule install`、`diskdelta schedule status`、`diskdelta schedule uninstall` |
+
+注意区分盘 ID、快照 ID 与运行编号。同一次任务中的快照和新发现事件可通过运行编号对照，事件还保留实际发生时间。数据库使用 UTC Unix 秒，终端和通知显示本地时间及偏移。差异按指定顺序计算，缺值显示未知，禁止跨盘比较。默认视图包含全部字段，两个筛选参数互斥。
+
+### 采集与权限
+
+- 数据目录中 `diskdelta.sqlite` 保存历史及原始输出，`diskdelta.lock` 只用于进程级互斥，文件在进程退出后可以保留。重复安装更新本项目计划，卸载仅移除任务，保留配置、数据库和历史。
+- 扫描使用 `smartctl --scan -j`。查询使用 `-j -i -H -A`，NVMe 追加 `-c`，其他设备尽量使用 `-n standby,3` 避免唤醒。USB、SAT 自动识别、部分 RAID、SCSI 和不提供待机状态的设备仍可能被唤醒。只覆盖 smartctl 能枚举且驱动允许查询的设备。
+- WWN、EUI 或逻辑单元标识优先，回退到完整的型号、序列号和容量。Apple NVMe 缺少容量时，用 ioreg 中唯一匹配型号和序列号的整盘补全。路径只用于安排查询。冲突、重复或身份不足的记录标为待确认，不合并历史。只在原槽中换盘且系统扫描路径无变化时，可能等到下次到期或手动检查才能发现。
+- 休眠、权限不足、不支持、未发现、超时和读取失败均不代表健康。失败不覆盖有效基线。部分可读只比较确实获得的可比字段，保留退出状态给出的健康警告。单盘问题不阻断其他盘。全局配置、枚举或数据库错误会返回非零状态，单盘问题和日志缺口需查状态及事件。
+- 数据库会保留盘序列号、原始 JSON 和本机日志摘要，请限制数据目录访问。历史随检查累积，程序不自动删除，也不跨系统同步或合并。
+
+## 判断规则
+
+| 证据 | v1 处理 |
+| --- | --- |
+| 厂商健康失败、NVMe Critical Warning、当前 ATA 厂商预故障阈值 | 首次即警告，解释警告位，建议尽快备份 |
+| 介质与完整性错误、重映射扇区 | 首次非零显示历史存量。随后按真实间隔计算新增及每小时速率 |
+| 待处理、离线不可纠正扇区 | 当前非零或新增时提示，回落仍留痕，不能据此判定已修复 |
+| CRC、命令超时、控制器重置 | 首先核查链路、供电和控制器。无定位证据的重置只保留为主机事件 |
+| 温度、寿命消耗、备用空间 | 记录变化方向。按设备温度上限、寿命消耗达到 100%、备用空间达到或低于设备阈值提示 |
+| 通电时间、读写量、不安全关机 | 作为背景。无可信解释的 ATA 自定义字段仅列原值 |
+
+两段速率均为正且后段更高才判为增长加快。重置、时间未前进、字段缺失或单位变化会中断相应区间。失败快照不补零。变化速率不用于预测剩余寿命。
+
+### 事件、到期与提醒
+
+- Windows 使用 System 日志 RecordId 和时间锚点，筛选 disk 7、9、11、15、51、153、157 与常见存储驱动 129。Linux 使用 journalctl 内核日志游标。两者首次回溯 24 小时，单批上限分别为 512 条候选事件、4096 条内核记录。
+- macOS 使用 Unified Log 内核存储关键词和时间游标，首次回溯 30 分钟，边界重叠两秒，积压时每轮覆盖约一小时，最多回溯七天。按启动标识和单调时间等字段去重。系统静默清理日志或隐藏字段会影响覆盖，无法保证检测每次轮转。
+- 优先使用无冲突且唯一的设备序列号。只有路径线索时，需有异常前后的同盘证据，区间内有断开记录就不归盘。未到期时尝试用系统设备元数据复核，无可靠证据则保留为主机事件，后续读数可再核对。Linux NVMe 控制器和命名空间路径不强行合并。正常拔出不单独判故障。日志仅能展示时间关联，下次任务运行时才可发现。
+- 同盘在滚动 24 小时内至少两条不同 I/O 错误或超时，即使 SMART 通过也独立提醒。新增介质错误、当前健康警告或上述重复异常让该盘进入观察期。默认常规 6 小时，观察 30 分钟。连续三次完整有效、无新增且相关警告已解除后恢复常规。失败、休眠和部分可读不增加稳定次数，失败或休眠通常在 60 分钟后重试。
+- 调度器每半小时唤起。到期时间是最早检查时间，实际执行还受下次唤起、睡眠、关机和系统延迟影响。错过多次只检查一次。开机独立检查，和近期调度重叠的盘在 150 秒内合并。仅有任务到期或发现路径、身份变化时才做对应 SMART 查询。
+- 通知与快照一起提交，未变化的问题默认 24 小时内去重，新增严重证据和观察状态变化及时提醒。每次真实检查均尝试补发，单轮最多 20 条。无会话或调用失败保留队列，macOS 和 Linux 在登录后的下次唤起补发。系统接受消息后仍可能受专注模式或桌面通知设置影响。
+- 可将 [配置样例](config.example.toml) 复制到数据目录并命名为 `config.toml`。下次运行读取配置，已有到期时间在下次采集后按新配置计算。配置检查间隔不会改变半小时系统唤起粒度。
+
+## 离线回放
+
+使用新的可写目录。回放只读取示例并写入独立的 `replay.sqlite`，不会访问真实 SMART、系统事件或桌面通知。离线库中的待投递数表示模拟产生的通知。
+
+```sh
+diskdelta --data-dir ./demo check --replay examples/check-1.json
+diskdelta --data-dir ./demo check --replay examples/check-2.json
+diskdelta --data-dir ./demo check --replay examples/check-3.json
+diskdelta --data-dir ./demo --offline history --disk 1
+diskdelta --data-dir ./demo --offline diff --disk 1 --changed-only
+diskdelta --data-dir ./demo --offline events
+```
+
+三次模拟的错误数为 0、3、5。预期看到 0.5 和 2 次/小时、增长加快、两次同盘超时及单独的控制器重置。可用 `check --replay FILE --trigger timer` 或 `--trigger boot` 回放调度。文件中 `at` 是 UTC 秒，`devices` 是当轮枚举完整列表。每项的 `raw` 接受 JSON 对象或原始输出字符串，可附 `exit`、`stderr` 和 `timeout`。可选的 `events`、`cursor`、`gaps` 分别模拟事件、日志游标和覆盖缺口。

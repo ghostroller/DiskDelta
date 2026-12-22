@@ -1,0 +1,23 @@
+{
+  "at": 1767247200,
+  "devices": [
+    {
+      "path": "/dev/example",
+      "kind": "nvme",
+      "raw": {
+        "model_name": "Example NVMe",
+        "serial_number": "DEMO-A",
+        "user_capacity": {
+          "bytes": 512000000000
+        },
+        "smart_status": {
+          "passed": true
+        },
+        "nvme_smart_health_information_log": {
+          "critical_warning": 0,
+          "media_errors": 3
+        }
+      }
+    }
+  ]
+}
