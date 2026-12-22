@@ -18,6 +18,7 @@ enum Task {
     Check,
     Status,
     Install,
+    PreviewUninstall,
     Uninstall,
     Doctor,
     Flush,
@@ -28,7 +29,8 @@ impl Task {
             Self::Check => "check",
             Self::Status => "status",
             Self::Install => "install",
-            Self::Uninstall => "uninstall",
+            Self::PreviewUninstall => "preview-uninstall",
+            Self::Uninstall => "uninstall-verified",
             Self::Doctor => "doctor",
             Self::Flush => "flush",
         }
@@ -38,6 +40,7 @@ impl Task {
             Self::Check => "立即检查",
             Self::Status => "查询计划",
             Self::Install => "安装计划",
+            Self::PreviewUninstall => "核对卸载目标",
             Self::Uninstall => "卸载计划",
             Self::Doctor => "检查依赖",
             Self::Flush => "补发通知",
@@ -87,7 +90,8 @@ fn invoke(path: &Path, source: &Source, action: Task) -> Result<Reply> {
 }
 fn perform(source: &Source, task: Task, call: impl Fn(Task) -> Result<Reply>) -> Result<Reply> {
     ensure!(!source.offline, "回放模式禁止实机操作");
-    let mut reply = call(task)?;
+    let mut reply =
+        call(task).unwrap_or_else(|e| Reply::new(Outcome::Failed, vec![format!("{e:#}")]));
     if matches!(task, Task::Install | Task::Uninstall) {
         match call(Task::Status) {
             Ok(status) => {
@@ -152,10 +156,19 @@ impl Actions {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("命令执行中断")),
         };
-        self.result = Some((
-            task,
-            result.unwrap_or_else(|e| Reply::new(Outcome::Failed, vec![format!("{e:#}")])),
-        ));
+        let mut reply =
+            result.unwrap_or_else(|e| Reply::new(Outcome::Failed, vec![format!("{e:#}")]));
+        if task == Task::PreviewUninstall && reply.outcome == Outcome::Done {
+            if reply.lines.len() == 2 && reply.lines.iter().all(|s| !s.trim().is_empty()) {
+                self.confirm = Some(Task::Uninstall);
+            } else {
+                reply = Reply::new(
+                    Outcome::Failed,
+                    vec!["无法核实计划的程序和目录，已阻止卸载".into()],
+                );
+            }
+        }
+        self.result = Some((task, reply));
         self.busy = None;
         matches!(task, Task::Check | Task::Flush)
     }
@@ -231,10 +244,11 @@ impl Actions {
                         if action(ui, "查询计划", false).clicked() {
                             self.start(ui.ctx(), source, Task::Status);
                         }
-                        for task in [Task::Install, Task::Uninstall] {
-                            if action(ui, task.label(), false).clicked() {
-                                self.confirm = Some(task);
-                            }
+                        if action(ui, Task::Install.label(), false).clicked() {
+                            self.confirm = Some(Task::Install);
+                        }
+                        if action(ui, Task::Uninstall.label(), false).clicked() {
+                            self.start(ui.ctx(), source, Task::PreviewUninstall);
                         }
                     });
                 });
@@ -317,18 +331,28 @@ impl Actions {
             ui.label(if task == Task::Install {
                 "将安装或更新系统级开机和定时任务。请确认程序与配置位于管理员控制的目录。"
             } else {
-                "将移除本机的 DiskDelta 系统计划。已有历史、配置和通知记录会保留。"
+                "将移除已核实的 DiskDelta 系统计划。已有历史、配置和通知记录会保留。"
             });
-            if let Ok(cli) = paired_cli() {
-                ui.label(format!("程序    {}", cli.display()));
+            let mut verified = task == Task::Install;
+            if task == Task::Uninstall {
+                if let Some((Task::PreviewUninstall, reply)) = &self.result {
+                    verified = reply.outcome == Outcome::Done;
+                    for line in &reply.lines {
+                        ui.label(line);
+                    }
+                }
+            } else {
+                if let Ok(cli) = paired_cli() {
+                    ui.label(format!("程序    {}", cli.display()));
+                }
+                ui.label(format!("目录    {}", source.dir.display()));
             }
-            ui.label(format!("目录    {}", source.dir.display()));
             ui.label(muted(permission_hint()));
             ui.horizontal(|ui| {
                 if action(ui, "取消", false).clicked() {
                     self.confirm = None;
                 }
-                go = action(ui, "确认执行", true).clicked();
+                ui.add_enabled_ui(verified, |ui| go = action(ui, "确认执行", true).clicked());
             });
         });
         if modal.should_close() {
@@ -363,6 +387,7 @@ mod tests {
             Task::Doctor,
             Task::Status,
             Task::Install,
+            Task::PreviewUninstall,
             Task::Uninstall,
             Task::Flush,
         ] {
@@ -418,6 +443,28 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| actions.confirmation(ctx, &source));
             assert!(actions.confirm.is_none() && !actions.busy() && actions.result.is_none());
+        }
+    }
+    #[test]
+    fn only_verified_registration_opens_the_removal_dialog() {
+        for (outcome, lines, expected) in [
+            (Outcome::Failed, vec!["拒绝".into()], None),
+            (Outcome::Done, vec![], None),
+            (
+                Outcome::Done,
+                vec!["已注册程序 /cli".into(), "数据目录 /store".into()],
+                Some(Task::Uninstall),
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(Reply::new(outcome, lines))).unwrap();
+            let mut actions = Actions {
+                busy: Some((Task::PreviewUninstall, rx)),
+                ..Default::default()
+            };
+            assert!(!actions.receive());
+            assert_eq!(actions.confirm, expected);
+            assert!(!actions.busy());
         }
     }
     #[test]

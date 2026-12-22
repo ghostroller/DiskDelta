@@ -1,6 +1,10 @@
 use crate::process;
 use anyhow::{Context, Result, bail, ensure};
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[derive(clap::Subcommand, Clone, Copy)]
 pub enum Action {
@@ -22,6 +26,23 @@ pub fn manage(action: Action, dir: &Path) -> Result<()> {
 /// Called in the CLI process, including when the desktop requests an action.
 /// Captures scheduler output so machine-readable replies never mix with text.
 pub fn report(action: Action, dir: &Path) -> Result<Vec<String>> {
+    execute(action, dir, false)
+}
+
+/// Repeat the same registration checks when the user confirms removal.
+pub fn desktop_uninstall(dir: &Path, preview: bool) -> Result<Vec<String>> {
+    execute(
+        if preview {
+            Action::Status
+        } else {
+            Action::Uninstall
+        },
+        dir,
+        true,
+    )
+}
+
+fn execute(action: Action, dir: &Path, verify: bool) -> Result<Vec<String>> {
     let exe = env::current_exe()?;
     if matches!(action, Action::Install) {
         ensure!(
@@ -33,6 +54,7 @@ pub fn report(action: Action, dir: &Path) -> Result<Vec<String>> {
     let scheduler = Scheduler {
         exe: path_text(&exe)?,
         dir: path_text(&dir)?,
+        verify,
         run: &|cmd| process::run(cmd, 30),
     };
     let mut lines = match env::consts::OS {
@@ -42,9 +64,18 @@ pub fn report(action: Action, dir: &Path) -> Result<Vec<String>> {
         os => bail!("不支持 {os} 的调度器"),
     }
     .context("操作系统计划失败，请检查调度器及管理员权限")?;
+    if !matches!(action, Action::Status) {
+        lines.clear();
+    }
     match action {
         Action::Install => lines.push(format!("已安装系统计划，数据目录 {}", dir.display())),
         Action::Uninstall => lines.push("已移除 DiskDelta 计划，保留历史".into()),
+        Action::Status if verify => {
+            lines = vec![
+                format!("已注册程序    {}", exe.display()),
+                format!("数据目录    {}", dir.display()),
+            ];
+        }
         Action::Status => {}
     }
     Ok(lines)
@@ -80,25 +111,113 @@ fn managed(path: &Path) -> Result<Option<String>> {
 fn write_job(path: &Path, data: &str) -> Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o644);
     }
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = options.open(&temp)?;
+    let save = || -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        file.write_all(data.as_bytes())?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        Ok(())
+    };
+    let result = save();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
     }
-    file.write_all(data.as_bytes())?;
+    result
+}
+
+struct JobFile {
+    path: PathBuf,
+    old: Option<String>,
+    new: String,
+}
+
+impl JobFile {
+    fn new(path: PathBuf, new: String) -> Result<Self> {
+        Ok(Self {
+            old: managed(&path)?,
+            path,
+            new,
+        })
+    }
+    fn matches(&self) -> bool {
+        self.old.as_ref() == Some(&self.new)
+    }
+    fn apply(&self, install: bool) -> Result<()> {
+        ensure!(
+            managed(&self.path)? == self.old,
+            "配置已变化 {}",
+            self.path.display()
+        );
+        if install {
+            write_job(&self.path, &self.new)?;
+        } else if self.old.is_some() {
+            fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+    fn restore(&self) -> Result<()> {
+        let current = managed(&self.path)?;
+        if current != self.old {
+            ensure!(
+                current.is_none() || current.as_ref() == Some(&self.new),
+                "配置已被其他程序修改 {}",
+                self.path.display()
+            );
+            if let Some(old) = &self.old {
+                write_job(&self.path, old)?;
+            } else {
+                fs::remove_file(&self.path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// A scheduler can reject a command after applying part of it (e.g. enable
+// succeeds but start fails). Include the failing job in reverse-order recovery.
+fn change_all<T>(
+    jobs: &[T],
+    apply: impl Fn(&T) -> Result<()>,
+    restore: impl Fn(&T) -> Result<()>,
+) -> Result<()> {
+    for (i, job) in jobs.iter().enumerate() {
+        if let Err(error) = apply(job) {
+            let mut errors = Vec::new();
+            for item in jobs[..=i].iter().rev() {
+                if let Err(e) = restore(item) {
+                    errors.push(format!("{e:#}"));
+                }
+            }
+            if errors.is_empty() {
+                bail!("{error:#}。已恢复原计划配置");
+            }
+            bail!(
+                "{error:#}。恢复未完成，请核对系统任务并重新查询计划。{}",
+                errors.join(" / ")
+            );
+        }
+    }
     Ok(())
 }
+
+const MISMATCH: &str = "无法确认已注册的程序和数据目录与当前目标一致，已阻止卸载。请检查系统任务并使用注册时的程序和目录";
 
 struct Scheduler<'a> {
     exe: &'a str,
     dir: &'a str,
+    verify: bool,
     run: &'a dyn Fn(&mut Command) -> Result<process::Output>,
 }
 
@@ -136,69 +255,153 @@ impl Scheduler<'_> {
                     .replace('%', "%%")
             )
         };
-        // Preflight both triggers before touching the first one. A conflicting
-        // periodic job must not leave a newly enabled boot job behind.
+        struct Pair {
+            unit: String,
+            timer: JobFile,
+            service: JobFile,
+            enabled: bool,
+            active: bool,
+        }
         let mut jobs = Vec::new();
         for (kind, when) in [
             ("boot", "OnBootSec=2min"),
             ("timer", "OnCalendar=*-*-* *:00,30:00\nPersistent=true"),
         ] {
             let unit = format!("diskdelta-{kind}.timer");
-            let timer = root.join(&unit);
-            let service = root.join(format!("diskdelta-{kind}.service"));
-            let installed = managed(&timer)?.is_some();
-            let has_service = managed(&service)?.is_some();
-            jobs.push((kind, when, unit, timer, service, installed, has_service));
+            let timer = JobFile::new(
+                root.join(&unit),
+                format!(
+                    "# Managed by DiskDelta\n[Timer]\n{when}\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"
+                ),
+            )?;
+            let service = JobFile::new(
+                root.join(format!("diskdelta-{kind}.service")),
+                format!(
+                    "# Managed by DiskDelta\n[Service]\nType=oneshot\nExecStart={} --data-dir {} check --trigger {kind}\n",
+                    quote(&format!(":{}", self.exe)),
+                    quote(self.dir)
+                ),
+            )?;
+            jobs.push(Pair {
+                unit,
+                timer,
+                service,
+                enabled: false,
+                active: false,
+            });
         }
-        for (kind, when, unit, timer, service, installed, has_service) in jobs {
-            match action {
-                Action::Install => {
-                    write_job(
-                        &service,
-                        &format!(
-                            "# Managed by DiskDelta\n[Service]\nType=oneshot\nExecStart={} --data-dir {} check --trigger {kind}\n",
-                            quote(&format!(":{}", self.exe)),
-                            quote(self.dir)
-                        ),
-                    )?;
-                    write_job(
-                        &timer,
-                        &format!(
-                            "# Managed by DiskDelta\n[Timer]\n{when}\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"
-                        ),
-                    )?;
-                    ctl(&["daemon-reload"])?;
-                    ctl(&["enable", "--now", &unit])?;
-                }
-                Action::Uninstall => {
-                    if installed {
-                        ctl(&["disable", "--now", &unit])?;
-                        fs::remove_file(timer)?;
-                    }
-                    if has_service {
-                        fs::remove_file(service)?;
-                    }
-                    if installed || has_service {
-                        ctl(&["daemon-reload"])?;
-                    }
-                }
-                Action::Status if !installed || !has_service => {
-                    lines.push(format!(
-                        "{unit} 定时器配置={installed} 服务配置={has_service}"
-                    ));
-                }
-                Action::Status => {
-                    let state = ctl(&[
-                        "show",
-                        &unit,
-                        "-p",
-                        "UnitFileState,LoadState,ActiveState,NextElapseUSecRealtime",
-                    ])?;
-                    lines.push(unit);
-                    lines.extend(state.trim().lines().map(str::to_owned));
-                }
+        // A vendor or runtime unit can occupy a name even when /etc has no file.
+        if matches!(action, Action::Install) {
+            let known = ctl(&[
+                "list-unit-files",
+                "--no-legend",
+                "--no-pager",
+                "diskdelta-*",
+            ])?;
+            for file in jobs.iter().flat_map(|j| [&j.timer, &j.service]) {
+                let name = file.path.file_name().unwrap().to_str().unwrap();
+                ensure!(
+                    file.old.is_some()
+                        || !known
+                            .lines()
+                            .any(|line| line.split_whitespace().next() == Some(name)),
+                    "已有同名系统单元 {name}，未改动计划"
+                );
             }
         }
+        for job in &mut jobs {
+            let installed = job.timer.old.is_some();
+            let service = job.service.old.is_some();
+            if self.verify {
+                ensure!(job.timer.matches() && job.service.matches(), MISMATCH);
+            }
+            if !installed {
+                lines.push(format!("{} 定时器配置=false 服务配置={service}", job.unit));
+                continue;
+            }
+            let state = ctl(&[
+                "show",
+                &job.unit,
+                "-p",
+                "UnitFileState,LoadState,ActiveState,NextElapseUSecRealtime,FragmentPath,DropInPaths,NeedDaemonReload",
+            ])?;
+            let has = |s: &str| state.lines().any(|l| l == s);
+            job.enabled = has("UnitFileState=enabled");
+            job.active = has("ActiveState=active");
+            if !matches!(action, Action::Status) {
+                ensure!(
+                    (job.enabled || has("UnitFileState=disabled"))
+                        && (job.active || has("ActiveState=inactive") || has("ActiveState=failed")),
+                    "无法确认 {} 的启用或运行状态，未改动计划",
+                    job.unit
+                );
+            }
+            if self.verify {
+                let unchanged = |out: &str, file: &Path| {
+                    let target = format!("FragmentPath={}", file.display());
+                    out.lines().any(|l| l == target)
+                        && out.lines().any(|l| l == "NeedDaemonReload=no")
+                        && !out
+                            .lines()
+                            .any(|l| l.starts_with("DropInPaths=") && l != "DropInPaths=")
+                };
+                let service_state = ctl(&[
+                    "show",
+                    job.service.path.file_name().unwrap().to_str().unwrap(),
+                    "-p",
+                    "FragmentPath,DropInPaths,NeedDaemonReload",
+                ])?;
+                ensure!(
+                    unchanged(&state, &job.timer.path)
+                        && unchanged(&service_state, &job.service.path),
+                    MISMATCH
+                );
+            }
+            lines.push(job.unit.clone());
+            if !service {
+                lines.push("缺少关联服务配置".into());
+            }
+            lines.extend(state.trim().lines().map(str::to_owned));
+        }
+        if matches!(action, Action::Status) {
+            return Ok(lines);
+        }
+        let install = matches!(action, Action::Install);
+        jobs.retain(|j| install || j.timer.old.is_some() || j.service.old.is_some());
+        change_all(
+            &jobs,
+            |job| {
+                if !install && job.timer.old.is_some() {
+                    ctl(&["disable", "--now", &job.unit])?;
+                }
+                job.service.apply(install)?;
+                job.timer.apply(install)?;
+                ctl(&["daemon-reload"])?;
+                if install {
+                    ctl(&["enable", "--now", &job.unit])?;
+                }
+                Ok(())
+            },
+            |job| {
+                // Stop a newly enabled timer while its unit still exists.
+                let stop = if job.timer.old.is_none()
+                    && managed(&job.timer.path)?.as_ref() == Some(&job.timer.new)
+                {
+                    ctl(&["disable", "--now", &job.unit]).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                let service = job.service.restore();
+                job.timer.restore()?;
+                service?;
+                ctl(&["daemon-reload"])?;
+                if job.timer.old.is_some() {
+                    ctl(&[if job.enabled { "enable" } else { "disable" }, &job.unit])?;
+                    ctl(&[if job.active { "start" } else { "stop" }, &job.unit])?;
+                }
+                stop
+            },
+        )?;
         Ok(lines)
     }
 
@@ -214,33 +417,22 @@ impl Scheduler<'_> {
         for kind in ["boot", "timer"] {
             let label = format!("local.diskdelta.{kind}");
             let target = format!("system/{label}");
-            let file = root.join(format!("{label}.plist"));
-            let old = managed(&file)?;
-            let loaded = !ctl(&["print", &target])?.is_empty();
-            if matches!(action, Action::Install) {
-                ensure!(!loaded || old.is_some(), "已有同名任务 {label}");
-            }
-            jobs.push((kind, label, target, file, old, loaded));
-        }
-        for (kind, label, target, file, old, loaded) in jobs {
-            match action {
-                Action::Install => {
-                    let (prefix, when) = if kind == "boot" {
-                        // The script is fixed. Neither path is interpreted by the shell.
-                        (
-                            r#"<string>/bin/sh</string><string>-c</string><string>/bin/sleep 120; exec "$@"</string><string>sh</string>"#,
-                            "<key>RunAtLoad</key><true/>",
-                        )
-                    } else {
-                        (
-                            "",
-                            "<key>StartCalendarInterval</key><array>
+            let (prefix, when) = if kind == "boot" {
+                // The script is fixed. Neither path is interpreted by the shell.
+                (
+                    r#"<string>/bin/sh</string><string>-c</string><string>/bin/sleep 120; exec "$@"</string><string>sh</string>"#,
+                    "<key>RunAtLoad</key><true/>",
+                )
+            } else {
+                (
+                    "",
+                    "<key>StartCalendarInterval</key><array>
 <dict><key>Minute</key><integer>0</integer></dict>
 <dict><key>Minute</key><integer>30</integer></dict></array>",
-                        )
-                    };
-                    let data = format!(
-                        r#"<!-- Managed by DiskDelta -->
+                )
+            };
+            let data = format!(
+                r#"<!-- Managed by DiskDelta -->
 <plist version="1.0"><dict>
 <key>Label</key><string>{label}</string>
 <key>ProgramArguments</key><array>{prefix}
@@ -249,43 +441,85 @@ impl Scheduler<'_> {
 </array>{when}
 </dict></plist>
 "#,
-                        xml(self.exe),
-                        xml(self.dir)
-                    );
-                    if old.as_ref() != Some(&data) {
-                        if loaded {
-                            ctl(&["bootout", &target])?;
-                        }
-                    } else if loaded {
-                        continue;
-                    }
-                    write_job(&file, &data)?;
-                    ctl(&["bootstrap", "system", path_text(&file)?])?;
-                }
-                Action::Uninstall => {
-                    if old.is_some() {
-                        if loaded {
-                            ctl(&["bootout", &target])?;
-                        }
-                        fs::remove_file(file)?;
-                    }
-                }
-                Action::Status => {
-                    lines.push(format!("{label} 配置={} 已加载={loaded}", old.is_some()))
-                }
+                xml(self.exe),
+                xml(self.dir)
+            );
+            let file = JobFile::new(root.join(format!("{label}.plist")), data)?;
+            let info = ctl(&["print", &target])?;
+            let loaded = !info.is_empty();
+            if self.verify {
+                let args: Vec<_> = info.lines().map(str::trim).collect();
+                ensure!(
+                    file.matches()
+                        && (!loaded
+                            || args
+                                .windows(3)
+                                .any(|a| a == [self.exe, "--data-dir", self.dir])),
+                    MISMATCH
+                );
             }
+            if loaded && (!matches!(action, Action::Status) || self.verify) {
+                let path = format!("path = {}", file.path.display());
+                ensure!(
+                    file.old.is_some() && info.lines().any(|line| line.trim() == path),
+                    "已有同名任务或无法确认任务来源 {label}"
+                );
+            }
+            lines.push(format!(
+                "{label} 配置={} 已加载={loaded}",
+                file.old.is_some()
+            ));
+            match action {
+                Action::Install if !file.matches() || !loaded => {}
+                Action::Uninstall if file.old.is_some() => {}
+                _ => continue,
+            }
+            jobs.push((target, file, loaded));
         }
+        let install = matches!(action, Action::Install);
+        change_all(
+            &jobs,
+            |(target, file, loaded)| {
+                if *loaded {
+                    ctl(&["bootout", target])?;
+                }
+                file.apply(install)?;
+                if install {
+                    ctl(&["bootstrap", "system", path_text(&file.path)?])?;
+                }
+                Ok(())
+            },
+            |(target, file, loaded)| {
+                let state = ctl(&["print", target]);
+                let running = state.as_ref().is_ok_and(|s| !s.is_empty());
+                let replace = managed(&file.path)? != file.old;
+                let stop = if running && (!loaded || replace) {
+                    ctl(&["bootout", target]).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                file.restore()?;
+                state?;
+                stop?;
+                if *loaded && (!running || replace) {
+                    ctl(&["bootstrap", "system", path_text(&file.path)?])?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(lines)
     }
 
     fn windows(&self, action: Action) -> Result<Vec<String>> {
-        let mut lines = Vec::new();
-        // Use separate Execute/Argument fields. Pass all path data outside the script.
-        let body = match action {
-            Action::Status => "if ($task) { $task.State.ToString() } else { 'Not installed' }",
-            Action::Uninstall => "if ($task) { $task | Unregister-ScheduledTask -Confirm:$false }",
-            Action::Install => {
-                r#"
+        const INSPECT: &str = r#"
+if ($task) {
+    $task.State.ToString()
+    if ($env:DD_SAVE -eq '1') { Export-ScheduledTask -TaskName $name -TaskPath '\' }
+} else { 'Not installed' }
+"#;
+        const REMOVE: &str = "if ($task) { $task | Unregister-ScheduledTask -Confirm:$false }";
+        const RESTORE: &str = r#"Register-ScheduledTask -TaskName $name -TaskPath '\' -Xml $env:DD_XML -Force | Out-Null"#;
+        const INSTALL: &str = r#"
 switch ($name) {
     'DiskDelta-Boot'  { $trigger = New-ScheduledTaskTrigger -AtStartup
                         $trigger.Delay = 'PT2M' }
@@ -295,27 +529,10 @@ switch ($name) {
 $action = New-ScheduledTaskAction -Execute $env:DD_EXE -Argument $env:DD_ARGS
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $name -TaskPath '\' -Description $owner -Action $action -Trigger $trigger -Settings $settings -User SYSTEM -RunLevel Highest -Force | Out-Null
-"#
-            }
-        };
-        let script = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
-$owner = 'Managed by DiskDelta'
-$name = $env:DD_NAME
-$names = @('DiskDelta-Boot','DiskDelta-Timer','DiskDelta-Logon')
-$jobs = Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\' -and $_.TaskName -in $names }}
-foreach ($job in $jobs) {{
-    if ($job.Description -ne $owner) {{ throw ('Task name in use: ' + $job.TaskName) }}
-}}
-$task = $jobs | Where-Object {{ $_.TaskName -eq $name }}
-{body}
-"#
-        );
-        let shell = std::path::PathBuf::from(
-            env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
-        )
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+"#;
+        let shell =
+            PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         if matches!(action, Action::Install) {
             ensure!(
                 !self.dir.contains(['"', '%']) && !self.exe.contains(['"', '%']),
@@ -326,24 +543,84 @@ $task = $jobs | Where-Object {{ $_.TaskName -eq $name }}
         let dir = if self.dir.ends_with('\\') {
             format!("{}.", self.dir)
         } else {
-            self.dir.to_string()
+            self.dir.to_owned()
         };
-        for (name, args) in [
-            ("DiskDelta-Boot", "check --trigger boot"),
-            ("DiskDelta-Timer", "check --trigger timer"),
-            ("DiskDelta-Logon", "flush"),
-        ] {
-            let output = self.exec(
+        let inspect_only = matches!(action, Action::Status);
+        let call = |name: &str, args: &str, body: &str, xml: &str, undo: bool| {
+            let script = format!(
+                r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$owner = 'Managed by DiskDelta'
+$name = $env:DD_NAME
+$names = @('DiskDelta-Boot','DiskDelta-Timer','DiskDelta-Logon')
+$jobs = Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\' -and $_.TaskName -in $names }}
+foreach ($job in $jobs) {{
+    if ($job.Description -ne $owner) {{ throw ('Task name in use: ' + $job.TaskName) }}
+}}
+$task = $jobs | Where-Object {{ $_.TaskName -eq $name }}
+$matchesTarget = $task -and @($task.Actions).Count -eq 1 -and
+    $task.Actions[0].Execute -ceq $env:DD_EXE -and $task.Actions[0].Arguments -ceq $env:DD_ARGS
+if ($env:DD_VERIFY -eq '1' -and !$matchesTarget) {{
+    throw ('Cannot verify task target: ' + $name)
+}}
+if ($env:DD_UNDO -eq '1' -and $task) {{
+    if ($env:DD_XML -and (Export-ScheduledTask -TaskName $name -TaskPath '\').Trim() -ceq $env:DD_XML) {{ exit 0 }}
+    if (!$matchesTarget) {{ throw ('Task target has changed: ' + $name) }}
+}}
+{body}
+"#
+            );
+            self.exec(
                 Command::new(&shell)
                     .args(["-NonInteractive", "-NoProfile", "-Command", &script])
                     .env("DD_NAME", name)
                     .env("DD_EXE", self.exe)
-                    .env("DD_ARGS", format!(r#"--data-dir "{dir}" {args}"#)),
-            )?;
-            if matches!(action, Action::Status) {
-                lines.push(format!("{name} {}", output.trim()));
+                    .env("DD_ARGS", args)
+                    .env("DD_XML", xml)
+                    .env("DD_SAVE", if inspect_only { "0" } else { "1" })
+                    .env("DD_UNDO", if undo { "1" } else { "0" })
+                    .env("DD_VERIFY", if self.verify && !undo { "1" } else { "0" }),
+            )
+        };
+        let mut lines = Vec::new();
+        let mut jobs = Vec::new();
+        for (name, tail) in [
+            ("DiskDelta-Boot", "check --trigger boot"),
+            ("DiskDelta-Timer", "check --trigger timer"),
+            ("DiskDelta-Logon", "flush"),
+        ] {
+            let args = format!(r#"--data-dir "{dir}" {tail}"#);
+            let out = call(name, &args, INSPECT, "", false)
+                .with_context(|| if self.verify { MISMATCH } else { name })?;
+            let (state, xml) = out.trim().split_once('\n').unwrap_or((out.trim(), ""));
+            let state = state.trim();
+            ensure!(!state.is_empty(), "无法读取任务 {name}");
+            let exists = state != "Not installed";
+            ensure!(!self.verify || exists, MISMATCH);
+            lines.push(format!("{name} {state}"));
+            if inspect_only || (!exists && matches!(action, Action::Uninstall)) {
+                continue;
             }
+            ensure!(
+                !exists || (!xml.is_empty() && xml.encode_utf16().count() < 32000),
+                "无法备份任务 {name}，未改动计划"
+            );
+            jobs.push((name, args, xml.to_owned()));
         }
+        let body = if matches!(action, Action::Install) {
+            INSTALL
+        } else {
+            REMOVE
+        };
+        change_all(
+            &jobs,
+            |(name, args, _)| call(name, args, body, "", false).map(|_| ()).context(*name),
+            |(name, args, xml)| {
+                let undo = if xml.is_empty() { REMOVE } else { RESTORE };
+                call(name, args, undo, xml, true).map(|_| ()).context(*name)
+            },
+        )?;
         Ok(lines)
     }
 }
@@ -351,7 +628,10 @@ $task = $jobs | Where-Object {{ $_.TaskName -eq $name }}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, collections::HashSet};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashSet,
+    };
 
     #[test]
     fn authorization_failure_is_never_reported_as_a_success() -> Result<()> {
@@ -359,6 +639,7 @@ mod tests {
         let scheduler = Scheduler {
             exe: "/usr/local/bin/diskdelta",
             dir: "/data",
+            verify: false,
             run: &|_| {
                 Ok(process::Output {
                     exit: 1,
@@ -372,12 +653,7 @@ mod tests {
                 scheduler.windows(action),
                 scheduler.launchd(action, temp.path()),
             ] {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("Permission denied")
-                );
+                assert!(format!("{:#}", result.unwrap_err()).contains("Permission denied"));
             }
         }
         assert_eq!(temp.path().read_dir()?.count(), 0);
@@ -400,16 +676,19 @@ mod tests {
                     "linux" => {
                         assert_eq!(cmd.get_program(), "systemctl");
                         match args.as_slice() {
-                            ["daemon-reload"] => {}
-                            ["enable", "--now", timer] => {
+                            ["daemon-reload"] | ["list-unit-files", ..] => {}
+                            ["enable", "--now", timer] | ["enable", timer] | ["start", timer] => {
                                 tasks.insert(timer.to_string());
                             }
                             ["disable", "--now", timer] => {
                                 assert!(tasks.remove(*timer));
                             }
-                            ["show", timer, ..] => {
-                                assert!(tasks.contains(*timer));
-                                out.stdout = "UnitFileState=enabled\nActiveState=active\n".into();
+                            ["show", unit, ..] => {
+                                assert!(unit.ends_with(".service") || tasks.contains(*unit));
+                                out.stdout = format!(
+                                    "UnitFileState=enabled\nActiveState=active\nFragmentPath={}\nNeedDaemonReload=no\n",
+                                    root.join(unit).display()
+                                );
                             }
                             _ => panic!("unexpected systemctl {args:?}"),
                         }
@@ -419,7 +698,11 @@ mod tests {
                         match args.as_slice() {
                             ["print", target] => {
                                 if tasks.contains(*target) {
-                                    out.stdout = "loaded".into()
+                                    let label = target.trim_start_matches("system/");
+                                    out.stdout = format!(
+                                        "path = {}\n/Disk & Delta\n--data-dir\n/data <&> %u $HOME\n",
+                                        root.join(format!("{label}.plist")).display()
+                                    );
                                 } else {
                                     out.exit = 113
                                 }
@@ -486,7 +769,19 @@ mod tests {
                                     .env("DD_PARSE_ONLY", script),
                             )?;
                         }
-                        if script.contains("Register-ScheduledTask") {
+                        if get("DD_VERIFY") == "1" {
+                            assert!(script.contains("$task.Actions[0].Execute -ceq $env:DD_EXE"));
+                            assert!(
+                                script.contains("$task.Actions[0].Arguments -ceq $env:DD_ARGS")
+                            );
+                            if get("DD_EXE") != "/Disk & Delta" {
+                                bail!("Cannot verify task target");
+                            }
+                        }
+                        if script.contains("-Xml $env:DD_XML") {
+                            assert_eq!(get("DD_XML"), "<Task/>");
+                            tasks.insert(name.into());
+                        } else if script.contains("Register-ScheduledTask") {
                             assert!(
                                 script.contains("-StartWhenAvailable") && script.contains("-Force")
                             );
@@ -501,7 +796,11 @@ mod tests {
                         } else {
                             assert!(script.contains("$task.State"));
                             out.stdout = if tasks.contains(name) {
-                                "Ready\r\n"
+                                if get("DD_SAVE") == "1" {
+                                    "Ready\r\n<Task/>\r\n"
+                                } else {
+                                    "Ready\r\n"
+                                }
                             } else {
                                 "Not installed\r\n"
                             }
@@ -519,29 +818,57 @@ mod tests {
                 } else {
                     "/data <&> %u $HOME"
                 },
+                verify: false,
                 run: &run,
             };
-            let manage = |action| match os {
+            let exec = |scheduler: &Scheduler, action| match os {
                 "linux" => scheduler.systemd(action, root),
                 "macos" => scheduler.launchd(action, root),
                 "windows" => scheduler.windows(action),
                 _ => unreachable!(),
             };
+            let manage = |action| exec(&scheduler, action);
+            let fail = Cell::new(true);
+            let fail_after_change = |cmd: &mut Command| {
+                let out = run(cmd)?;
+                let args = cmd
+                    .get_args()
+                    .map(|s| s.to_str().unwrap())
+                    .collect::<Vec<_>>();
+                let changed = match os {
+                    "linux" => args.contains(&"--now") && args.contains(&"diskdelta-timer.timer"),
+                    "macos" => {
+                        matches!(args[0], "bootstrap" | "bootout")
+                            && args.last().unwrap().contains("diskdelta.timer")
+                    }
+                    _ => {
+                        cmd.get_envs()
+                            .any(|(k, v)| k == "DD_NAME" && v.unwrap() == "DiskDelta-Timer")
+                            && !args.last().unwrap().contains("$task.State")
+                    }
+                };
+                if changed && fail.replace(false) {
+                    bail!("simulated failure after change");
+                }
+                Ok(out)
+            };
+            let faulty = Scheduler {
+                run: &fail_after_change,
+                exe: "/Disk & Delta 2",
+                ..scheduler
+            };
+            let err = exec(&faulty, Action::Install).unwrap_err();
+            assert!(err.to_string().contains("已恢复"), "{os} {err}");
+            assert!(tasks.borrow().is_empty());
+            assert_eq!(root.read_dir()?.count(), 1);
             manage(Action::Install)?;
             manage(Action::Install)?;
             let status = manage(Action::Status)?;
             assert!(status.iter().all(|s| !s.contains(['\n', '\r'])));
             match os {
                 "linux" => assert_eq!(
-                    status,
-                    [
-                        "diskdelta-boot.timer",
-                        "UnitFileState=enabled",
-                        "ActiveState=active",
-                        "diskdelta-timer.timer",
-                        "UnitFileState=enabled",
-                        "ActiveState=active"
-                    ]
+                    status.iter().filter(|s| *s == "ActiveState=active").count(),
+                    2
                 ),
                 "macos" => assert!(
                     status.len() == 2 && status.iter().all(|s| s.contains("配置=true 已加载=true"))
@@ -565,7 +892,29 @@ mod tests {
                     r#"ExecStart=":/Disk & Delta" --data-dir "/data <&> %%u $HOME" check --trigger boot"#
                 ));
             }
-            manage(Action::Uninstall)?;
+            let old = tasks.borrow().clone();
+            let verified = Scheduler {
+                verify: true,
+                ..scheduler
+            };
+            exec(&verified, Action::Status)?;
+            let wrong = Scheduler {
+                exe: "/wrong",
+                ..verified
+            };
+            for action in [Action::Status, Action::Uninstall] {
+                assert!(exec(&wrong, action).is_err());
+                assert_eq!(*tasks.borrow(), old);
+            }
+            for action in [Action::Install, Action::Uninstall] {
+                fail.set(true);
+                let err = exec(&faulty, action).unwrap_err();
+                assert!(err.to_string().contains("已恢复"), "{os} {err}");
+                assert_eq!(*tasks.borrow(), old);
+                // Checking the original target also verifies both restored files.
+                exec(&verified, Action::Status)?;
+            }
+            exec(&verified, Action::Uninstall)?;
             manage(Action::Uninstall)?;
             let status = manage(Action::Status)?;
             assert!(
@@ -581,6 +930,31 @@ mod tests {
     }
 
     #[test]
+    fn rollback_error_is_visible_and_does_not_skip_earlier_jobs() {
+        let order = RefCell::new(Vec::new());
+        let err = change_all(
+            &["boot", "timer"],
+            |job| {
+                ensure!(*job == "boot", "access denied");
+                Ok(())
+            },
+            |job| {
+                order.borrow_mut().push(job.to_string());
+                ensure!(*job == "boot", "unavailable");
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("恢复未完成")
+                && err.contains("unavailable")
+                && err.contains("access denied")
+        );
+        assert_eq!(*order.borrow(), ["timer", "boot"]);
+    }
+
+    #[test]
     fn leaves_unrelated_units_untouched() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let file = temp.path().join("diskdelta-boot.timer");
@@ -588,6 +962,7 @@ mod tests {
         let scheduler = Scheduler {
             exe: "/bin/diskdelta",
             dir: "/data",
+            verify: false,
             run: &|_| panic!("unexpected command"),
         };
         for action in [Action::Install, Action::Uninstall] {
@@ -598,12 +973,33 @@ mod tests {
     }
 
     #[test]
+    fn foreign_systemd_unit_outside_etc_prevents_all_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let scheduler = Scheduler {
+            exe: "/bin/diskdelta",
+            dir: "/data",
+            verify: false,
+            run: &|cmd| {
+                assert_eq!(cmd.get_args().next().unwrap(), "list-unit-files");
+                Ok(process::Output {
+                    stdout: "diskdelta-timer.service static -\n".into(),
+                    ..Default::default()
+                })
+            },
+        };
+        assert!(scheduler.systemd(Action::Install, temp.path()).is_err());
+        assert_eq!(temp.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn periodic_conflict_is_detected_before_boot_registration() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let scheduler = Scheduler {
             exe: "/usr/local/bin/diskdelta",
             dir: "/data",
+            verify: false,
             run: &|cmd| {
                 // Only a read-only launchd lookup is expected in the preflight.
                 assert_eq!(cmd.get_program(), "/bin/launchctl");
@@ -652,6 +1048,7 @@ mod tests {
         Scheduler {
             exe: path_text(&exe)?,
             dir: "/data $HOME %u",
+            verify: false,
             run: &|_| Ok(process::Output::default()),
         }
         .systemd(Action::Install, root)?;

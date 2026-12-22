@@ -148,7 +148,8 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
         Some("doctor") => config::diagnostics(&config::Config::read(dir)?, dir)?,
         Some("status") => schedule::report(schedule::Action::Status, dir)?,
         Some("install") => schedule::report(schedule::Action::Install, dir)?,
-        Some("uninstall") => schedule::report(schedule::Action::Uninstall, dir)?,
+        Some("preview-uninstall") => schedule::desktop_uninstall(dir, true)?,
+        Some("uninstall-verified") => schedule::desktop_uninstall(dir, false)?,
         _ => anyhow::bail!("缺少操作名称或操作不受支持"),
     };
     Ok(Reply::new(Outcome::Done, lines))
