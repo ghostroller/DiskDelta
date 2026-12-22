@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug, serde::Deserialize)]
+#[serde(default)]
 pub struct Output {
     pub stdout: String,
     pub stderr: String,
     pub exit: i32,
     pub timeout: bool,
+    #[serde(skip)]
     pub truncated: bool,
 }
 
@@ -50,18 +52,41 @@ impl Pipe {
         Self { data, reader }
     }
 
-    fn finish(self) -> Result<(String, bool)> {
+    fn finish(self) -> Result<String> {
         if self.reader.is_finished() {
             self.reader
                 .join()
                 .map_err(|_| anyhow::anyhow!("命令输出读取线程中断"))??;
         }
-        let mut bytes = std::mem::take(&mut *self.data.lock().unwrap());
-        let truncated = bytes.len() > LIMIT;
-        bytes.truncate(LIMIT);
-        let text = String::from_utf8(bytes)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        Ok((text, truncated))
+        let bytes = std::mem::take(&mut *self.data.lock().unwrap());
+        Ok(String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    }
+}
+
+impl Output {
+    pub(crate) fn bounded(mut self) -> Self {
+        fn trim(text: &mut String) -> bool {
+            if text.len() <= LIMIT {
+                return false;
+            }
+            let mut end = LIMIT;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            true
+        }
+        let stream = match (trim(&mut self.stdout), trim(&mut self.stderr)) {
+            (false, false) => return self,
+            (true, true) => "stdout、stderr",
+            (true, false) => "stdout",
+            (false, true) => "stderr",
+        };
+        self.stderr
+            .insert_str(0, &format!("[{stream} 超过 8 MiB，已截断]\n"));
+        self.truncated = true;
+        self
     }
 }
 
@@ -127,23 +152,14 @@ pub fn capture(cmd: &mut Command, seconds: u64) -> Result<Output> {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let (stdout, out_cut) = stdout.finish()?;
-    let (mut stderr, err_cut) = stderr.finish()?;
-    if out_cut || err_cut {
-        let stream = match (out_cut, err_cut) {
-            (true, true) => "stdout、stderr",
-            (true, false) => "stdout",
-            _ => "stderr",
-        };
-        stderr.insert_str(0, &format!("[{stream} 超过 8 MiB，已截断]\n"));
-    }
     Ok(Output {
-        stdout,
-        stderr,
+        stdout: stdout.finish()?,
+        stderr: stderr.finish()?,
         exit,
         timeout,
-        truncated: out_cut || err_cut,
-    })
+        ..Default::default()
+    }
+    .bounded())
 }
 
 pub fn checked(cmd: &mut Command) -> Result<String> {
@@ -190,7 +206,12 @@ fn oversized_output_retains_bounded_evidence() {
     while !pipe.reader.is_finished() {
         thread::yield_now();
     }
-    let (text, truncated) = pipe.finish().unwrap();
-    assert!(truncated);
-    assert_eq!(text.len(), LIMIT);
+    let output = Output {
+        stdout: pipe.finish().unwrap(),
+        ..Default::default()
+    }
+    .bounded();
+    assert!(output.truncated);
+    assert_eq!(output.stdout.len(), LIMIT);
+    assert!(output.stderr.contains("stdout 超过 8 MiB"));
 }

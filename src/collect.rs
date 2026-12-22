@@ -12,6 +12,7 @@ use std::{path::Path, process::Command};
 pub struct Replay {
     pub at: i64,
     pub devices: Vec<Fixture>,
+    pub scan: Option<Output>,
     #[serde(flatten)]
     pub logs: crate::events::Batch,
 }
@@ -71,6 +72,22 @@ pub fn scan_output(scanned: &Result<Scan>) -> Option<&Output> {
 
 pub fn scan(cfg: &Config, replay: Option<&Replay>) -> Result<Scan> {
     if let Some(replay) = replay {
+        if let Some(output) = &replay.scan {
+            let scan = parse_scan(output.clone().bounded())?;
+            for d in &scan.devices {
+                if !replay
+                    .devices
+                    .iter()
+                    .any(|f| f.device.path == d.path && f.device.kind == d.kind)
+                {
+                    return Err(
+                        anyhow::anyhow!("缺少对应的设备回放数据 {} [{}]", d.path, d.kind)
+                            .context(FailedScan(scan.output)),
+                    );
+                }
+            }
+            return Ok(scan);
+        }
         let devices: Vec<_> = replay.devices.iter().map(|f| f.device.clone()).collect();
         return Ok(Scan {
             output: Output {
@@ -143,7 +160,8 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
             exit: f.exit,
             timeout: f.timeout,
             truncated: false,
-        })
+        }
+        .bounded())
     } else {
         process::capture(
             Command::new(&cfg.smartctl).args(smart::args(&device)),
