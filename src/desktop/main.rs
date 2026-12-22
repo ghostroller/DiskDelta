@@ -55,6 +55,7 @@ struct Desktop {
     filter: Filter,
     page: Option<ReadResult>,
     reader: Option<mpsc::Receiver<ReadResult>>,
+    reload_pending: bool,
     edit_dir: Option<String>,
     key: String,
     metrics: bool,
@@ -75,6 +76,7 @@ impl Desktop {
             filter: Default::default(),
             page: None,
             reader: None,
+            reload_pending: false,
             edit_dir: None,
             key: String::new(),
             metrics: false,
@@ -85,9 +87,15 @@ impl Desktop {
         app
     }
     fn reload(&mut self, ctx: &Context) {
+        self.page = None;
+        // Coalesce clicks and navigation into one read of the latest selection.
+        // Never show a reply from an earlier directory or filter.
+        self.reload_pending = self.reader.is_some();
+        if self.reload_pending {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.reader = Some(rx);
-        self.page = None;
         let (source, filter, ctx) = (self.source.clone(), self.filter.clone(), ctx.clone());
         std::thread::spawn(move || {
             let result = load(&source, &filter).map_err(|e| format!("{e:#}"));
@@ -319,7 +327,7 @@ impl Desktop {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.tasks.receive() {
+        if self.tasks.receive() || (self.reader.is_none() && self.reload_pending) {
             self.reload(ctx);
         }
         let before = self.filter.clone();

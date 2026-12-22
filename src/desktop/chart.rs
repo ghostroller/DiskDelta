@@ -4,7 +4,7 @@ use super::{
 };
 use diskdelta::{
     model::local,
-    query::{self, Snapshot},
+    query::{self, Point, Snapshot},
 };
 use eframe::egui::*;
 use std::collections::BTreeSet;
@@ -17,11 +17,47 @@ fn ordinate(value: i128, low: i128, high: i128) -> f32 {
     }
 }
 
+fn nearest(points: &[Point], cursor: f32, x: impl Fn(i64) -> f32) -> Option<&Point> {
+    points.iter().min_by(|a, b| {
+        (x(a.at) - cursor)
+            .abs()
+            .total_cmp(&(x(b.at) - cursor).abs())
+            .then_with(|| a.value.is_some().cmp(&b.value.is_some()))
+    })
+}
+
+fn tooltip(point: &Point, key: &str) -> String {
+    let value = point.value.map_or_else(
+        || "未知".into(),
+        |v| format!("{v} {}", unit_name(&point.unit)),
+    );
+    format!(
+        "#{}   {}   {}\n{} {}   {}",
+        point.id,
+        local(point.at),
+        point.state.label(),
+        metric(key),
+        value,
+        point.break_reason.unwrap_or("")
+    )
+}
+
+fn tick(value: i128, base: Option<i128>) -> String {
+    if let Some(base) = base {
+        format!("+{}", value.abs_diff(base))
+    } else if value.unsigned_abs() > 9_999_999 {
+        format!("{:.2e}", value as f64)
+    } else {
+        value.to_string()
+    }
+}
+
 pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
     let keys: BTreeSet<&str> = history
         .iter()
         .filter(|s| s.valid)
         .flat_map(|s| s.reading.metrics.keys().map(String::as_str))
+        .filter(|k| !k.starts_with("ata_raw_"))
         .collect();
     if !keys.contains(key.as_str()) {
         let Some(first) = [
@@ -85,13 +121,20 @@ pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
     } else {
         let t0 = points.iter().map(|p| p.at).min().unwrap();
         let t1 = points.iter().map(|p| p.at).max().unwrap();
+        let span = high.abs_diff(low);
+        let base = (span > 0
+            && span < 1_000_000
+            && high.unsigned_abs().max(low.unsigned_abs()) >= 10_000_000)
+            .then_some(low);
+        if let Some(base) = base {
+            ui.label(muted(format!("纵轴相对基准值 {base} 的差值")));
+        }
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 195.), Sense::hover());
         let r = outer.shrink2(vec2(10., 22.));
         let r = Rect::from_min_max(r.min + vec2(52., 0.), r.max);
         let painter = ui.painter_at(outer);
         let font = FontId::proportional(12.);
-        let span = high.abs_diff(low);
         let ticks = if span <= 5 { span.max(1) } else { 4 };
         for i in 0..=ticks {
             if span == 0 && i > 0 {
@@ -100,11 +143,7 @@ pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
             let v = low.wrapping_add_unsigned(span / ticks * i + span % ticks * i / ticks);
             let y = r.bottom() - ordinate(v, low, high) * r.height();
             painter.hline(r.x_range(), y, Stroke::new(1.0_f32, LINE));
-            let v = if v.unsigned_abs() > 9999999 {
-                format!("{:.2e}", v as f64)
-            } else {
-                v.to_string()
-            };
+            let v = tick(v, base);
             painter.text(
                 pos2(r.left() - 12., y),
                 Align2::RIGHT_CENTER,
@@ -147,14 +186,9 @@ pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
             nodes.push((cur, point));
             previous = Some(cur);
         }
-        let cursor = response.hover_pos();
-        let closest = cursor.and_then(|m| {
-            nodes
-                .iter()
-                .min_by(|a, b| a.0.distance(m).total_cmp(&b.0.distance(m)))
-        });
+        let closest = response.hover_pos().and_then(|m| nearest(&points, m.x, x));
         for (pos, point) in &nodes {
-            let active = closest.is_some_and(|(_, p)| p.id == point.id);
+            let active = closest.is_some_and(|p| p.id == point.id);
             let color = if point.break_reason.is_some() {
                 WARN
             } else {
@@ -172,21 +206,21 @@ pub fn timeline(ui: &mut Ui, history: &[Snapshot], key: &mut String) {
                 );
             }
         }
-        if let Some((_, p)) = closest {
-            response.on_hover_text(format!(
-                "#{}   {}\n{} {} {}   {}",
-                p.id,
-                local(p.at),
-                metric(key),
-                p.value.unwrap(),
-                unit_name(unit),
-                p.break_reason.unwrap_or("")
-            ));
+        if let Some(p) = closest {
+            response.on_hover_text(tooltip(p, key));
         }
     }
     let breaks: Vec<_> = points
         .iter()
-        .filter_map(|p| p.break_reason.map(|why| format!("#{} {why}", p.id)))
+        .filter_map(|p| {
+            p.break_reason.map(|why| {
+                if why == "采集无效" {
+                    format!("#{} {why}（{}）", p.id, p.state.label())
+                } else {
+                    format!("#{} {why}", p.id)
+                }
+            })
+        })
         .collect();
     if !breaks.is_empty() {
         ui.colored_label(WARN, format!("趋势中断    {}", breaks.join("，")));
@@ -214,4 +248,37 @@ fn fine_changes_on_large_counters_are_visible() {
     let n = 1i128 << 98;
     assert_eq!(ordinate(n + 1, n, n + 2), 0.5);
     assert_eq!(ordinate(-3, -3, -3), 0.5);
+}
+
+#[test]
+fn gap_hover_reports_the_actual_failure_instead_of_a_neighbors_value() {
+    use diskdelta::model::State;
+    let point = |id, state, value| Point {
+        id,
+        at: id * 10,
+        state,
+        value,
+        unit: "count".into(),
+        break_reason: value.is_none().then_some("采集无效"),
+    };
+    for state in [State::Timeout, State::Standby, State::Denied] {
+        let points = [
+            point(1, State::Read, Some(45)),
+            point(2, state, None),
+            point(3, State::Read, Some(46)),
+        ];
+        let p = nearest(&points, 20.1, |t| t as f32).unwrap();
+        let tip = tooltip(p, "media_errors");
+        assert!(tip.contains("未知") && tip.contains(state.label()));
+        assert_eq!(p.id, 2);
+        assert_eq!(nearest(&points, 28., |t| t as f32).unwrap().value, Some(46));
+    }
+}
+
+#[test]
+fn close_large_tick_labels_retain_exact_offsets() {
+    let base = 1i128 << 98;
+    assert_eq!(tick(base, Some(base)), "+0");
+    assert_eq!(tick(base + 1, Some(base)), "+1");
+    assert_eq!(tick(base + 2, Some(base)), "+2");
 }

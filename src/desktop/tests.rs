@@ -201,3 +201,26 @@ fn navigation_icons_and_visible_text_share_a_center_on_scaled_displays() {
         assert_eq!(count, MENU.len());
     }
 }
+
+#[test]
+fn rapid_navigation_coalesces_pending_reads_and_drops_stale_data() {
+    let dir = tempfile::tempdir().unwrap();
+    fixtures(&dir);
+    let ctx = Context::default();
+    setup(&ctx);
+    let mut app = Desktop::new(&ctx, source(&dir));
+    wait(&mut app, &ctx);
+    let (sender, receiver) = mpsc::channel();
+    app.reader = Some(receiver);
+    for _ in 0..100 {
+        app.reload(&ctx);
+    }
+    app.filter.show(Tab::Events, None);
+    app.reload(&ctx);
+    assert!(app.reload_pending && app.page.is_none());
+    assert!(sender.send(Err("stale".into())).is_ok());
+    frame(&mut app, &ctx, 1120., vec![]);
+    assert!(!app.reload_pending && app.page.is_none());
+    wait(&mut app, &ctx);
+    assert_eq!(app.page.unwrap().unwrap().events.len(), 3);
+}
