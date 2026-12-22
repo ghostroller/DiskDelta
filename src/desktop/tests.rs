@@ -52,7 +52,6 @@ fn four_screens_read_real_replay_without_touching_the_live_store() {
     let file = dir.path().join("replay.sqlite");
     let bytes = fs::read(&file).unwrap();
     let ctx = Context::default();
-    setup(&ctx);
     let mut app = Desktop::new(&ctx, source(&dir));
     wait(&mut app, &ctx);
     for (tab, expected) in [
@@ -85,7 +84,6 @@ fn four_screens_read_real_replay_without_touching_the_live_store() {
 fn keyboard_navigation_and_refresh_leave_empty_directory_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::default();
-    setup(&ctx);
     let mut app = Desktop::new(&ctx, source(&dir));
     wait(&mut app, &ctx);
     for key in [Key::Tab, Key::Tab, Key::Enter] {
@@ -145,7 +143,6 @@ fn unconfirmed_only_drive_keeps_health_evidence_on_both_views() {
     engine::check(&mut db, &Default::default(), "manual", Some(&fixture)).unwrap();
     drop(db);
     let ctx = Context::default();
-    setup(&ctx);
     let mut app = Desktop::new(&ctx, source(&dir));
     wait(&mut app, &ctx);
     for tab in [Tab::Overview, Tab::History] {
@@ -207,7 +204,6 @@ fn rapid_navigation_coalesces_pending_reads_and_drops_stale_data() {
     let dir = tempfile::tempdir().unwrap();
     fixtures(&dir);
     let ctx = Context::default();
-    setup(&ctx);
     let mut app = Desktop::new(&ctx, source(&dir));
     wait(&mut app, &ctx);
     let (sender, receiver) = mpsc::channel();

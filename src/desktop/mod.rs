@@ -1,4 +1,3 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
 mod actions;
 mod chart;
 mod data;
@@ -8,52 +7,27 @@ mod overview;
 mod style;
 #[cfg(test)]
 mod tests;
-use clap::Parser;
+pub(crate) use data::Source;
 use data::*;
-use diskdelta::{config, model::local};
+use diskdelta::model::local;
 use eframe::egui::*;
-use std::{path::PathBuf, sync::mpsc};
+use std::sync::mpsc;
 use style::*;
 
-#[derive(Parser)]
-#[command(version, about = "DiskDelta 桌面版")]
-struct Cli {
-    /// 本机数据目录
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
-    /// 只读打开回放库并禁用所有实机操作
-    #[arg(long)]
-    offline: bool,
-}
-
-fn main() -> eframe::Result {
-    let cli = Cli::parse();
-    let dir = cli.data_dir.unwrap_or_else(config::default_dir);
-    let source = Source {
-        dir: std::path::absolute(&dir).unwrap_or(dir),
-        offline: cli.offline,
-    };
-    let options = eframe::NativeOptions {
+pub(crate) fn options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1120., 760.])
             .with_min_inner_size([840., 570.]),
         ..Default::default()
-    };
-    eframe::run_native(
-        "DiskDelta",
-        options,
-        Box::new(move |cc| {
-            setup(&cc.egui_ctx);
-            Ok(Box::new(Desktop::new(&cc.egui_ctx, source)))
-        }),
-    )
+    }
 }
 
 type ReadResult = Result<Page, String>;
-struct Desktop {
+pub(crate) struct Desktop {
     source: Source,
     filter: Filter,
-    page: Option<ReadResult>,
+    pub(crate) page: Option<ReadResult>,
     reader: Option<mpsc::Receiver<ReadResult>>,
     reload_pending: bool,
     edit_dir: Option<String>,
@@ -70,7 +44,8 @@ const MENU: [(Tab, &str, Icon); 4] = [
 ];
 
 impl Desktop {
-    fn new(ctx: &Context, source: Source) -> Self {
+    pub(crate) fn new(ctx: &Context, source: Source) -> Self {
+        setup(ctx);
         let mut app = Self {
             source,
             filter: Default::default(),

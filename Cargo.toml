@@ -8,7 +8,12 @@ default-run = "diskdelta"
 
 [[bin]]
 name = "diskdelta-gui"
-path = "src/desktop/main.rs"
+path = "src/gui.rs"
+required-features = ["gui"]
+
+[[example]]
+name = "desktop-smoke"
+path = "scripts/desktop-smoke.rs"
 required-features = ["gui"]
 
 [features]
