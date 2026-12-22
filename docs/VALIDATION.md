@@ -1,25 +1,46 @@
 # 验证记录
 
-验证日期为 2026-12-22。对应 DiskDelta 0.1.0，规则 v1，数据库 schema 4。验证期间没有安装、启动或卸载宿主机上的任何系统计划，没有发出真实测试通知。
+复审日期为 2026-12-22。对应 DiskDelta 0.1.0，判断规则 v2，数据库版本 5。复审基线为 `55a9cdd`，修订后的程序为 `e6c0c3e`。验证期间没有安装、启动或卸载宿主机上的任何系统计划，没有发出真实测试通知。
+
+## 逐项复审
+
+对照[需求清单](../DiskDelta-Requirements.md)检查采集流程、五项功能和交付范围。下表列出修正及代表性回归，文档末尾单列需要实机复核的部分。
+
+| 检查项 | 修正与验证 |
+| --- | --- |
+| 采集与身份 | 枚举部分失败时继续处理可读盘，遗漏的槽位不判为掉盘。区分枚举消失与查询时未找到，后者遵守重试间隔。拒绝把权限、待机或超时返回的零星字段当作有效基线。回归包括 `partial_scan_does_not_turn_omitted_slots_into_disconnections` 和 `enumerated_but_missing_device_respects_retry_deadline`。 |
+| 存储与排查 | 版本 5 记录路径身份连续区间及 I/O 观察状态。使用版本 4 的临时库升级并重复打开，验证原始快照、历史事件、待发通知与外键。配置解析失败时仍可查证据和补发通知，离线模式阻止调用实机诊断。见 `migrate_v4_retains_pending_notifications_and_verified_history` 和 `invalid_configuration_cannot_hide_stored_evidence`。 |
+| F1 系统计划与投递 | 安装前检查同名冲突，修正 systemd 路径引用和 Unix 任务文件权限，限制 Linux 投递到活动本地图形会话。快速重启不能沿用重启前的定时检查。见 `periodic_conflict_is_detected_before_boot_registration`、`quick_restart_does_not_suppress_the_independent_boot_check` 和通知失败重试测试。 |
+| F2 趋势与健康证据 | 保留来自不同读取命令的 NVMe 警告位，区分 ATA 原值与可解释的计数。精确比较两段速率，超出支持范围的计数保留原始值。时钟回拨仍保留当前警告，停止推断变化。见 `never_round_or_wrap_large_counters_and_keep_both_warning_sources`、`rates_compare_exactly_even_beyond_f64_integer_precision`。 |
+| F3 增量日志 | 检查空日志的权限提示和失效游标，隔离损坏记录。过滤超时配置文本，保留控制器级故障。延迟日志只在盘身份和路径连续时归盘，重复序列号、断开和替换有独立回归。见 `delayed_log_batch_uses_continuous_identity_and_stops_at_replacement` 和 `ambiguous_serial_and_disconnect_do_not_reassign_events`。 |
+| F4 快照差异 | 失败值按未知处理，逆序比较保留有符号差值，避免误报增长或重置。异常视图同时考虑前后两次证据。见 `rollback_and_reverse_diff_do_not_invent_growth_or_reset`、`incomplete_capture_cannot_supply_deltas_in_an_explicit_diff`。 |
+| F5 频率与提醒 | 日志缺口不增加 I/O 观察期稳定次数，新增单次错误会清零稳定次数。仅事件触发观察时也按定时任务所在分钟计算复查时间。时钟回拨时相同提醒重新计时，变更的警告仍立即投递。见 `io_watch_requires_available_logs_and_a_clean_streak`、`late_timer_keeps_the_next_io_recheck_on_the_calendar_tick` 和时钟校正回放。 |
+| 资源与异常退出 | 每批复用盘身份信息，避免原样回写。单个输出流超过 8 MiB 时报告失败。Unix 子进程及继承管道的后代超时后按进程组清理。实测 6 秒的继承管道用例按 1 秒超时退出，Windows 后代进程行为待实测。 |
+| 交付范围 | 核对命令、三平台构建配置、依赖检查、配置样例及九项回放。保持本机只读采集和系统计划唤起，未加入权限隔离架构、跨系统历史追踪、固件预警或 GUI。 |
 
 ## 本次覆盖
 
 | 环境 | 实际执行 | 结果与边界 |
 | --- | --- | --- |
-| macOS 15.7.2，Apple Silicon，Rust 1.97.0 | 原生 Debug 测试、fmt、Clippy、Release 构建、smartctl 7.5、ioreg、Unified Log 和调度状态查询 | 29 个模块测试和 17 个 CLI 集成测试全部通过。实机读取一块内置 NVMe。查询时没有匹配的真实故障日志，解析及关联使用模拟样本验证 |
-| macOS x86_64 | 交叉构建 Release，在 Apple Silicon 的 Rosetta 下运行测试 | 46/46 通过。未在 Intel Mac 上测硬件 |
-| Linux ARM64 | Docker 中的 Rust 1.97.1 Bookworm 镜像，断网、仅只读挂载源码副本和已锁定依赖，编译、测试、Release 构建和版本查询 | 46/46 通过，输出 diskdelta 0.1.0。未挂载宿主机物理设备、journal 或桌面，未启动 systemd |
-| Windows x86_64 GNU | MinGW 交叉编译 Release、Clippy、`cargo test --no-run` | 程序和两个测试可执行文件编译通过。没有执行 Windows 二进制，也没有验证 MSVC |
+| macOS 15.7.2，Apple Silicon，Rust 1.97.0 | 原生 Debug 测试、fmt、Clippy、Release 构建、smartctl 7.5、ioreg、Unified Log 和调度状态查询 | 47 个模块测试和 26 个 CLI 集成测试全部通过。实机读取一块内置 NVMe。查询时没有匹配的真实故障日志，解析及关联使用模拟样本验证 |
+| macOS x86_64 | 交叉构建 Release，在 Apple Silicon 的 Rosetta 下运行测试 | 73/73 通过。未在 Intel Mac 上测硬件 |
+| Linux ARM64 | Docker 中的 Rust 1.97.1 Bookworm 镜像。只读挂载源码副本和锁定依赖，Cargo 离线测试和 Release 构建。容器内下载解包 Debian systemd 252.39 工具 | 48 个模块测试和 26 个 CLI 测试全部通过，含 `systemd-analyze verify` 校验临时生成的四个任务文件。另用真实 journalctl 读取合成日志。未挂载物理设备、宿主 journal 或桌面，未启动 systemd |
+| Windows x86_64 GNU | MinGW 交叉编译 Release、Clippy、`cargo test --no-run` | 程序和两个测试可执行文件编译通过。未实际运行 Windows 二进制或 PowerShell 脚本，也没有验证 MSVC |
 | GitHub Actions | 已添加 [CI 矩阵](../.github/workflows/ci.yml)，本地检查 YAML 和步骤 | 未推送或触发远端工作流。目标包括 Linux、macOS 和 Windows MSVC |
 
 ### 实机检查记录
 
 1. 非打开式扫描返回一条 Apple NVMe IOService 路径。受限沙箱内打开失败时保留错误和未确认记录，退出码 2 不足以断言具体权限原因。在普通系统环境只读采集成功。
 2. smartctl JSON 缺容量。通过 ioreg 的型号、序列号和唯一整盘节点补全后，连续两次检查落到同一盘 ID。原始 SMART 输出保持原样，能读取健康状态、介质错误、温度、寿命消耗、备用空间和使用背景。
-3. 在本地测试库从 schema 1 迁移到 4，早期快照仍能对比。最终 `PRAGMA integrity_check` 返回 ok，`PRAGMA foreign_key_check` 无结果。测试库位于忽略的构建目录，未将真实设备信息写入仓库。
+3. 实机临时库中先后写入 v1 和 v2 判断的快照，盘 ID 一致，能跨规则版本对比读写计数。最终 `PRAGMA integrity_check` 返回 ok，`PRAGMA foreign_key_check` 无结果。测试库位于忽略的构建目录，未将真实设备信息写入仓库。
 4. 早期 24 小时 Unified Log 查询曾超时，叠加进程参数的版本也曾触及输出上限。修订后通过单一内核存储谓词、短首轮区间与分段游标读取。末两组手动与定时检查都成功推进游标，每组各产生一条手动快照和零条额外定时快照。
-5. 本机 Release 版在已有游标时，用 `/usr/bin/time -l` 单次测得手动检查耗时 1.81 秒，随后未到期的定时检查耗时 0.67 秒。两次 maximum resident set size 分别为 58,720,256 和 50,151,424 字节，包含系统命令执行环境的影响。这组数据只反映当前机器和当前日志量，不能代表冷启动或其他平台。命令完成即退出。
+5. 本机 Release 版在已有游标时，用 `/usr/bin/time -l` 单次测得手动检查耗时 1.59 秒，随后未到期的定时检查耗时 0.68 秒。两次 maximum resident set size 分别为 52,396,032 和 45,989,888 字节，包含系统命令执行环境的影响。这组数据只反映当前机器和当前日志量，不能代表冷启动或其他平台。命令完成即退出。
 6. 两个 macOS plist 模板经 plutil 校验。只读 `schedule status` 显示两个任务均未安装和加载。模拟调度器用临时目录、内存任务集合以及命令参数检查代替真实服务管理。
+
+### 隔离环境与资源对照
+
+- Linux 容器内用 `systemd-journal-remote` 写入六条合成内核 I/O 错误，确认 `journalctl --cursor` 会包含游标指向的记录。Release 版依次手动检查、定时检查，六条事件各保存一次。事件都早于首次身份确认，全部留在主机时间线。模拟 smartctl 的设备读取计数为一次。
+- 同一台 Apple Silicon 主机对比两版 Release。各用空临时库回放 128 块同型号、序列号不同、计数不变的模拟 NVMe，连续六次手动检查后再做六次未到期定时检查。每组去掉首次，取其余五次墙钟时间中位数，含进程启动、JSON 读取及 SQLite 写入。手动检查从 35.3 ms 降至 18.8 ms，定时检查从 14.3 ms 变为 14.1 ms。样本不包含设备、日志或通知调用，不能用于估计实际硬盘响应时间。
 
 ## 验收回放
 
