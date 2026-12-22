@@ -1,0 +1,236 @@
+//! Exercise the hidden request protocol with temporary storage, synthetic
+//! captures and an in-process notification sink. Never call native services.
+use anyhow::{Result, bail};
+use diskdelta::{
+    collect::Replay,
+    config::Config,
+    control::{self, Outcome, Reply},
+    db, engine,
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn desktop(dir: &Path, args: &[&str]) -> Reply {
+    let output = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("desktop")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Parsing the entire stream rejects any accidental ordinary CLI output.
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn rejects_version_offline_and_unknown_operations_before_any_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("没有数据 here");
+    for (args, expected) in [
+        (
+            vec![concat!(env!("CARGO_PKG_VERSION"), "-other"), "flush"],
+            "版本不匹配",
+        ),
+        (vec![VERSION, "flush", "--offline"], "离线回放"),
+        (vec![VERSION, "bogus"], "不受支持"),
+        (vec![VERSION], "缺少操作"),
+    ] {
+        let reply = desktop(&dir, &args);
+        assert_eq!(reply.outcome, Outcome::Failed);
+        assert_eq!(reply.run, None);
+        assert!(reply.lines.join("").contains(expected));
+        assert!(!dir.exists());
+    }
+    let help = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--help")
+        .output()?;
+    assert!(!String::from_utf8(help.stdout)?.contains("desktop"));
+    Ok(())
+}
+
+#[test]
+fn contention_skips_both_writers_and_invalid_config_cannot_claim_a_run() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    // Also prevents a real check if the lock behavior regresses.
+    fs::write(dir.join("config.toml"), "watch_minutes = 0")?;
+    let lock = fs::File::create(dir.join("diskdelta.lock"))?;
+    lock.lock()?;
+    for op in ["check", "flush"] {
+        let r = desktop(dir, &[VERSION, op]);
+        assert_eq!(r.outcome, Outcome::Skipped);
+        assert_eq!(r.run, None);
+        assert!(!dir.join("diskdelta.sqlite").exists());
+    }
+    drop(lock);
+    let failed = desktop(dir, &[VERSION, "check"]);
+    assert_eq!(failed.outcome, Outcome::Failed);
+    assert_eq!(failed.run, None);
+    assert!(failed.lines.join("").contains("config.toml"));
+    let flushed = desktop(dir, &[VERSION, "flush"]);
+    assert_eq!(flushed.outcome, Outcome::Done);
+    assert!(flushed.lines.join("").contains("待投递 0"));
+    assert!(!dir.join("replay.sqlite").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_diagnostics_do_not_mix_json_with_human_output() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let tool = dir.join("模拟 SMART");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+case "$*" in
+    -V) echo 'synthetic 1' ;;
+    '--scan -j') echo '{"devices":[{"name":"fake"}]}' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        dir.join("config.toml"),
+        format!(
+            "smartctl = {}",
+            toml::Value::String(tool.display().to_string())
+        ),
+    )?;
+    let ok = desktop(dir, &[VERSION, "doctor"]);
+    assert_eq!(ok.outcome, Outcome::Done);
+    assert!(ok.lines.join("").contains("扫描发现 1 个设备路径"));
+    fs::write(
+        dir.join("config.toml"),
+        "smartctl = '/definitely-missing/diskdelta-smartctl-fixture'",
+    )?;
+    let fail = desktop(dir, &[VERSION, "doctor"]);
+    assert_eq!(fail.outcome, Outcome::Failed);
+    assert!(fail.lines.join("").contains("无法启动"));
+    assert!(!dir.join("diskdelta.sqlite").exists());
+    Ok(())
+}
+
+fn drive() -> Value {
+    json!({"path":"A","kind":"sat","raw":{
+        "model_name":"Fixture","serial_number":"A","user_capacity":{"bytes":4096},
+        "smart_status":{"passed":true},"temperature":{"current":30}
+    }})
+}
+
+fn run(db: &mut rusqlite::Connection, input: Value) -> Result<Reply> {
+    let fixture: Replay = serde_json::from_value(input)?;
+    control::check(
+        db,
+        |db| engine::check(db, &Config::default(), "manual", Some(&fixture)),
+        |_| Ok(()),
+    )
+}
+
+#[test]
+fn reports_only_new_records_with_per_disk_status_and_previous_valid_time() -> Result<()> {
+    let mut db = db::open(Path::new(":memory:"))?;
+    let first = run(&mut db, json!({"at":0,"devices":[drive()]}))?;
+    assert_eq!((first.outcome, first.run), (Outcome::Done, Some(1)));
+    assert!(first.lines.join("").contains("已读取"));
+    let mut failed = drive();
+    failed["timeout"] = json!(true);
+    let mut other = drive();
+    other["path"] = json!("B");
+    other["raw"]["serial_number"] = json!("B");
+    let partial = run(&mut db, json!({"at":60,"devices":[failed,other]}))?;
+    assert_eq!((partial.outcome, partial.run), (Outcome::Partial, Some(2)));
+    for text in [
+        "运行 #2",
+        "上次有效读数 #1",
+        "超时",
+        "Fixture / B",
+        "已读取",
+    ] {
+        assert!(
+            partial.lines.join("").contains(text),
+            "{text}: {:?}",
+            partial.lines
+        );
+    }
+    let gap = run(
+        &mut db,
+        json!({"at":90,"devices":[drive(),other],"gaps":["denied"]}),
+    )?;
+    assert_eq!((gap.outcome, gap.run), (Outcome::Partial, Some(3)));
+    assert!(gap.lines.join("").contains("日志覆盖缺口"));
+    assert!(gap.lines.join("").contains("denied"));
+    let no_run = control::check(&mut db, |_| Ok(()), |_| Ok(())).unwrap_err();
+    assert!(no_run.to_string().contains("未生成新的运行记录"));
+    let invalid = control::check(&mut db, |_| bail!("cannot commit"), |_| Ok(())).unwrap_err();
+    assert!(invalid.to_string().contains("cannot commit"));
+    Ok(())
+}
+
+#[test]
+fn distinguishes_partial_scan_and_total_scan_failure_with_committed_diagnostics() -> Result<()> {
+    let mut db = db::open(Path::new(":memory:"))?;
+    let partial = run(
+        &mut db,
+        json!({"at":0,"devices":[drive()],"scan":{
+            "stdout":json!({"devices":[{"name":"A","type":"sat"}]}).to_string(),
+            "stderr":"bridge error","exit":2
+        }}),
+    )?;
+    assert_eq!((partial.outcome, partial.run), (Outcome::Partial, Some(1)));
+    assert!(partial.lines.join("").contains("bridge error"));
+    let failure = run(
+        &mut db,
+        json!({"at":30,"devices":[],"scan":{
+            "stdout":"broken","stderr":"no permission","exit":1
+        }}),
+    )?;
+    assert_eq!((failure.outcome, failure.run), (Outcome::Failed, Some(2)));
+    assert!(failure.lines.join("").contains("no permission"));
+    let empty = run(&mut db, json!({"at":60,"devices":[]}))?;
+    assert_eq!((empty.outcome, empty.run), (Outcome::Failed, Some(3)));
+    Ok(())
+}
+
+#[test]
+fn undelivered_notifications_remain_pending_and_can_be_flushed() -> Result<()> {
+    let mut db = db::open(Path::new(":memory:"))?;
+    let mut hot = drive();
+    hot["raw"]["temperature"]["op_limit_max"] = json!(25);
+    let fixture: Replay = serde_json::from_value(json!({"at":5,"devices":[hot]}))?;
+    let reply = control::check(
+        &mut db,
+        |db| engine::check(db, &Config::default(), "manual", Some(&fixture)),
+        |_| bail!("no session"),
+    )?;
+    assert_eq!((reply.outcome, reply.run), (Outcome::Partial, Some(1)));
+    assert!(reply.lines.join("").contains("no session"));
+    let blocked = control::flush(&db, |_| bail!("no session"))?;
+    assert_eq!(blocked.outcome, Outcome::Failed);
+    assert!(blocked.lines.join("").contains("待投递 1"));
+    let sent = control::flush(&db, |_| Ok(()))?;
+    assert_eq!(sent.outcome, Outcome::Done);
+    assert!(sent.lines.join("").contains("本次补发 1 条，待投递 0 条"));
+    Ok(())
+}
+
+#[test]
+fn one_batch_does_not_claim_to_have_delivered_the_entire_queue() -> Result<()> {
+    let db = db::open(Path::new(":memory:"))?;
+    for i in 0..21 {
+        diskdelta::alerts::enqueue(&db, i, None, None, "fixture")?;
+    }
+    let sent = control::flush(&db, |_| Ok(()))?;
+    assert_eq!(sent.outcome, Outcome::Partial);
+    assert!(sent.lines.join("").contains("本次补发 20 条，待投递 1 条"));
+    Ok(())
+}

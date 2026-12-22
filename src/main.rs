@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use diskdelta::control::{self, Outcome, Reply};
 use diskdelta::{alerts, collect, config, db, engine, events, history, notify, schedule};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser)]
 #[command(version, about = "本机硬盘健康变化检查")]
@@ -18,6 +22,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(hide = true)]
+    Desktop {
+        version: Option<String>,
+        op: Option<String>,
+    },
     /// 立即执行一次检查，正常时静默
     Check {
         /// 从 JSON 文件回放，写入独立回放库
@@ -67,8 +76,92 @@ enum Action {
     Doctor,
 }
 
+fn data_file(dir: &Path, offline: bool) -> Result<PathBuf> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("无法创建 {}，请检查权限或使用 --data-dir", dir.display()))?;
+    Ok(dir.join(if offline {
+        "replay.sqlite"
+    } else {
+        "diskdelta.sqlite"
+    }))
+}
+
+fn open(file: &Path) -> Result<rusqlite::Connection> {
+    db::open(file).with_context(|| format!("无法打开 {}，请检查权限及数据库版本", file.display()))
+}
+
+fn lock(file: &Path, boot: bool) -> Result<Option<fs::File>> {
+    let path = file.with_extension("lock");
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("无法打开检查锁，请确认 {} 的读写权限", path.display()))?;
+    // A boot arriving during a timer must still get a chance to check the other disks.
+    if boot {
+        lock.lock()?;
+    } else {
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    Ok(Some(lock))
+}
+
+fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> {
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    ensure!(
+        version == Some(VERSION),
+        "版本不匹配，桌面版 {}，CLI {VERSION}。请使用同版本的配套程序",
+        version.unwrap_or("未知")
+    );
+    ensure!(!cli.offline, "离线回放禁止执行实机操作");
+    let dir = cli
+        .data_dir
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("桌面请求必须明确指定 --data-dir")?;
+    let lines = match op {
+        Some("check" | "flush") => {
+            let file = data_file(dir, false)?;
+            let Some(_guard) = lock(&file, false)? else {
+                return Ok(Reply::new(
+                    Outcome::Skipped,
+                    vec!["已有检查或通知补发正在运行，本次已跳过".into()],
+                ));
+            };
+            let mut db = open(&file)?;
+            if op == Some("flush") {
+                return control::flush(&db, notify::send);
+            }
+            let cfg = config::Config::read(dir)?;
+            return control::check(
+                &mut db,
+                |db| engine::check(db, &cfg, "manual", None),
+                notify::send,
+            );
+        }
+        Some("doctor") => config::diagnostics(&config::Config::read(dir)?, dir)?,
+        Some("status") => schedule::report(schedule::Action::Status, dir)?,
+        Some("install") => schedule::report(schedule::Action::Install, dir)?,
+        Some("uninstall") => schedule::report(schedule::Action::Uninstall, dir)?,
+        _ => anyhow::bail!("缺少操作名称或操作不受支持"),
+    };
+    Ok(Reply::new(Outcome::Done, lines))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Action::Desktop { version, op } = &cli.action {
+        let reply = desktop(&cli, version.as_deref(), op.as_deref())
+            .unwrap_or_else(|error| Reply::new(Outcome::Failed, vec![format!("{error:#}")]));
+        println!("{}", serde_json::to_string(&reply)?);
+        return Ok(());
+    }
     let dir = cli.data_dir.unwrap_or_else(config::default_dir);
     if let Action::Schedule(action) = cli.action {
         ensure!(!cli.offline, "回放模式禁止更改调度");
@@ -93,37 +186,17 @@ fn main() -> Result<()> {
             ),
         "离线检查需指定 --replay"
     );
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("无法创建 {}，请检查权限或使用 --data-dir", dir.display()))?;
-    let file = dir.join(if cli.offline || replay {
-        "replay.sqlite"
-    } else {
-        "diskdelta.sqlite"
-    });
+    let file = data_file(&dir, cli.offline || replay)?;
     let _guard = if matches!(cli.action, Action::Check { .. } | Action::Flush) {
-        let lock = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(file.with_extension("lock"))
-            .with_context(|| format!("无法打开检查锁，请确认 {} 的读写权限", dir.display()))?;
-        // A boot arriving during a timer must still get a chance to check the other disks.
-        if matches!(&cli.action,Action::Check{trigger,..} if trigger=="boot") {
-            lock.lock()?;
-        } else {
-            match lock.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
-        }
+        let boot = matches!(&cli.action,Action::Check{trigger,..} if trigger=="boot");
+        let Some(lock) = lock(&file, boot)? else {
+            return Ok(());
+        };
         Some(lock)
     } else {
         None
     };
-    let mut db = db::open(&file)
-        .with_context(|| format!("无法打开 {}，请检查权限及数据库版本", file.display()))?;
+    let mut db = open(&file)?;
     match cli.action {
         Action::Check { replay, trigger } => {
             let cfg = config::Config::read(&dir)?;
@@ -158,7 +231,7 @@ fn main() -> Result<()> {
                 .context("未找到快照")?;
             print!("{raw}");
         }
-        Action::Doctor => unreachable!(),
+        Action::Doctor | Action::Desktop { .. } => unreachable!(),
     }
     Ok(())
 }

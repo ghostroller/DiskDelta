@@ -4,6 +4,7 @@ pub mod analysis;
 pub mod cadence;
 pub mod collect;
 pub mod config;
+pub mod control;
 pub mod db;
 pub mod engine;
 pub mod events;

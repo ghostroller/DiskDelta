@@ -1,0 +1,165 @@
+//! Versioned desktop/CLI protocol. A process exit alone never confirms a check.
+use crate::{
+    alerts,
+    model::{State, local},
+    query,
+};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
+pub enum Outcome {
+    Done,
+    Partial,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Reply {
+    pub outcome: Outcome,
+    pub run: Option<i64>,
+    pub lines: Vec<String>,
+}
+
+impl Reply {
+    pub fn new(outcome: Outcome, lines: Vec<String>) -> Self {
+        Self {
+            outcome,
+            run: None,
+            lines,
+        }
+    }
+}
+
+/// Caller holds the normal CLI check lock from before this call until return.
+/// A failed scan can commit a diagnostic run. A pre-commit failure cannot.
+pub fn check(
+    db: &mut Connection,
+    collect: impl FnOnce(&mut Connection) -> Result<()>,
+    send: impl Fn(&str) -> Result<()>,
+) -> Result<Reply> {
+    let previous: i64 = db.query_row("SELECT coalesce(max(id),0) FROM runs", [], |r| r.get(0))?;
+    let result = collect(db);
+    let delivery = alerts::flush(db, send);
+    let run: Option<(i64, i64, String, String)> = db
+        .query_row(
+            "SELECT id,at,problem,log_gap FROM runs
+             WHERE id>? AND trigger='manual' ORDER BY id LIMIT 1",
+            [previous],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, at, problem, gap)) = run else {
+        result?;
+        anyhow::bail!("本次检查未生成新的运行记录，无法确认完成。请检查数据目录和写入权限");
+    };
+    let mut lines = vec![format!("运行 #{id}  {}", local(at))];
+    let mut incomplete = !problem.is_empty() || !gap.is_empty();
+    if !problem.is_empty() {
+        lines.push(format!("{problem}。请检查 smartctl、访问权限及设备连接"));
+    }
+    if !gap.is_empty() {
+        lines.push(format!("{gap}。请检查系统日志访问权限和保留范围"));
+    }
+    let mut readable = false;
+    let mut skipped = false;
+    for snapshot in query::run_snapshots(db, id)? {
+        let reading = snapshot.reading;
+        let state = reading.state;
+        readable |= snapshot.valid;
+        skipped |= state == State::Standby;
+        incomplete |= state != State::Read || snapshot.disk.is_none();
+        let disk = snapshot
+            .disk
+            .map_or_else(|| "待确认".into(), |n| format!("盘 {n}"));
+        let advice = match state {
+            State::Read if snapshot.disk.is_none() => "请核对型号、序列号和容量",
+            State::Read => "",
+            State::Standby => "已跳过休眠盘，唤醒后可重新检查",
+            State::Denied => "请核对当前账户的设备读取权限",
+            State::Unsupported => "请核对设备或 USB 桥接芯片的 SMART 支持",
+            State::Missing => "请核对设备连接及路径",
+            State::Timeout => "请检查线缆、控制器和查询超时配置",
+            State::Partial | State::Failed => "请查看原始输出，核对 smartctl 和设备访问权限",
+        };
+        let mut description = format!(
+            "{disk}  {}  {}  快照 #{}  {}  {}  {}  {advice}",
+            reading.identity.label(),
+            snapshot.path,
+            snapshot.id,
+            state.label(),
+            reading.detail,
+            snapshot.reason
+        );
+        if !snapshot.valid
+            && let Some(disk) = snapshot.disk
+        {
+            let last: Option<(i64, i64)> = db
+                .query_row(
+                    "SELECT id,at FROM snapshots
+                     WHERE disk=? AND valid AND id<? ORDER BY id DESC LIMIT 1",
+                    (disk, snapshot.id),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((previous, at)) = last {
+                description.push_str(&format!("  上次有效读数 #{previous}  {}", local(at)));
+            }
+        }
+        lines.push(description.trim_end().to_string());
+    }
+    if let Err(error) = delivery {
+        incomplete = true;
+        lines.push(format!("通知暂未投递，已留待补发。{error:#}"));
+    }
+    let outcome = if let Err(error) = result {
+        if problem != format!("{error:#}") {
+            lines.push(format!("检查失败。{error:#}"));
+        }
+        Outcome::Failed
+    } else if !readable && !skipped {
+        lines.push("本次没有取得有效的 SMART 数据。".into());
+        Outcome::Failed
+    } else if incomplete {
+        Outcome::Partial
+    } else {
+        Outcome::Done
+    };
+    Ok(Reply {
+        outcome,
+        run: Some(id),
+        lines,
+    })
+}
+
+pub fn flush(db: &Connection, send: impl Fn(&str) -> Result<()>) -> Result<Reply> {
+    let pending = || {
+        db.query_row(
+            "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let before = pending()?;
+    let result = alerts::flush(db, send);
+    let after = pending()?;
+    let sent = before - after;
+    let mut lines = vec![format!("本次补发 {sent} 条，待投递 {after} 条")];
+    let outcome = if let Err(error) = result {
+        lines.push(format!(
+            "通知投递失败，请登录本机桌面并检查通知权限。{error:#}"
+        ));
+        if sent == 0 {
+            Outcome::Failed
+        } else {
+            Outcome::Partial
+        }
+    } else if after > 0 {
+        Outcome::Partial
+    } else {
+        Outcome::Done
+    };
+    Ok(Reply::new(outcome, lines))
+}
