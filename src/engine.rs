@@ -222,14 +222,14 @@ fn save(
     } else if !r.valid() {
         Some(start + cfg.retry_minutes * 60)
     } else if disk.is_none() {
-        Some(
-            c.at + 60
-                * if r.warnings.is_empty() {
-                    cfg.normal_minutes
-                } else {
-                    cfg.watch_minutes
-                },
-        )
+        // Route the next read by slot only. Threshold warnings are derived
+        // during analysis, not necessarily in the original SMART status.
+        let minutes = if report.warnings.is_empty() {
+            cfg.normal_minutes
+        } else {
+            cfg.watch_minutes
+        };
+        Some(start + minutes * 60)
     } else {
         None
     };

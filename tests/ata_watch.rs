@@ -196,3 +196,39 @@ fn ata_failed_attribute_includes_normalized_values_and_threshold() {
         assert!(warning.contains(expected), "{expected}: {warning}");
     }
 }
+
+#[test]
+fn unidentified_temperature_alert_rechecks_only_when_due_without_lending_history() {
+    let lab = Replay::new();
+    let mut unknown = thresholds(50, 35, 70);
+    unknown["raw"]["serial_number"] = Value::Null;
+    let warning = lab.read(0, unknown.clone(), "manual");
+    assert!(warning.contains("温度") && warning.contains("待确认"));
+    let query = |sql| {
+        lab.db()
+            .query_row::<i64, _, _>(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(query("SELECT retry_at FROM slots"), 1800);
+    lab.read(1799, unknown.clone(), "timer");
+    assert_eq!(query("SELECT count(*) FROM snapshots"), 1);
+    // The task actually wakes a few seconds after its calendar minute.
+    lab.read(1812, unknown, "timer");
+    assert_eq!(query("SELECT retry_at FROM slots"), 3600);
+    assert_eq!(
+        query("SELECT count(*) FROM snapshots WHERE disk IS NULL"),
+        2
+    );
+    assert_eq!(query("SELECT count(*) FROM disks"), 0);
+    lab.read(3600, thresholds(1, 99, 29), "timer");
+    assert_eq!(lab.watch(), (false, 0));
+    assert_eq!(
+        query("SELECT count(*) FROM snapshots WHERE disk=1 AND reason LIKE '%建立基线%'"),
+        1
+    );
+    assert_eq!(query("SELECT due FROM disks"), 25200);
+    assert_eq!(
+        query("SELECT count(*) FROM snapshots WHERE disk IS NULL"),
+        2
+    );
+}
