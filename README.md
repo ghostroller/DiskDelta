@@ -3,7 +3,7 @@
 DiskDelta v0.2.1 追踪本机硬盘的 SMART 变化和系统存储异常。桌面版按需打开，命令行版可独立运行。系统计划唤起 CLI，串行读取到期盘、增量读取日志、保存快照并按需通知，完成后退出。手动检查所有可枚举的盘。正常检查无输出。
 
 - [桌面版](#桌面版) · [安装与检查](#安装与检查) · [运行与排查](#运行与排查) · [判断规则](#判断规则) · [离线回放](#离线回放)
-- [需求与验收清单](DiskDelta-Requirements.md) · [v0.2.1 修复与交付计划](docs/PLAN.md) · [测试结果和实机待验项](docs/VALIDATION.md)
+- [需求与验收清单](DiskDelta-Requirements.md) · [v0.2.2 建议计划与已有交付记录](docs/PLAN.md) · [测试结果和实机待验项](docs/VALIDATION.md)
 
 ![三份示例回放中的介质错误变化和同盘超时](docs/images/overview.png)
 
