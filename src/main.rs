@@ -214,8 +214,9 @@ fn main() -> Result<()> {
         "离线检查需指定 --replay"
     );
     let file = data_file(&dir, cli.offline || replay)?;
+    let boot = matches!(&cli.action, Action::Check { trigger, .. } if trigger == "boot");
+    let requested_at = (boot && !replay).then(|| chrono::Utc::now().timestamp());
     let _guard = if matches!(cli.action, Action::Check { .. } | Action::Flush) {
-        let boot = matches!(&cli.action,Action::Check{trigger,..} if trigger=="boot");
         let Some(lock) = lock(&file, boot)? else {
             return Ok(());
         };
@@ -234,7 +235,8 @@ fn main() -> Result<()> {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let result = engine::check(&mut db, &cfg, &trigger, input.as_ref());
+            let result =
+                engine::check_requested(&mut db, &cfg, &trigger, input.as_ref(), requested_at);
             let messages = diagnostics(&db, previous);
             if input.is_none()
                 && let Err(e) = alerts::flush(&db, notify::send)

@@ -14,6 +14,18 @@ pub fn check(
     trigger: &str,
     replay: Option<&Replay>,
 ) -> Result<()> {
+    check_requested(db, cfg, trigger, replay, None)
+}
+
+/// Only boot coalescing uses the pre-lock request time. Run timestamps,
+/// deadlines and log reads still use the clock after the lock is acquired.
+pub fn check_requested(
+    db: &mut Connection,
+    cfg: &Config,
+    trigger: &str,
+    replay: Option<&Replay>,
+    requested_at: Option<i64>,
+) -> Result<()> {
     let clock = || replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
     let now = clock();
     if replay.is_none()
@@ -26,7 +38,8 @@ pub fn check(
     let out = collect::scan_output(&scanned);
     let (captures, problem) = match &scanned {
         Ok(scan) => {
-            let captures = gather(db, cfg, trigger, replay, now, scan)?;
+            let requested_at = requested_at.unwrap_or(now);
+            let captures = gather(db, cfg, trigger, replay, now, requested_at, scan)?;
             let note = if scan.devices.is_empty() {
                 "未发现设备"
             } else {
@@ -97,6 +110,7 @@ fn gather(
     trigger: &str,
     replay: Option<&Replay>,
     now: i64,
+    requested_at: i64,
     scan: &collect::Scan,
 ) -> Result<Vec<Capture>> {
     let devices = &scan.devices;
@@ -104,12 +118,13 @@ fn gather(
     let mut queue = std::collections::VecDeque::new();
     let mut visited = std::collections::HashSet::new();
     let boot = if trigger == "boot" && replay.is_none() {
-        crate::cadence::boot_time(now)
+        // Linux and Windows subtract current uptime. Scanning may take time.
+        crate::cadence::boot_time(chrono::Utc::now().timestamp())
     } else {
         None
     };
     for (i, d) in devices.iter().enumerate() {
-        if crate::cadence::due(db, d, trigger, now, boot)? {
+        if crate::cadence::due(db, d, trigger, now, requested_at, boot)? {
             queue.push_back(i);
         }
     }
@@ -248,6 +263,42 @@ fn save(
 }
 
 #[test]
+fn queued_boot_skips_only_disks_checked_around_the_request() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    let cfg = Config::default();
+    let device = |name: &str| {
+        serde_json::json!({
+            "path":name,"kind":"nvme","raw":{"model_name":"M","serial_number":name,
+                "user_capacity":{"bytes":1024},"smart_status":{"passed":true}}
+        })
+    };
+    let timer: Replay = serde_json::from_value(serde_json::json!({
+        "at":120, "devices":[device("A")]
+    }))?;
+    check(&mut db, &cfg, "timer", Some(&timer))?;
+
+    // Boot queued at 121, but the previous job held the lock until 301.
+    let boot: Replay = serde_json::from_value(serde_json::json!({
+        "at":301, "devices":[device("A"),device("B")]
+    }))?;
+    check_requested(&mut db, &cfg, "boot", Some(&boot), Some(121))?;
+    let captured = db
+        .prepare(
+            "SELECT s.path,s.at,r.at FROM snapshots s JOIN runs r ON r.id=s.run ORDER BY s.id",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(captured, [("A".into(), 120, 120), ("B".into(), 301, 301)]);
+    Ok(())
+}
+
+#[test]
 fn partial_scan_does_not_turn_omitted_slots_into_disconnections() -> Result<()> {
     let db = db::open(std::path::Path::new(":memory:"))?;
     db.execute(
@@ -260,9 +311,9 @@ fn partial_scan_does_not_turn_omitted_slots_into_disconnections() -> Result<()> 
         warning: Some("incomplete".into()),
     };
     let cfg = Config::default();
-    assert!(gather(&db, &cfg, "timer", None, 0, &scan)?.is_empty());
+    assert!(gather(&db, &cfg, "timer", None, 0, 0, &scan)?.is_empty());
     scan.warning = None;
-    let missing = gather(&db, &cfg, "timer", None, 0, &scan)?;
+    let missing = gather(&db, &cfg, "timer", None, 0, 0, &scan)?;
     assert_eq!(missing[0].reading.state, State::Missing);
     assert!(!missing[0].enumerated);
     Ok(())

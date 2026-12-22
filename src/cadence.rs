@@ -50,6 +50,7 @@ pub fn due(
     d: &Device,
     trigger: &str,
     now: i64,
+    requested_at: i64,
     boot: Option<i64>,
 ) -> Result<bool> {
     if trigger == "manual" {
@@ -74,7 +75,7 @@ pub fn due(
         return Ok(true);
     };
     if trigger == "boot" {
-        return Ok(!recent_in_this_boot(&source, at, now, boot));
+        return Ok(!recent_in_this_boot(&source, at, now, requested_at, boot));
     }
     Ok(now >= due || now < at - 150)
 }
@@ -183,12 +184,19 @@ pub fn update(
     Ok(transition)
 }
 
-// A recent timer from a previous boot cannot replace this boot's check.
-// If the platform cannot report uptime, still coalesce near-simultaneous jobs.
-fn recent_in_this_boot(source: &str, at: i64, now: i64, boot: Option<i64>) -> bool {
+// Include checks completed while this job waited, but never a previous boot
+// or a future timestamp after a clock rollback.
+fn recent_in_this_boot(
+    source: &str,
+    at: i64,
+    now: i64,
+    requested_at: i64,
+    boot: Option<i64>,
+) -> bool {
     matches!(source, "timer" | "boot")
         && boot.is_none_or(|start| at >= start)
-        && (0..=150).contains(&(now - at))
+        && requested_at <= now
+        && (requested_at.saturating_sub(150)..=now).contains(&at)
 }
 
 pub fn boot_time(now: i64) -> Option<i64> {
@@ -246,8 +254,22 @@ fn timer_defers_first_two_minutes_after_boot() {
 
 #[test]
 fn quick_restart_does_not_suppress_the_independent_boot_check() {
-    assert!(!recent_in_this_boot("timer", 149, 270, Some(150)));
-    assert!(recent_in_this_boot("timer", 269, 270, Some(150)));
-    assert!(!recent_in_this_boot("manual", 269, 270, Some(150)));
-    assert!(recent_in_this_boot("boot", 269, 270, None));
+    let recent = |source, at| recent_in_this_boot(source, at, 270, 270, Some(150));
+    assert!(!recent("timer", 149));
+    assert!(recent("timer", 269));
+    assert!(!recent("manual", 269));
+    assert!(recent_in_this_boot("boot", 269, 270, 270, None));
+}
+
+#[test]
+fn boot_window_includes_lock_wait_but_excludes_unrelated_samples() {
+    let recent = |at, boot| recent_in_this_boot("timer", at, 501, 321, boot);
+    assert!(!recent(170, Some(0)));
+    assert!(recent(171, Some(0)));
+    assert!(!recent(200, Some(201)));
+    assert!(recent(201, Some(201)));
+    assert!(recent(400, Some(201)));
+    assert!(recent(501, Some(201)));
+    assert!(!recent(502, Some(201)));
+    assert!(!recent_in_this_boot("timer", 300, 300, 321, Some(201)));
 }
