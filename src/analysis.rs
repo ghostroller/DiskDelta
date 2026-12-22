@@ -1,7 +1,7 @@
 //! Pure comparisons. The caller supplies prior valid samples, newest first.
 use crate::model::{Metric, Metrics, Reading, State};
 
-pub const RULE_VERSION: &str = "v2";
+pub const RULE_VERSION: &str = "v3";
 
 pub struct Sample {
     pub at: i64,
@@ -28,6 +28,20 @@ fn cumulative(key: &str) -> bool {
     )
 }
 
+/// Background counters may reset too, but never indicate media wear on their own.
+pub(crate) fn counter(key: &str) -> bool {
+    cumulative(key)
+        || matches!(
+            key,
+            "power_on_hours"
+                | "data_units_read"
+                | "data_units_written"
+                | "lbas_read"
+                | "lbas_written"
+                | "unsafe_shutdowns"
+        )
+}
+
 fn link(key: &str) -> bool {
     matches!(key, "crc_errors" | "command_timeout")
 }
@@ -49,11 +63,14 @@ pub fn explain(key: &str, old: Option<&Metric>, current: &Metrics) -> (String, b
         "health_passed" => ("厂商健康检查通过", false),
         "critical_warning" if v != 0 => ("NVMe 当前严重警告", true),
         "critical_warning" => ("未置警告位", false),
+        k if k.starts_with("ata_failure_") && v == 1 => ("ATA 属性当前达到厂商失败阈值", true),
+        k if k.starts_with("ata_failure_") => ("ATA 属性当前未达到厂商失败阈值", false),
         k if cumulative(k) && down => ("计数器回落或重置，中断速率，不能认定修复", true),
         k if link(k) && up => ("新增链路异常，检查线缆或控制器", true),
         k if cumulative(k) && up => ("新增介质错误", true),
         k if cumulative(k) && v > 0 => ("历史存量", false),
         k if cumulative(k) => ("未见新增", false),
+        k if counter(k) && down => ("使用计数回落或重置，仅作背景", false),
         "pending" | "offline_uncorrectable" if down => ("数值回落，不能认定修复", v > 0),
         "pending" | "offline_uncorrectable" if v > 0 && up => ("当前非零且有新增", true),
         "pending" | "offline_uncorrectable" if v > 0 => ("当前非零", true),
@@ -134,7 +151,10 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
     }
     if let Some(p) = prior {
         for (k, m) in &p.metrics {
-            if !r.metrics.get(k).is_some_and(|n| n.unit == m.unit) && !k.starts_with("ata_raw_") {
+            if !r.metrics.get(k).is_some_and(|n| n.unit == m.unit)
+                && !k.starts_with("ata_raw_")
+                && !k.starts_with("ata_failure_")
+            {
                 out.notes.push(format!("{k} 缺失或单位变化，中断比较"));
                 out.interrupted = true;
             }

@@ -165,6 +165,16 @@ fn ata_metrics(json: &Value, metrics: &mut Metrics, warnings: &mut Vec<String>) 
     {
         let Some(id) = a["id"].as_u64() else { continue };
         let name = a["name"].as_str().unwrap_or("unknown");
+        // smartctl emits "" (never failed), "past" or "now" when the
+        // threshold state is known. An omitted state is not a clearance.
+        let failure = format!("ata_failure_{id}_{name}");
+        match a["when_failed"].as_str() {
+            Some("now") => add(metrics, &failure, "bool", 1),
+            Some("" | "past") if !metrics.contains_key(&failure) => {
+                add(metrics, &failure, "bool", 0)
+            }
+            _ => {}
+        }
         if a["when_failed"] == "now" {
             warnings.push(format!("ATA #{id} {name} 已达厂商失败阈值"));
         }

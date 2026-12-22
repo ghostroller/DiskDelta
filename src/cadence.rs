@@ -8,6 +8,41 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
+// Through schema v5, individual ATA faults were preserved only in the raw
+// snapshot and reason. Reconstruct the open observation without changing the
+// historical reading or reinterpreting already closed observations.
+pub(crate) fn restore_ata_watch(db: &Connection) -> Result<()> {
+    let mut disks = db.prepare("SELECT id,watch_fields FROM disks WHERE watch=1")?;
+    let mut faults = db.prepare(
+        "SELECT raw FROM snapshots WHERE disk=?1 AND reason LIKE '%ATA #%'
+         AND id > coalesce((SELECT max(id) FROM snapshots WHERE disk=?1
+                           AND reason LIKE '%恢复每 %分钟检查%'),0)",
+    )?;
+    let mut rows = disks.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let mut required: BTreeMap<String, String> =
+            serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let before = required.len();
+        let mut snapshots = faults.query([id])?;
+        while let Some(record) = snapshots.next()? {
+            let reading = crate::smart::parse(&record.get::<_, String>(0)?, "", 0);
+            for (key, m) in reading.metrics {
+                if key.starts_with("ata_failure_") && m.value == 1 {
+                    required.insert(key, m.unit);
+                }
+            }
+        }
+        if required.len() > before {
+            db.execute(
+                "UPDATE disks SET watch_fields=?,stable=0,watch_smart=1 WHERE id=?",
+                params![serde_json::to_string(&required)?, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn due(
     db: &Connection,
     d: &Device,
@@ -57,7 +92,8 @@ pub fn update(
     )?;
     let mut required: BTreeMap<String, String> = serde_json::from_str(&fields)?;
     let mut watch = was;
-    if report.repeated_io || report.media_growth || !report.warnings.is_empty() {
+    let smart_fault = report.media_growth || !report.warnings.is_empty();
+    if report.repeated_io || smart_fault {
         watch = true;
         watch_io |= report.repeated_io;
         stable = 0;
@@ -75,7 +111,8 @@ pub fn update(
                     | "spare_threshold"
                     | "temperature"
                     | "temperature_limit"
-            ) {
+            ) || (key.starts_with("ata_failure_") && m.value == 1)
+            {
                 required.insert(key.clone(), m.unit.clone());
             }
         }
@@ -85,17 +122,21 @@ pub fn update(
         report
             .notes
             .push("日志覆盖不完整，本次不计入 I/O 观察期稳定次数".into());
-    } else if watch && r.state == State::Read {
-        if !required
-            .iter()
-            .all(|(k, u)| r.metrics.get(k).is_some_and(|m| m.unit == *u))
-        {
+    } else if watch && r.valid() {
+        for (key, unit) in &required {
+            if r.metrics.get(key).is_some_and(|m| {
+                m.unit == *unit && (!key.starts_with("ata_failure_") || m.value == 0)
+            }) {
+                continue;
+            }
             report.interrupted = true;
-            report.notes.push("观察所需字段不完整，未确认解除".into());
+            report
+                .notes
+                .push(format!("观察所需字段不完整，未确认解除 {key}"));
         }
         if report.interrupted {
             stable = 0;
-        } else {
+        } else if r.state == State::Read {
             stable += 1;
             if stable >= cfg.stable_checks {
                 watch = false;
@@ -113,13 +154,15 @@ pub fn update(
         cfg.normal_minutes
     };
     db.execute(
-        "UPDATE disks SET due=?,watch=?,stable=?,watch_fields=?,watch_io=? WHERE id=?",
+        "UPDATE disks SET due=?1,watch=?2,stable=?3,watch_fields=?4,watch_io=?5,
+         watch_smart=(watch_smart OR ?6) AND ?2 WHERE id=?7",
         params![
             at + minutes * 60,
             watch,
             stable,
             serde_json::to_string(&required)?,
             watch_io,
+            smart_fault,
             disk
         ],
     )?;
