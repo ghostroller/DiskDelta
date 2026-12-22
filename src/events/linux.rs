@@ -8,6 +8,55 @@ use std::process::Command;
 
 const LIMIT: usize = 4096;
 
+// Only bridge a controller node to a *single direct* block namespace. Never
+// infer the namespace from the controller index, including on multipath hosts.
+pub(super) fn namespace(
+    root: &std::path::Path,
+    path: &str,
+    id: &crate::model::Identity,
+) -> Option<String> {
+    use std::fs;
+    let ctrl = path.strip_prefix("/dev/")?;
+    if !digits(ctrl.strip_prefix("nvme")?) || !id.reliable() {
+        return None;
+    }
+    let parent = root.join("class/nvme").join(ctrl);
+    let mut child = None;
+    for entry in fs::read_dir(&parent).ok()? {
+        let name = entry.ok()?.file_name().into_string().ok()?;
+        if !name
+            .strip_prefix("nvme")
+            .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        if child.is_some() || !digits(name.strip_prefix(ctrl)?.strip_prefix('n')?) {
+            return None;
+        }
+        child = Some(name);
+    }
+    let name = child?;
+    let block = root.join("class/block").join(&name);
+    // Sysfs "size" is measured in 512-byte sectors even for 4K drives.
+    let sectors = fs::read_to_string(block.join("size"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let dev = fs::read_to_string(parent.join(&name).join("dev")).ok()?;
+    let (major, minor) = dev.trim().split_once(':')?;
+    if !digits(major)
+        || !digits(minor)
+        || dev.trim() != fs::read_to_string(block.join("dev")).ok()?.trim()
+        || Some(sectors.checked_mul(512)?) != id.capacity
+        || fs::read_to_string(parent.join("serial")).ok()?.trim() != id.serial.as_deref()?
+        || fs::read_to_string(parent.join("model")).ok()?.trim() != id.model.as_deref()?
+    {
+        return None;
+    }
+    Some(format!("/dev/{name}"))
+}
+
 fn query(cursor: Option<&str>, now: i64) -> Command {
     let mut cmd = Command::new("/usr/bin/journalctl");
     // -k would restrict the journal to the current boot.
@@ -234,6 +283,42 @@ fn parse(lines: &str, cursor: Option<&str>) -> Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvme_namespace_needs_a_unique_topology_and_matching_hardware() -> Result<()> {
+        use std::fs;
+        let sys = tempfile::tempdir()?;
+        let ctrl = sys.path().join("class/nvme/nvme0");
+        let ns = ctrl.join("nvme0n1");
+        let block = sys.path().join("class/block/nvme0n1");
+        fs::create_dir_all(&block)?;
+        fs::create_dir_all(&ns)?;
+        fs::write(ctrl.join("model"), "SSD A   \n")?;
+        fs::write(ctrl.join("serial"), "S123\n")?;
+        fs::write(ns.join("dev"), "259:0\n")?;
+        fs::write(block.join("dev"), "259:0\n")?;
+        let mut disk = crate::model::Identity {
+            serial: Some("S123".into()),
+            model: Some("SSD A".into()),
+            capacity: Some(1024),
+            hardware: None,
+        };
+        let resolve = |disk: &crate::model::Identity| namespace(sys.path(), "/dev/nvme0", disk);
+        assert_eq!(resolve(&disk), None);
+        fs::write(block.join("size"), "2\n")?;
+        assert_eq!(resolve(&disk).as_deref(), Some("/dev/nvme0n1"));
+        assert_eq!(namespace(sys.path(), "/dev/nvme0n1", &disk), None);
+        assert_eq!(namespace(sys.path(), "/dev/nvme0/../nvme0", &disk), None);
+        disk.serial = Some("replacement".into());
+        assert_eq!(resolve(&disk), None);
+        disk.serial = Some("S123".into());
+        fs::write(block.join("dev"), "259:1\n")?;
+        assert_eq!(resolve(&disk), None);
+        fs::write(block.join("dev"), "259:0\n")?;
+        fs::create_dir(ctrl.join("nvme0n2"))?;
+        assert_eq!(resolve(&disk), None);
+        Ok(())
+    }
 
     #[test]
     fn retain_anchor_and_advance_even_past_unrelated_kernel_messages() {

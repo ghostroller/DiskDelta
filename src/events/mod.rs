@@ -2,6 +2,7 @@ mod linux;
 mod macos;
 mod windows;
 
+use crate::model::Identity;
 use crate::{
     alerts,
     collect::{Capture, Replay},
@@ -12,6 +13,10 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+pub(crate) fn linux_nvme_path(path: &str, id: &Identity) -> Option<String> {
+    linux::namespace(std::path::Path::new("/sys"), path, id)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -383,7 +388,7 @@ fn cached_with(
     db: &Connection,
     batch: &Batch,
     captures: &[Capture],
-    verify: impl Fn(&str, &str, Option<&str>) -> Option<bool>,
+    verify: impl Fn(&str, &str, &Identity) -> Option<bool>,
 ) -> Result<Vec<(String, i64)>> {
     let hints: HashSet<_> = batch
         .events
@@ -422,15 +427,16 @@ fn cached_with(
         {
             continue;
         }
-        if verify(hint, serial, disk.identity.model.as_deref()) == Some(true) {
+        if verify(hint, &path, &disk.identity) == Some(true) {
             verified.push((hint.to_string(), id));
         }
     }
     Ok(verified)
 }
 
-fn cache_matches(hint: &str, serial: &str, model: Option<&str>) -> Option<bool> {
+fn cache_matches(hint: &str, path: &str, identity: &Identity) -> Option<bool> {
     use std::process::Command;
+    let serial = identity.serial.as_deref()?;
     match std::env::consts::OS {
         "macos" => {
             let registry = crate::process::checked(Command::new("/usr/sbin/ioreg").args([
@@ -443,10 +449,14 @@ fn cache_matches(hint: &str, serial: &str, model: Option<&str>) -> Option<bool> 
                 "-w0",
             ]))
             .ok()?;
-            let (_, bsd) = crate::collect::mac_media(&registry, model?, serial)?;
+            let (_, bsd) =
+                crate::collect::mac_media(&registry, identity.model.as_deref()?, serial)?;
             Some(bsd? == hint)
         }
         "linux" => {
+            if hint != path {
+                return Some(linux_nvme_path(path, identity)? == hint);
+            }
             let block = hint.strip_prefix("/dev/")?;
             if !block.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return None;
@@ -496,9 +506,14 @@ fn cached_metadata_confirms_a_path_only_when_identity_matches() -> Result<()> {
         ..Default::default()
     };
     assert!(cached_with(&db, &logs, &[], |_, _, _| None)?.is_empty());
-    assert!(cached_with(&db, &logs, &[], |_, s, _| Some(s == "other"))?.is_empty());
-    let found = cached_with(&db, &logs, &[], |p, s, m| {
-        Some(p == "/dev/sda" && s == "A" && m == Some("M"))
+    assert!(
+        cached_with(&db, &logs, &[], |_, _, id| Some(
+            id.serial.as_deref() == Some("other")
+        ))?
+        .is_empty()
+    );
+    let found = cached_with(&db, &logs, &[], |p, path, id| {
+        Some(p == "/dev/sda" && path == "x" && id == &identity)
     })?;
     assert_eq!(found, vec![("/dev/sda".into(), id)]);
     Ok(())

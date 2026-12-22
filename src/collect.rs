@@ -193,6 +193,9 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
         reading.identity.capacity.get_or_insert(size);
         event_path = path;
     }
+    if cfg!(target_os = "linux") && replay.is_none() {
+        event_path = crate::events::linux_nvme_path(&device.path, &reading.identity);
+    }
     if output.truncated {
         reading.state = State::Failed;
     }
