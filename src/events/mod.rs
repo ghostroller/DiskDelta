@@ -210,7 +210,6 @@ pub fn ingest(
                 .collect::<String>()
         );
         db.execute("UPDATE runs SET log_gap=? WHERE id=?", params![gap, run])?;
-        eprintln!("{gap}");
     }
     let mut evidence = Evidence {
         gap: !batch.gaps.is_empty(),

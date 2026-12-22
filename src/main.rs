@@ -156,6 +156,25 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
     Ok(Reply::new(Outcome::Done, lines))
 }
 
+// The check lock spans both queries. Read only this run's committed messages,
+// then release the SQLite reader before writing to a possibly slow pipe.
+fn diagnostics(db: &rusqlite::Connection, previous: (i64, i64)) -> Result<()> {
+    let messages = db
+        .prepare(
+            "SELECT log_gap FROM runs WHERE id>?1 AND log_gap<>''
+                  UNION ALL SELECT body FROM notifications WHERE id>?2",
+        )?
+        .query_map(previous, |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut err = io::stderr().lock();
+    for line in messages {
+        if writeln!(err, "{line}").is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Action::Desktop { version, op } = &cli.action {
@@ -209,13 +228,21 @@ fn main() -> Result<()> {
         Action::Check { replay, trigger } => {
             let cfg = config::Config::read(&dir)?;
             let input = replay.as_deref().map(collect::Replay::load).transpose()?;
+            let previous = db.query_row(
+                "SELECT coalesce((SELECT max(id) FROM runs),0),
+                        coalesce((SELECT max(id) FROM notifications),0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let result = engine::check(&mut db, &cfg, &trigger, input.as_ref());
+            let messages = diagnostics(&db, previous);
             if input.is_none()
                 && let Err(e) = alerts::flush(&db, notify::send)
             {
-                eprintln!("通知暂未投递，下次重试。{e:#}");
+                let _ = writeln!(io::stderr().lock(), "通知暂未投递，下次重试。{e:#}");
             }
             result?;
+            messages?;
         }
         Action::Flush => alerts::flush(&db, notify::send)?,
         Action::Schedule(_) => unreachable!(),

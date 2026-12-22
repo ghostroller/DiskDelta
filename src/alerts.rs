@@ -19,7 +19,6 @@ pub fn enqueue(
         "INSERT INTO notifications(at,disk,snapshot,body) VALUES(?,?,?,?)",
         params![at, disk, snapshot, body],
     )?;
-    eprintln!("{body}");
     Ok(())
 }
 
