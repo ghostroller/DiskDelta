@@ -284,23 +284,64 @@ pub fn status(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn samples(db: &Connection, id: Option<i64>) -> Result<Vec<crate::analysis::Sample>> {
-    let Some(id) = id else { return Ok(vec![]) };
+/// Read two recent observations for rates. Only walk farther back when an
+/// error counter has just returned after one or more otherwise valid reads.
+pub fn samples(
+    db: &Connection,
+    id: Option<i64>,
+    device: &Device,
+    current: &mut Reading,
+) -> Result<Vec<crate::analysis::Sample>> {
+    let Some(id) = id.filter(|_| current.valid()) else {
+        return Ok(vec![]);
+    };
+    let mut missing: Vec<_> = current
+        .metrics
+        .keys()
+        .filter(|key| crate::analysis::cumulative(key))
+        .collect();
     let mut stmt = db.prepare(
         "SELECT s.at,s.reading,coalesce((
             SELECT NOT n.valid FROM snapshots n WHERE n.disk=s.disk AND n.id>s.id
-            ORDER BY n.id LIMIT 1),0)
-         FROM snapshots s WHERE s.disk=? AND s.valid ORDER BY s.id DESC LIMIT 2",
+            ORDER BY n.id LIMIT 1),0),s.id,s.path,s.kind
+         FROM snapshots s WHERE s.disk=? AND s.valid ORDER BY s.id DESC",
     )?;
     let mut rows = stmt.query([id])?;
     let mut out = vec![];
+    let mut newer_at = None;
+    let mut newer_gap = false;
     while let Some(r) = rows.next()? {
+        let at = r.get::<_, i64>(0)?;
+        if newer_at.is_some_and(|newer| at >= newer) {
+            break;
+        }
+        newer_at = Some(at);
         let reading: Reading = serde_json::from_str(&r.get::<_, String>(1)?)?;
-        out.push(crate::analysis::Sample {
-            at: r.get(0)?,
-            metrics: reading.metrics,
-            interrupted: r.get(2)?,
-        });
+        if out.is_empty()
+            && r.get::<_, String>(4)? == device.path
+            && r.get::<_, String>(5)? == device.kind
+        {
+            // Restrict the lookup to unassigned rows since this disk's last
+            // good snapshot. The timeout never becomes evidence of ownership.
+            current.coverage_gap = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM snapshots WHERE disk IS NULL AND id>?
+                    AND path=? AND kind=? AND NOT valid AND json_extract(reading,'$.state')='Timeout')",
+                params![r.get::<_,i64>(3)?, device.path, device.kind], |row| row.get(0)
+            )?;
+        }
+        let needed = missing.len();
+        missing.retain(|key| !reading.metrics.contains_key(*key));
+        if out.len() < 2 || needed != missing.len() {
+            out.push(crate::analysis::Sample {
+                at,
+                metrics: reading.metrics,
+                interrupted: newer_gap || r.get::<_, bool>(2)?,
+            });
+        }
+        newer_gap = reading.coverage_gap;
+        if out.len() >= 2 && missing.is_empty() {
+            break;
+        }
     }
     Ok(out)
 }

@@ -319,21 +319,36 @@ fn metrics(json: &Value, notes: &mut Vec<String>) -> Metrics {
     }
     // Some outputs contain the warning in both -H and -A. Preserve set bits
     // even if only one of those commands succeeded or the reports disagree.
-    if let Some(bits) = [
-        &nv["critical_warning"],
-        &json["smart_status"]["nvme"]["value"],
-    ]
-    .into_iter()
-    .filter_map(number)
-    .filter(|v| (0..=255).contains(v))
-    .reduce(|a, b| {
-        if a != b {
+    let mut bits = None;
+    let mut invalid = false;
+    for (source, raw) in [
+        ("critical_warning", &nv["critical_warning"]),
+        (
+            "smart_status.nvme.value",
+            &json["smart_status"]["nvme"]["value"],
+        ),
+    ] {
+        if raw.is_null() {
+            continue;
+        }
+        let Some(value) = number(raw).filter(|v| (0..=255).contains(v)) else {
+            invalid = true;
             notes.push(format!(
-                "NVMe 警告位不一致 (0x{a:02x}, 0x{b:02x})，保留两者"
+                "NVMe 警告位 {source} 数值无效或超出范围，保留原始值"
+            ));
+            continue;
+        };
+        if let Some(other) = bits
+            && other != value
+        {
+            notes.push(format!(
+                "NVMe 警告位不一致 (0x{other:02x}, 0x{value:02x})，保留两者"
             ));
         }
-        a | b
-    }) {
+        bits = Some(bits.unwrap_or(0) | value);
+    }
+    // One zero cannot establish clearance when the other source is corrupt.
+    if let Some(bits) = bits.filter(|mask| *mask != 0 || !invalid) {
         add(&mut out, "critical_warning", "bits", bits);
     }
     if nv.get("power_on_hours_s").is_none()
@@ -637,6 +652,7 @@ pub(crate) fn parse_with_sct(raw: &str, stderr: &str, exit: i32) -> (Reading, Op
         metrics,
         warnings,
         warning_causes,
+        coverage_gap: false,
     };
     let sct = json["device"]["type"]
         .as_str()

@@ -578,6 +578,8 @@ pub fn trend(history: &[Snapshot], key: &str) -> Vec<Point> {
             Some("采集无效")
         } else if metric.is_none() {
             Some("字段缺失")
+        } else if s.reading.coverage_gap {
+            Some("同路径有待确认超时，采集覆盖缺口")
         } else if let Some(p) = prior {
             if s.disk != p.disk {
                 Some("不同硬盘")

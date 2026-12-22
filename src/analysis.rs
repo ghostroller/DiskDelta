@@ -2,12 +2,12 @@
 use crate::model::{Metric, Metrics, Reading, State};
 use std::collections::BTreeMap;
 
-pub const RULE_VERSION: &str = "v5";
+pub const RULE_VERSION: &str = "v6";
 
 pub struct Sample {
     pub at: i64,
     pub metrics: Metrics,
-    /// An invalid same-disk observation follows this valid baseline.
+    /// The interval to the next valid reading contains a coverage gap.
     pub interrupted: bool,
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn resolved(key: &str, r: &Reading) -> bool {
     }
 }
 
-fn cumulative(key: &str) -> bool {
+pub(crate) fn cumulative(key: &str) -> bool {
     matches!(
         key,
         "media_errors" | "reallocated" | "crc_errors" | "command_timeout"
@@ -73,14 +73,15 @@ fn link(key: &str) -> bool {
     matches!(key, "crc_errors" | "command_timeout")
 }
 
-pub(crate) fn interrupted_growth(key: &str) -> Option<&'static str> {
-    if link(key) {
-        Some("区间内采集无效，链路异常计数上升，无法确定期间增量，请检查线缆或控制器")
+pub(crate) fn interrupted_growth(key: &str, cause: &str) -> Option<String> {
+    let note = if link(key) {
+        "链路异常计数上升，无法确定期间增量，请检查线缆或控制器"
     } else if cumulative(key) {
-        Some("区间内采集无效，介质错误计数上升，无法确定期间增量，仍需关注")
+        "介质错误计数上升，无法确定期间增量，仍需关注"
     } else {
-        None
-    }
+        return None;
+    };
+    Some(format!("区间内{cause}，{note}"))
 }
 
 fn threshold(metrics: &Metrics, key: &str, unit: &str) -> Option<i128> {
@@ -213,6 +214,10 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
         return out;
     }
     let prior = previous.first();
+    if r.coverage_gap {
+        out.notes
+            .push("相同路径有待确认的超时记录，存在采集覆盖缺口，未将超时归盘".into());
+    }
     if prior.is_none() {
         out.notes.push("建立基线".into());
     }
@@ -235,11 +240,18 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
         }
     }
     for (key, m) in &r.metrics {
-        let old = prior
-            .filter(|_| time_ok)
-            .and_then(|s| s.metrics.get(key))
-            .filter(|v| v.unit == m.unit);
-        let (why, bad) = explain(key, old, &r.metrics);
+        // A missing field breaks the rate interval but does not establish a
+        // fresh baseline. Stop at the first actual value, even if units differ.
+        let baseline = if !time_ok {
+            None
+        } else if cumulative(key) {
+            previous.iter().find(|s| s.metrics.contains_key(key))
+        } else {
+            prior
+        };
+        let observed = baseline.and_then(|s| s.metrics.get(key));
+        let old = observed.filter(|v| v.unit == m.unit);
+        let (why, bad) = explain(key, observed, &r.metrics);
         let v = m.value;
         let mut detail = format!("{key} {v} {} {why}", m.unit);
         if let Some(old) = old
@@ -249,25 +261,32 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
         }
         match key.as_str() {
             k if cumulative(k) => {
-                if old.is_some_and(|o| o.value > v) {
+                let unit_changed = observed.is_some() && old.is_none();
+                if unit_changed || old.is_some_and(|o| o.value > v) {
                     out.interrupted = true;
                 }
-                if let Some(p) = prior.filter(|_| time_ok)
+                if let Some(p) = baseline
                     && let Some(current) = interval(p, at, m, key)
                     && current.0 > 0
                 {
-                    let before = previous
-                        .get(1)
-                        .filter(|first| !first.interrupted)
-                        .and_then(|first| interval(first, p.at, &p.metrics[key], key));
-                    if p.interrupted
-                        && let Some(note) = interrupted_growth(key)
-                    {
+                    let gap = if prior.is_some_and(|last| !last.metrics.contains_key(key)) {
+                        Some("字段缺失")
+                    } else if r.coverage_gap {
+                        Some("相同路径存在待确认超时，采集覆盖缺口")
+                    } else {
+                        p.interrupted.then_some("采集无效")
+                    };
+                    if let Some(note) = gap.and_then(|cause| interrupted_growth(key, cause)) {
                         detail = format!(
                             "{key} {} → {v} {}，首尾差值 +{}，{note}",
                             p.metrics[key].value, m.unit, current.0
                         );
-                    } else if let Some(first) = before.filter(|x| x.0 > 0) {
+                    } else if let Some(first) = previous
+                        .get(1)
+                        .filter(|first| !first.interrupted)
+                        .and_then(|first| interval(first, p.at, &p.metrics[key], key))
+                        .filter(|x| x.0 > 0)
+                    {
                         detail.push_str(&format!("，前段 {}，本段 {}", rate(first), rate(current)));
                         if faster(current, first) {
                             detail.push_str("，增长加快");
@@ -282,7 +301,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                     out.media_growth |= !link(key);
                     out.growth.push(detail.clone());
                 }
-                if v > 0 || bad {
+                if v > 0 || bad || unit_changed {
                     out.notes.push(detail);
                 }
             }
@@ -436,6 +455,29 @@ mod tests {
                 .contains("增长加快")
         );
     }
+    #[test]
+    fn a_recovered_counter_cannot_skip_a_changed_unit_or_reset() {
+        let missing = || Sample {
+            at: 20,
+            metrics: Metrics::new(),
+            interrupted: false,
+        };
+        let switched = evaluate(
+            30,
+            8,
+            &[missing(), sample(10, 4, "sectors"), sample(0, 0, "count")],
+        );
+        assert!(switched.growth.is_empty() && switched.interrupted);
+        assert!(switched.notes.join("").contains("单位变化"));
+        let reset = evaluate(
+            30,
+            3,
+            &[missing(), sample(10, 7, "count"), sample(0, 1, "count")],
+        );
+        assert!(reset.growth.is_empty() && reset.interrupted);
+        assert!(reset.notes.join("").contains("计数器回落或重置"));
+    }
+
     #[test]
     fn missing_unit_reset_and_clock_break_rates() {
         for prev in [

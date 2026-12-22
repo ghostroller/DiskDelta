@@ -238,23 +238,23 @@ fn check_continuity(
         let reading: crate::model::Reading = serde_json::from_str(&sample.get::<_, String>(2)?)?;
         let interrupted = !valid || !reading.valid();
         counters.retain_mut(|(row, value)| {
-            let reason = match reading.metrics.get(&row.key) {
-                _ if at <= previous => "时间未前进",
-                _ if interrupted => "采集无效",
-                None => "字段缺失",
-                Some(m) if m.unit != row.unit => "单位变化",
-                Some(m) if m.value < *value => "计数器回落或重置",
+            let (reason, gap) = match reading.metrics.get(&row.key) {
+                _ if at <= previous => ("时间未前进", false),
+                _ if interrupted => ("采集无效", true),
+                None => ("字段缺失", true),
+                Some(m) if m.unit != row.unit => ("单位变化", false),
+                Some(m) if m.value < *value => ("计数器回落或重置", false),
+                Some(_) if reading.coverage_gap => ("同路径有待确认超时，存在采集覆盖缺口", true),
                 Some(m) => {
                     *value = m.value;
                     return true;
                 }
             };
-            row.reason = if interrupted
-                && at > previous
+            row.reason = if gap
                 && a.reading.metrics[&row.key].value < b.reading.metrics[&row.key].value
-                && let Some(note) = crate::analysis::interrupted_growth(&row.key)
+                && let Some(note) = crate::analysis::interrupted_growth(&row.key, reason)
             {
-                note.into()
+                note
             } else {
                 format!("区间内{reason}，差值仅为首尾相减，无法确定期间增量")
             };

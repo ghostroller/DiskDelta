@@ -114,6 +114,10 @@ pub struct Reading {
     pub detail: String,
     pub metrics: Metrics,
     pub warnings: Vec<String>,
+    /// Both verified endpoints used the same slot. An intervening timeout
+    /// there lacked identity and remains unassigned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coverage_gap: bool,
     /// Older snapshots contain the SMART messages without their cause keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warning_causes: Vec<WarningCause>,

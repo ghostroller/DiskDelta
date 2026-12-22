@@ -96,8 +96,8 @@ pub fn check_requested(
     } else {
         now
     };
-    for (c, disk) in captures.iter().zip(ids) {
-        save(&tx, cfg, c, disk, run, tick, &mut issues)?;
+    for (mut c, disk) in captures.into_iter().zip(ids) {
+        save(&tx, cfg, &mut c, disk, run, tick, &mut issues)?;
     }
     events::observe(&tx, now, tick + cfg.watch_minutes * 60, issues)?;
     tx.commit()?;
@@ -185,14 +185,15 @@ fn gather(
 fn save(
     db: &Connection,
     cfg: &Config,
-    c: &Capture,
+    c: &mut Capture,
     disk: Option<i64>,
     run: i64,
     start: i64,
     issues: &mut events::Evidence,
 ) -> Result<()> {
+    let previous = db::samples(db, disk, &c.device, &mut c.reading)?;
     let r = &c.reading;
-    let mut report = crate::analysis::analyze(c.at, r, &db::samples(db, disk)?);
+    let mut report = crate::analysis::analyze(c.at, r, &previous);
     report.log_gap = issues.gap;
     report.new_io = disk.is_some_and(|id| issues.affected.remove(&id));
     if let Some(text) = disk.and_then(|id| issues.repeated.remove(&id)) {

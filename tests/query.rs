@@ -52,6 +52,73 @@ fn sample() -> Value {
 }
 
 #[test]
+fn snapshots_across_missing_fields_show_risk_without_claiming_new_errors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (at, errors) in [(100, Some(0)), (200, None), (300, None), (400, Some(27))] {
+        let mut input = sample();
+        input["at"] = json!(at);
+        let metrics = &mut input["devices"][0]["raw"]["nvme_smart_health_information_log"];
+        if let Some(value) = errors {
+            metrics["media_errors"] = json!(value);
+        } else {
+            metrics.as_object_mut().unwrap().remove("media_errors");
+        }
+        fixture(dir.path(), input, true);
+    }
+    let db = query::open(dir.path(), true)?;
+    let samples = query::history(&db, Some(1), 0, 4)?;
+    let points = query::trend(&samples, "media_errors");
+    assert_eq!(points[1].break_reason, Some("字段缺失"));
+    assert_eq!(points[3].break_reason, Some("前次缺少有效值"));
+    let view = query::compare(&db, 1, Some(1), Some(4), false, false)?;
+    let row = view.rows.iter().find(|r| r.key == "media_errors").unwrap();
+    assert_eq!(row.delta, "+27");
+    for part in ["字段缺失", "计数上升", "无法确定期间增量"] {
+        assert!(row.reason.contains(part), "{}", row.reason);
+    }
+    assert!(!row.reason.contains("新增"));
+    let result = text(
+        dir.path(),
+        &["diff", "--disk", "1", "--from", "1", "--to", "4"],
+    );
+    assert!(result.contains(&row.to_string()));
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_timeout_breaks_the_trend_but_does_not_claim_the_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (at, errors) in [(100, Some(1)), (200, None), (300, Some(5)), (400, Some(6))] {
+        let mut input = sample();
+        input["at"] = json!(at);
+        let device = &mut input["devices"][0];
+        if let Some(value) = errors {
+            device["raw"]["nvme_smart_health_information_log"]["media_errors"] = json!(value);
+        } else {
+            device["raw"] = json!("");
+            device["timeout"] = json!(true);
+        }
+        fixture(dir.path(), input, true);
+    }
+    let db = query::open(dir.path(), true)?;
+    let points = query::trend(&query::history(&db, Some(1), 0, 5)?, "media_errors");
+    assert_eq!(points.len(), 3);
+    assert_eq!(query::history(&db, None, 0, 5)?[0].id, 2);
+    assert!(
+        points[1]
+            .break_reason
+            .is_some_and(|s| s.contains("覆盖缺口"))
+    );
+    assert_eq!(points[2].break_reason, None);
+    let view = query::compare(&db, 1, Some(1), Some(3), false, false)?;
+    let row = view.rows.iter().find(|r| r.key == "media_errors").unwrap();
+    assert_eq!(row.delta, "+4");
+    assert!(row.reason.contains("覆盖缺口") && row.reason.contains("计数上升"));
+    assert!(!row.reason.contains("新增"));
+    Ok(())
+}
+
+#[test]
 fn missing_old_or_busy_databases_are_not_created_upgraded_or_replaced() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

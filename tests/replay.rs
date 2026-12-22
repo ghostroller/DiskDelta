@@ -195,6 +195,186 @@ fn a_failed_read_interrupts_rates_without_losing_the_counter_baseline() {
 }
 
 #[test]
+fn recovered_media_errors_warn_without_bridging_the_missing_field() {
+    for skipped in [1, 4] {
+        let lab = Lab::new();
+        lab.check(0, vec![drive("a", "A", 0)]);
+        let mut incomplete = drive("a", "A", 0);
+        incomplete["raw"]["nvme_smart_health_information_log"]
+            .as_object_mut()
+            .unwrap()
+            .remove("media_errors");
+        for i in 1..=skipped {
+            lab.check(60 * i, vec![incomplete.clone(), drive("b", "B", 88)]);
+        }
+        let warning = lab.check(60 * (skipped + 1), vec![drive("x", "A", 27)]);
+        for text in [
+            "0 → 27",
+            "首尾差值 +27",
+            "字段缺失",
+            "计数上升",
+            "进入观察期",
+        ] {
+            assert!(warning.contains(text), "{warning}");
+        }
+        for text in ["历史存量", "次/小时", "新增介质错误", "增长加快"] {
+            assert!(!warning.contains(text), "{warning}");
+        }
+        let resumed = lab.check(60 * (skipped + 2), vec![drive("x", "A", 60)]);
+        assert!(
+            resumed.contains("次/小时") && !resumed.contains("增长加快"),
+            "{resumed}"
+        );
+        let continuous = lab.check(60 * (skipped + 3), vec![drive("x", "A", 100)]);
+        assert!(continuous.contains("增长加快"), "{continuous}");
+    }
+}
+
+#[test]
+fn missing_ata_fields_interrupt_only_the_affected_counters() {
+    let lab = Lab::new();
+    let sata = |crc: Option<u64>, reallocated| {
+        let mut device = drive("a", "A", 0);
+        device["kind"] = json!("sat");
+        device["raw"]["nvme_smart_health_information_log"] = Value::Null;
+        device["raw"]["ata_smart_attributes"] = json!({"table":[
+            {"id":199,"name":"UDMA_CRC_Error_Count","raw":{"value":crc}},
+            {"id":5,"name":"Reallocated_Sector_Ct","raw":{"value":reallocated}}
+        ]});
+        device
+    };
+    lab.check(0, vec![sata(Some(1), 0)]);
+    lab.check(60, vec![sata(None, 0)]);
+    let warning = lab.check(120, vec![sata(Some(3), 0)]);
+    assert!(
+        warning.contains("链路异常计数上升")
+            && warning.contains("首尾差值 +2")
+            && !warning.contains("介质错误")
+            && !warning.contains("次/小时"),
+        "{warning}"
+    );
+    assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 0);
+    lab.check(180, vec![sata(None, 1)]);
+    let both = lab.check(240, vec![sata(Some(7), 3)]);
+    assert!(
+        both.contains("首尾差值 +4") && both.contains("增长加快") && both.contains("120 次/小时"),
+        "{both}"
+    );
+}
+
+#[test]
+fn first_higher_reading_after_a_partial_result_does_not_count_as_stable() {
+    let lab = Lab::new();
+    lab.check(0, vec![drive("a", "A", 0)]);
+    lab.check(60, vec![drive("a", "A", 1)]);
+    let mut partial = drive("a", "A", 0);
+    partial["exit"] = json!(4);
+    partial["raw"]["nvme_smart_health_information_log"]["media_errors"] = Value::Null;
+    lab.check(120, vec![partial]);
+    assert!(
+        lab.check(180, vec![drive("a", "A", 27)])
+            .contains("首尾差值 +26")
+    );
+    assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 0);
+    for at in [240, 300] {
+        lab.check(at, vec![drive("a", "A", 27)]);
+    }
+    assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 2);
+    assert!(
+        lab.check(360, vec![drive("a", "A", 27)])
+            .contains("恢复每 360 分钟")
+    );
+}
+
+#[test]
+fn unknown_timeout_marks_coverage_only_on_same_path_and_confirmed_endpoints() {
+    let lab = Lab::new();
+    let pair = |n| vec![drive("a", "A", n), drive("b", "B", n)];
+    lab.check(0, pair(0));
+    lab.check(21600, pair(3));
+    let timeout = json!({"path":"a","kind":"nvme","raw":"","timeout":true});
+    lab.check(23000, vec![timeout.clone(), drive("b", "B", 3)]);
+    lab.check(25200, pair(5));
+    let a = lab.query::<String>("SELECT reason FROM snapshots WHERE disk=1 AND run=4");
+    assert!(
+        a.contains("覆盖缺口")
+            && a.contains("+2")
+            && !a.contains("次/小时")
+            && !a.contains("增长加快"),
+        "{a}"
+    );
+    assert_eq!(
+        lab.query::<i64>("SELECT count(*) FROM snapshots WHERE disk IS NULL AND run=3"),
+        1
+    );
+    assert_eq!(
+        lab.query::<i64>(
+            "SELECT count(*) FROM snapshots WHERE run=4 AND json_extract(reading,'$.coverage_gap')"
+        ),
+        1
+    );
+    lab.check(27000, pair(7));
+    let resumed = lab.query::<String>("SELECT reason FROM snapshots WHERE disk=1 AND run=5");
+    assert!(
+        resumed.contains("4 次/小时") && !resumed.contains("增长加快"),
+        "{resumed}"
+    );
+    lab.check(27900, pair(9));
+    assert!(
+        lab.query::<String>("SELECT reason FROM snapshots WHERE disk=1 AND run=6")
+            .contains("增长加快")
+    );
+    lab.check(28000, vec![timeout]);
+    lab.check(28100, vec![drive("a", "C", 333)]);
+    let replacement = lab.query::<String>("SELECT reason FROM snapshots WHERE disk=3");
+    assert!(
+        replacement.contains("建立基线") && !replacement.contains("覆盖缺口"),
+        "{replacement}"
+    );
+}
+
+#[test]
+fn invalid_nvme_warning_source_cannot_clear_a_known_failure() {
+    for (bad, reverse) in [
+        (json!(256), false),
+        (json!("not-a-number"), true),
+        (json!(-1), true),
+    ] {
+        let lab = Lab::new();
+        let mut d = drive("a", "A", 0);
+        d["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(8);
+        lab.check(0, vec![d.clone()]);
+        let invalid = |good| {
+            let mut partial = d.clone();
+            let (first, second) = if reverse {
+                (json!(good), bad.clone())
+            } else {
+                (bad.clone(), json!(good))
+            };
+            partial["raw"]["nvme_smart_health_information_log"]["critical_warning"] = first;
+            partial["raw"]["smart_status"]["nvme"] = json!({"value":second});
+            partial
+        };
+        for t in [60, 120, 180] {
+            lab.check(t, vec![invalid(0)]);
+        }
+        assert_eq!(lab.query::<i64>("SELECT count(*) FROM snapshots WHERE json_extract(reading,'$.state')='Partial' AND reading LIKE '%警告位%'"),3);
+        assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 1);
+        assert_eq!(lab.query::<i64>("SELECT stable FROM disks"), 0);
+        let added = lab.check(240, vec![invalid(12)]);
+        assert!(
+            added.contains("可靠性下降") && !added.contains("介质只读"),
+            "{added}"
+        );
+        assert!(!lab.check(300, vec![d]).contains("介质只读"));
+        for t in [360, 420, 480] {
+            lab.check(t, vec![drive("a", "A", 0)]);
+        }
+        assert_eq!(lab.query::<i64>("SELECT watch FROM disks"), 0);
+    }
+}
+
+#[test]
 fn smart_exit_failure_overrides_contradictory_health_without_losing_raw_evidence() {
     for json_status in [false, true] {
         let l = Lab::new();
@@ -715,7 +895,7 @@ fn clock_correction_does_not_reissue_the_same_warning_or_hide_a_changed_one() {
     assert!(l.check(80000, vec![n]).contains("介质只读"));
     assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 3);
     assert_eq!(
-        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v5'"),
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v6'"),
         4
     );
 }
