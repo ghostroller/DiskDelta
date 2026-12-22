@@ -9,18 +9,22 @@ const FILTER: &str = r#"process == "kernel" AND
 (eventMessage CONTAINS[c] "disk" OR eventMessage CONTAINS[c] "nvme" OR eventMessage CONTAINS[c] "ahci" OR eventMessage CONTAINS[c] "scsi") AND
 (eventMessage CONTAINS[c] "i/o error" OR eventMessage CONTAINS[c] "io error" OR eventMessage CONTAINS[c] "timed out" OR eventMessage CONTAINS[c] "timeout" OR eventMessage CONTAINS[c] "reset" OR eventMessage CONTAINS[c] "disconnect" OR eventMessage CONTAINS[c] "removed" OR eventMessage CONTAINS[c] "not responding")"#;
 
-pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
+fn window(last: i64, now: i64) -> (i64, i64) {
     // Unified Log provides no persistent seek token. Overlap the time boundary
     // to catch late writers, deduplicate by boot and monotonic event identifiers.
-    let parsed = cursor.and_then(|s| s.parse::<i64>().ok());
-    let last = parsed.unwrap_or(now - 1800);
     let start = if last > now {
         now - 1800
     } else {
         last.max(now - 604800) - 2
     };
     // Bound expensive log scans. A backlog advances one hour per check.
-    let end = now.min(start + 3602);
+    (start, now.min(start + 3602))
+}
+
+pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
+    let parsed = cursor.and_then(|s| s.parse::<i64>().ok());
+    let last = parsed.unwrap_or(now - 1800);
+    let (start, end) = window(last, now);
     let mut cmd = Command::new("/usr/bin/log");
     cmd.args([
         "show",
@@ -62,6 +66,23 @@ pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
     }
     batch.cursor = end.to_string();
     Ok(batch)
+}
+
+#[test]
+fn three_days_offline_catch_up_with_bounded_overlapping_pages() {
+    let mut cursor = 1_800_000_000;
+    let mut now = cursor + 72 * 3600;
+    for _ in 0..144 {
+        let (start, end) = window(cursor, now);
+        assert_eq!(start, cursor - 2);
+        assert!(end <= now && end > cursor && end - start <= 3602);
+        if now == end {
+            return;
+        }
+        cursor = end;
+        now += 1800;
+    }
+    panic!("did not catch up");
 }
 
 fn device(text: &str) -> Option<String> {

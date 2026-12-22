@@ -11,7 +11,7 @@ use crate::{
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -101,7 +101,7 @@ pub fn ingest(
     } else {
         vec![]
     };
-    let mut affected = HashSet::new();
+    let mut fresh = BTreeMap::<i64, BTreeSet<i64>>::new();
     for event in batch.events {
         if event.key.is_empty() || event.source.is_empty() || event.at < 0 || event.at > now + 60 {
             batch.gaps.push("缺少事件标识、来源或有效时间".into());
@@ -127,11 +127,10 @@ pub fn ingest(
             params![event.source,event.key,event.at,format!("{:?}",event.kind),event.hint,event.serial,
              event.summary.replace(char::is_control," ").chars().take(240).collect::<String>(),disk,run])?;
         if added > 0
-            && (now - 86400..=now).contains(&event.at)
             && matches!(event.kind, Kind::Io | Kind::Timeout)
             && let Some(id) = disk
         {
-            affected.insert(id);
+            fresh.entry(id).or_default().insert(event.at);
         }
     }
     // Resolve path-only evidence between two matching observations. This also
@@ -152,9 +151,7 @@ pub fn ingest(
             AND NOT EXISTS(SELECT 1 FROM events WHERE hint=?2 AND kind='Disconnect' AND at BETWEEN ?3 AND ?4) RETURNING at")?;
         let mut times = resolve.query(params![id, hint, lower, now])?;
         while let Some(row) = times.next()? {
-            if row.get::<_, i64>(0)? >= now - 86400 {
-                affected.insert(*id);
-            }
+            fresh.entry(*id).or_default().insert(row.get(0)?);
         }
     }
     if !batch.cursor.is_empty() {
@@ -175,23 +172,52 @@ pub fn ingest(
         db.execute("UPDATE runs SET log_gap=? WHERE id=?", params![gap, run])?;
         eprintln!("{gap}");
     }
-    let mut problems = BTreeMap::new();
-    for &id in &affected {
-        let (n, t): (i64, i64) = db.query_row(
-            "SELECT count(*),coalesce(sum(kind='Timeout'),0) FROM events
-            WHERE disk=? AND at BETWEEN ? AND ? AND kind IN ('Io','Timeout')",
-            params![id, now - 86400, now],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if n >= 2 {
-            problems.insert(id,format!("近 24 小时同盘 I/O 异常 {n} 次，其中超时 {t} 次。请检查链路、控制器并备份，不推断介质故障"));
+    let mut evidence = Evidence {
+        gap: !batch.gaps.is_empty(),
+        ..Default::default()
+    };
+    for (id, times) in fresh {
+        if let Some(text) = repeated(db, id, now, &times)? {
+            evidence.affected.insert(id);
+            evidence.repeated.insert(id, text);
+        } else if times.last().is_some_and(|t| *t >= now - 86400) {
+            evidence.affected.insert(id);
         }
     }
-    Ok(Evidence {
-        affected,
-        repeated: problems,
-        gap: !batch.gaps.is_empty(),
-    })
+    Ok(evidence)
+}
+
+// Anchor a rolling day on occurrence time, not discovery time. A late record
+// can precede or follow a previously stored one. Every selected window must
+// contain fresh evidence, so replaying a page cannot repeat an alert.
+fn repeated(db: &Connection, id: i64, now: i64, fresh: &BTreeSet<i64>) -> Result<Option<String>> {
+    let mut window = db.prepare(
+        "SELECT count(*), sum(kind='Timeout'), min(at), max(at) FROM events
+         WHERE disk=?1 AND kind IN ('Io','Timeout') AND at BETWEEN (
+            SELECT max(at) - 86400 FROM events WHERE disk=?1 AND kind IN ('Io','Timeout')
+                AND at BETWEEN ?2 AND ?2+86400
+         ) AND ?2+86400 HAVING count(*)>=2",
+    )?;
+    for at in fresh.iter().rev() {
+        let pair: Option<(i64, i64, i64, i64)> = window
+            .query_row(params![id, at], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        if let Some((n, t, first, last)) = pair {
+            let late = if first < now - 86400 {
+                "补读历史事件，"
+            } else {
+                ""
+            };
+            return Ok(Some(format!(
+                "{late}{} 至 {}，24 小时内同盘 I/O 异常 {n} 次，其中超时 {t} 次。请检查链路、控制器并备份，不推断介质故障",
+                local(first),
+                local(last)
+            )));
+        }
+    }
+    Ok(None)
 }
 
 // Repeated serial-identified errors can arrive before the next SMART check.
