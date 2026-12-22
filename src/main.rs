@@ -5,6 +5,7 @@ mod collect;
 mod config;
 mod db;
 mod engine;
+mod events;
 mod history;
 mod model;
 mod notify;
@@ -47,6 +48,11 @@ enum Action {
     Flush,
     /// 显示本机盘 ID 和最近检查
     Status,
+    /// 列出系统事件和覆盖缺口，不指定盘则含主机事件
+    Events {
+        #[arg(long)]
+        disk: Option<i64>,
+    },
     /// 按盘列出快照与依据
     History {
         #[arg(long)]
@@ -147,6 +153,7 @@ fn main() -> Result<()> {
         }
         Action::Flush => alerts::flush(&db, notify::send)?,
         Action::Schedule(_) => unreachable!(),
+        Action::Events { disk } => events::list(&db, disk)?,
         Action::History { disk } => history::list(&db, disk)?,
         Action::Diff {
             disk,

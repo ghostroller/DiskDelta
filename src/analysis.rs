@@ -13,6 +13,7 @@ pub struct Report {
     pub growth: Vec<String>,
     pub interrupted: bool,
     pub media_growth: bool,
+    pub repeated_io: bool,
     pub transition: Option<String>,
 }
 

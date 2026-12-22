@@ -258,3 +258,99 @@ fn repeated_missing_warning_field_is_not_recovery() {
     assert_eq!(l.query::<i64>("SELECT stable FROM disks"), 0);
     assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 1);
 }
+
+fn event(key: &str, at: i64, kind: &str, hint: &str) -> Value {
+    json!({"source":"test","key":key,"at":at,"kind":kind,"hint":hint,"summary":format!("test-{key}")})
+}
+
+#[test]
+fn repeated_timeout_with_passing_smart_and_unmapped_reset() {
+    let l = Lab::new();
+    l.check(0, vec![drive("a", "A", 0)]);
+    let first = event("one", 50, "timeout", "a");
+    let second = event("two", 51, "timeout", "a");
+    let reset = event("bus", 52, "reset", "a");
+    let f = json!({"at":60,"devices":[drive("a","A",0)],"cursor":"c1",
+        "events":[first,first,second,reset],"gaps":["权限不足，数据不完整"]});
+    let stderr = String::from_utf8(l.input(f.clone(), &[]).stderr).unwrap();
+    assert!(
+        stderr.contains("超时 2 次")
+            && stderr.contains("进入观察期")
+            && stderr.contains("权限不足"),
+        "{stderr}"
+    );
+    assert!(
+        l.run(&["history", "--disk", "1"])
+            .contains("厂商健康检查通过")
+    );
+    let disk = l.run(&["events", "--disk", "1"]);
+    assert!(disk.contains("test-one") && !disk.contains("test-bus"));
+    assert!(l.run(&["events"]).contains("test-bus"));
+    l.input(f, &[]);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM events"), 3);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 1);
+    assert_eq!(l.query::<String>("SELECT token FROM log_cursor"), "c1");
+    assert_eq!(l.query::<i64>("SELECT due FROM disks"), 1860);
+}
+
+#[test]
+fn event_only_wake_shortens_cadence_but_never_runs_smart_early() {
+    let l = Lab::new();
+    l.check(0, vec![drive("a", "A", 0)]);
+    let mut x = event("one", 42, "io", "a");
+    x["serial"] = json!("A");
+    let mut y = x.clone();
+    y["key"] = json!("two");
+    l.input(
+        json!({"at":60,"devices":[drive("a","A",0)],"events":[x,y]}),
+        &["--trigger", "timer"],
+    );
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 1);
+    assert_eq!(l.query::<i64>("SELECT due FROM disks"), 1860);
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 1);
+}
+
+#[test]
+fn ambiguous_events_remain_unassigned_after_swap_or_unplug() {
+    let l = Lab::new();
+    l.check(0, vec![drive("a", "A", 0), drive("b", "B", 0)]);
+    l.input(
+        json!({"at":90,"devices":[drive("a","B",0),drive("b","A",0)],
+        "events":[event("old",50,"io","a"),event("new",55,"timeout","a")]}),
+        &[],
+    );
+    l.input(
+        json!({"at":180,"devices":[drive("a","B",0),drive("b","A",0)],
+        "events":[event("unplug",100,"disconnect","a"),event("post",105,"io","a")]}),
+        &[],
+    );
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM events"), 0);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 0);
+}
+
+#[test]
+fn moved_observation_disk_is_found_even_when_other_slot_is_not_due() {
+    let l = Lab::new();
+    l.check(0, vec![drive("a", "A", 0), drive("b", "B", 0)]);
+    l.check(100, vec![drive("a", "A", 2), drive("b", "B", 0)]);
+    l.tick(1900, "timer", vec![drive("a", "B", 0), drive("b", "A", 3)]);
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE disk=1"),
+        3
+    );
+    assert_eq!(
+        l.query::<String>("SELECT path FROM slots WHERE last_disk=1"),
+        "b"
+    );
+}
+
+#[test]
+fn complementary_partial_keys_cannot_claim_the_same_history_twice() {
+    let l = Lab::new();
+    let mut full = drive("a", "A", 0);
+    full["raw"]["wwn"] = json!({"naa":5,"oui":445,"id":88});
+    l.check(0, vec![full.clone()]);
+    full["raw"]["serial_number"] = Value::Null;
+    l.check(60, vec![full, drive("b", "A", 1)]);
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM snapshots"), 1);
+}

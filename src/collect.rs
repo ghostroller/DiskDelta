@@ -12,6 +12,8 @@ use std::{path::Path, process::Command};
 pub struct Replay {
     pub at: i64,
     pub devices: Vec<Fixture>,
+    #[serde(flatten)]
+    pub logs: crate::events::Batch,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +42,7 @@ pub struct Capture {
     pub at: i64,
     pub reading: Reading,
     pub output: Output,
+    pub event_path: Option<String>,
 }
 
 pub fn scan(cfg: &Config, replay: Option<&Replay>) -> Result<(Vec<Device>, String)> {
@@ -91,10 +94,10 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
         ..Output::default()
     });
     let mut reading = smart::parse(&output.stdout, &output.stderr, output.exit);
-    #[cfg(target_os = "macos")]
-    if replay.is_none()
+    let mut event_path = None;
+    if cfg!(target_os = "macos")
+        && replay.is_none()
         && device.kind.starts_with("nvme")
-        && reading.identity.capacity.is_none()
         && let (Some(model), Some(serial)) = (&reading.identity.model, &reading.identity.serial)
         && let Ok(registry) = process::checked(Command::new("/usr/sbin/ioreg").args([
             "-r",
@@ -105,14 +108,17 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
             "-l",
             "-w0",
         ]))
+        && let Some((size, path)) = mac_media(&registry, model, serial)
     {
-        reading.identity.capacity = mac_capacity(&registry, model, serial);
+        reading.identity.capacity.get_or_insert(size);
+        event_path = path;
     }
     if output.timeout {
         reading.state = State::Timeout;
         reading.detail = "smartctl 查询超时".into();
     }
     Capture {
+        event_path,
         device,
         at: replay.map_or_else(|| chrono::Utc::now().timestamp(), |r| r.at),
         reading,
@@ -122,8 +128,7 @@ pub fn read(cfg: &Config, device: Device, replay: Option<&Replay>) -> Capture {
 
 // Apple NVMe smartctl may omit namespace size. Only use a unique, whole IOMedia
 // child of a block device whose serial and product BOTH match the SMART record.
-#[cfg(any(target_os = "macos", test))]
-fn mac_capacity(registry: &str, model: &str, serial: &str) -> Option<u64> {
+pub fn mac_media(registry: &str, model: &str, serial: &str) -> Option<(u64, Option<String>)> {
     let mut matches = registry.split("\n+-o ").filter_map(|node| {
         let info = node
             .lines()
@@ -142,14 +147,20 @@ fn mac_capacity(registry: &str, model: &str, serial: &str) -> Option<u64> {
         if media.next().is_some() || !disk.contains("\"Whole\" = Yes") {
             return None;
         }
-        disk.split_once("\"Size\" = ")?
+        let path = disk
+            .split_once("\"BSD Name\" = \"")
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .map(|(name, _)| format!("/dev/{name}"));
+        let size = disk
+            .split_once("\"Size\" = ")?
             .1
             .lines()
             .next()?
             .trim()
             .parse::<u64>()
             .ok()
-            .filter(|n| *n > 0)
+            .filter(|n| *n > 0)?;
+        Some((size, path))
     });
     let size = matches.next()?;
     matches.next().is_none().then_some(size)
@@ -158,7 +169,7 @@ fn mac_capacity(registry: &str, model: &str, serial: &str) -> Option<u64> {
 #[test]
 fn mac_missing_capacity_requires_unique_match() {
     let node = "\n+-o NS\n \"Device Characteristics\" = {\"Serial Number\"=\"s\",\"Product Name\"=\"m\"}\n <class IOMedia,\n \"Whole\" = Yes\n \"Size\" = 512";
-    assert_eq!(mac_capacity(node, "m", "s"), Some(512));
-    assert_eq!(mac_capacity(node, "m", "other"), None);
-    assert_eq!(mac_capacity(&node.repeat(2), "m", "s"), None);
+    assert_eq!(mac_media(node, "m", "s"), Some((512, None)));
+    assert_eq!(mac_media(node, "m", "other"), None);
+    assert_eq!(mac_media(&node.repeat(2), "m", "s"), None);
 }

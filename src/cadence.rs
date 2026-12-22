@@ -53,7 +53,7 @@ pub fn update(
     )?;
     let mut required: BTreeMap<String, String> = serde_json::from_str(&fields)?;
     let mut watch = was;
-    if report.media_growth || !report.warnings.is_empty() {
+    if report.repeated_io || report.media_growth || !report.warnings.is_empty() {
         watch = true;
         stable = 0;
         for (key, m) in &r.metrics {

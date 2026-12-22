@@ -1,8 +1,9 @@
 use crate::{
+    alerts,
     collect::{self, Capture, Replay},
     config::Config,
-    db,
-    model::{Reading, State},
+    db, events,
+    model::{Device, Reading, State, local},
 };
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -14,72 +15,147 @@ pub fn check(
     replay: Option<&Replay>,
 ) -> Result<()> {
     let now = replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
-    let (devices, scan) = match collect::scan(cfg, replay) {
-        Ok(v) => v,
-        Err(e) => {
-            db.execute(
-                "INSERT INTO runs(at,trigger,scan,problem) VALUES(?1,?2,'',?3)",
-                params![now, trigger, format!("{e:#}")],
-            )?;
-            return Err(e);
+    let scanned = collect::scan(cfg, replay);
+    let (captures, scan, problem) = match &scanned {
+        Ok((devices, raw)) => {
+            let captures = gather(db, cfg, trigger, replay, now, devices)?;
+            let note = if devices.is_empty() {
+                "未发现设备"
+            } else {
+                ""
+            };
+            (captures, raw.as_str(), note.to_string())
         }
+        Err(e) => (vec![], "", format!("{e:#}")),
     };
-    let problem = if devices.is_empty() {
-        "未发现设备"
-    } else {
-        ""
-    };
-    if !problem.is_empty() {
-        eprintln!("{problem}")
-    }
-    let absent = db::present(db)?
-        .into_iter()
-        .filter(|p| !devices.iter().any(|d| d.path == p.path && d.kind == p.kind));
-    let mut captures = Vec::new();
-    for d in &devices {
-        if crate::cadence::due(db, d, trigger, now)? {
-            captures.push(collect::read(cfg, d.clone(), replay));
-        }
-    }
-    captures.extend(absent.map(|device| Capture {
-        device,
-        at: now,
-        output: Default::default(),
-        reading: Reading {
-            state: State::Missing,
-            detail: "上次路径未在本次枚举出现".into(),
-            ..Default::default()
-        },
-    }));
-
+    let logs = events::read(db, now, replay)?;
     let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO runs(at,trigger,scan,problem) VALUES(?1,?2,?3,?4)",
         params![now, trigger, scan, problem],
     )?;
     let run = tx.last_insert_rowid();
+    if alerts::changed(&tx, "host", "scan", &problem, now, cfg)? {
+        let brief: String = problem.chars().take(300).collect();
+        alerts::enqueue(
+            &tx,
+            now,
+            None,
+            None,
+            &format!("{} {brief}，请检查 smartctl、权限和设备连接", local(now)),
+        )?;
+    }
+    let known = db::disks(&tx)?;
+    let mut ids = Vec::new();
+    let mut paths = Vec::new();
     for (i, c) in captures.iter().enumerate() {
         let key = &c.reading.identity;
-        let duplicate = captures
-            .iter()
-            .enumerate()
-            .any(|(j, other)| i != j && key.overlaps(&other.reading.identity));
+        let duplicate = captures.iter().enumerate().any(|(j, other)| {
+            i != j
+                && (key.overlaps(&other.reading.identity)
+                    || known.iter().any(|d| {
+                        d.identity.overlaps(key) && d.identity.overlaps(&other.reading.identity)
+                    }))
+        });
         let disk = if duplicate {
             None
         } else {
             db::identify(&tx, key)?
         };
-        save(&tx, cfg, c, disk, run)?;
+        if let Some(id) = disk {
+            paths.push((events::path(c), id));
+        }
+        ids.push(disk);
     }
+    let mut issues = events::ingest(&tx, run, now, logs, &paths)?;
+    for (c, disk) in captures.iter().zip(ids) {
+        let io = disk.and_then(|id| issues.remove(&id));
+        save(&tx, cfg, c, disk, run, now, io)?;
+    }
+    events::observe(&tx, cfg, now, issues)?;
     tx.commit()?;
-    Ok(())
+    scanned.map(|_| ())
 }
 
-fn save(db: &Connection, cfg: &Config, c: &Capture, disk: Option<i64>, run: i64) -> Result<()> {
+fn gather(
+    db: &Connection,
+    cfg: &Config,
+    trigger: &str,
+    replay: Option<&Replay>,
+    now: i64,
+    devices: &[Device],
+) -> Result<Vec<Capture>> {
+    let mut captures = Vec::new();
+    let known = db::disks(db)?;
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = std::collections::HashSet::new();
+    for (i, d) in devices.iter().enumerate() {
+        if crate::cadence::due(db, d, trigger, now)? {
+            queue.push_back(i);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        if !visited.insert(i) {
+            continue;
+        }
+        let c = collect::read(cfg, devices[i].clone(), replay);
+        // When a due path now holds a different known disk, verify its former
+        // slot in the same pass. Otherwise the displaced disk could be skipped.
+        for disk in known
+            .iter()
+            .filter(|k| k.identity.overlaps(&c.reading.identity))
+        {
+            let mut old =
+                db.prepare("SELECT path,kind FROM slots WHERE present AND last_disk=?")?;
+            let mut rows = old.query([disk.id])?;
+            while let Some(row) = rows.next()? {
+                let (path, kind): (String, String) = (row.get(0)?, row.get(1)?);
+                if let Some(j) = devices
+                    .iter()
+                    .position(|d| d.path == path && d.kind == kind)
+                    && !visited.contains(&j)
+                {
+                    queue.push_back(j);
+                }
+            }
+        }
+        captures.push(c);
+    }
+    let absent = db::present(db)?
+        .into_iter()
+        .filter(|p| !devices.iter().any(|d| d.path == p.path && d.kind == p.kind));
+    captures.extend(absent.map(|device| Capture {
+        device,
+        at: now,
+        output: Default::default(),
+        event_path: None,
+        reading: Reading {
+            state: State::Missing,
+            detail: "上次路径未在本次枚举出现".into(),
+            ..Default::default()
+        },
+    }));
+    Ok(captures)
+}
+
+fn save(
+    db: &Connection,
+    cfg: &Config,
+    c: &Capture,
+    disk: Option<i64>,
+    run: i64,
+    start: i64,
+    io: Option<String>,
+) -> Result<()> {
     let r = &c.reading;
     let mut report = crate::analysis::analyze(c.at, r, &db::samples(db, disk)?);
+    if let Some(text) = io {
+        report.repeated_io = true;
+        report.notes.push(text.clone());
+        report.growth.push(text);
+    }
     if let Some(disk) = disk {
-        report.transition = crate::cadence::update(db, cfg, disk, c.at, r, &mut report)?;
+        report.transition = crate::cadence::update(db, cfg, disk, start, r, &mut report)?;
     }
     let mut reasons = report.notes.clone();
     reasons.extend(r.warnings.clone());
@@ -112,7 +188,7 @@ fn save(db: &Connection, cfg: &Config, c: &Capture, disk: Option<i64>, run: i64)
     let retry = if !present {
         None
     } else if !r.valid() {
-        Some(c.at + cfg.retry_minutes * 60)
+        Some(start + cfg.retry_minutes * 60)
     } else if disk.is_none() {
         Some(
             c.at + 60
@@ -126,10 +202,10 @@ fn save(db: &Connection, cfg: &Config, c: &Capture, disk: Option<i64>, run: i64)
         None
     };
     db.execute(
-        "INSERT INTO slots(path,kind,present,last_disk,retry_at,last_snapshot) VALUES(?,?,?,?,?,?)
+        "INSERT INTO slots(path,kind,present,last_disk,retry_at,last_snapshot,event_path) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(path,kind) DO UPDATE SET present=excluded.present,last_disk=excluded.last_disk,
-        retry_at=excluded.retry_at,last_snapshot=excluded.last_snapshot",
-        params![d.path, d.kind, present, disk, retry, id],
+        retry_at=excluded.retry_at,last_snapshot=excluded.last_snapshot,event_path=excluded.event_path",
+        params![d.path, d.kind, present, disk, retry, id,events::path(c)],
     )?;
     Ok(())
 }

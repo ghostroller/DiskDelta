@@ -8,7 +8,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction()?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version <= 3, "数据库版本 {version} 高于程序支持版本");
+    ensure!(version <= 4, "数据库版本 {version} 高于程序支持版本");
     if version < 1 {
         tx.execute_batch(include_str!("001.sql"))?;
     }
@@ -17,6 +17,9 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     if version < 3 {
         tx.execute_batch(include_str!("003.sql"))?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("004.sql"))?;
     }
     tx.commit()?;
     Ok(db)
@@ -90,7 +93,7 @@ pub fn present(db: &Connection) -> Result<Vec<Device>> {
 pub fn status(db: &Connection) -> Result<()> {
     let last = db
         .query_row(
-            "SELECT at,trigger,problem FROM runs ORDER BY id DESC LIMIT 1",
+            "SELECT at,trigger,problem || ' ' || log_gap FROM runs ORDER BY id DESC LIMIT 1",
             [],
             |r| {
                 Ok((
