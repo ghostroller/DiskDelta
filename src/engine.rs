@@ -14,8 +14,12 @@ pub fn check(
     trigger: &str,
     replay: Option<&Replay>,
 ) -> Result<()> {
-    let now = replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
-    if replay.is_none() && trigger == "timer" && crate::cadence::boot_delay_active(now) {
+    let clock = || replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
+    let now = clock();
+    if replay.is_none()
+        && trigger == "timer"
+        && crate::cadence::boot_delay_active(now, crate::cadence::boot_time(now))
+    {
         return Ok(());
     }
     let scanned = collect::scan(cfg, replay);
@@ -33,7 +37,6 @@ pub fn check(
     };
     // A long or timed-out SMART read may span new log records. Use the
     // log reader's window, not the older start time, for event attribution.
-    let clock = || replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
     let logs = events::read(db, clock(), replay)?;
     let log_at = clock();
     let mut paths = if replay.is_none() {
@@ -95,8 +98,13 @@ fn gather(
     let mut captures = Vec::new();
     let mut queue = std::collections::VecDeque::new();
     let mut visited = std::collections::HashSet::new();
+    let boot = if trigger == "boot" && replay.is_none() {
+        crate::cadence::boot_time(now)
+    } else {
+        None
+    };
     for (i, d) in devices.iter().enumerate() {
-        if crate::cadence::due(db, d, trigger, now)? {
+        if crate::cadence::due(db, d, trigger, now, boot)? {
             queue.push_back(i);
         }
     }

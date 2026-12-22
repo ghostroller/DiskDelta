@@ -8,7 +8,13 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
-pub fn due(db: &Connection, d: &Device, trigger: &str, now: i64) -> Result<bool> {
+pub fn due(
+    db: &Connection,
+    d: &Device,
+    trigger: &str,
+    now: i64,
+    boot: Option<i64>,
+) -> Result<bool> {
     if trigger == "manual" {
         return Ok(true);
     }
@@ -31,9 +37,7 @@ pub fn due(db: &Connection, d: &Device, trigger: &str, now: i64) -> Result<bool>
         return Ok(true);
     };
     if trigger == "boot" {
-        return Ok(
-            !(matches!(source.as_str(), "timer" | "boot") && (0..=150).contains(&(now - at)))
-        );
+        return Ok(!recent_in_this_boot(&source, at, now, boot));
     }
     Ok(now >= due || now < at - 150)
 }
@@ -132,45 +136,71 @@ pub fn update(
     Ok(transition)
 }
 
-// A persistent calendar timer can fire immediately after power-on. Leave
-// the initial two minutes to the separate delayed boot job.
-pub fn boot_delay_active(now: i64) -> bool {
+// A recent timer from a previous boot cannot replace this boot's check.
+// If the platform cannot report uptime, still coalesce near-simultaneous jobs.
+fn recent_in_this_boot(source: &str, at: i64, now: i64, boot: Option<i64>) -> bool {
+    matches!(source, "timer" | "boot")
+        && boot.is_none_or(|start| at >= start)
+        && (0..=150).contains(&(now - at))
+}
+
+pub fn boot_time(now: i64) -> Option<i64> {
     #[cfg(target_os = "macos")]
     {
         crate::process::checked(
             std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.boottime"]),
         )
         .ok()
-        .is_some_and(|value| mac_starting(&value, now))
+        .and_then(|value| mac_boot_time(&value))
+        .filter(|&t| t <= now)
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = now;
-        std::fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-            .is_some_and(|n| n < 120.0)
+        let text = std::fs::read_to_string("/proc/uptime").ok()?;
+        let seconds = text
+            .split_whitespace()
+            .next()?
+            .split('.')
+            .next()?
+            .parse::<i64>()
+            .ok()?;
+        Some(now - seconds)
     }
     #[cfg(windows)]
     {
-        let _ = now;
         // SAFETY: GetTickCount64 takes no pointers and has no preconditions.
-        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() < 120_000 }
+        let millis = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        Some(now - (millis / 1000) as i64)
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn mac_starting(output: &str, now: i64) -> bool {
+fn mac_boot_time(output: &str) -> Option<i64> {
     output
-        .split_once("sec = ")
-        .and_then(|(_, tail)| tail.split(',').next()?.parse::<i64>().ok())
-        .is_some_and(|t| (0..120).contains(&(now - t)))
+        .split_once("sec = ")?
+        .1
+        .split(',')
+        .next()?
+        .parse()
+        .ok()
+}
+
+pub fn boot_delay_active(now: i64, boot: Option<i64>) -> bool {
+    boot.is_some_and(|start| (0..120).contains(&(now - start)))
 }
 
 #[test]
 fn timer_defers_first_two_minutes_after_boot() {
-    let value = "{ sec = 150, usec = 207153 } Sat Oct 24 03:30:21 2026";
-    assert!(mac_starting(value, 269));
-    assert!(!mac_starting(value, 270));
-    assert!(!mac_starting("unknown", 150));
+    let boot = mac_boot_time("{ sec = 150, usec = 207153 } Sat Oct 24 03:30:21 2026");
+    assert!(boot_delay_active(269, boot));
+    assert!(!boot_delay_active(270, boot));
+    assert!(!boot_delay_active(150, mac_boot_time("unknown")));
+}
+
+#[test]
+fn quick_restart_does_not_suppress_the_independent_boot_check() {
+    assert!(!recent_in_this_boot("timer", 149, 270, Some(150)));
+    assert!(recent_in_this_boot("timer", 269, 270, Some(150)));
+    assert!(!recent_in_this_boot("manual", 269, 270, Some(150)));
+    assert!(recent_in_this_boot("boot", 269, 270, None));
 }
