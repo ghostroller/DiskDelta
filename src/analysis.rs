@@ -1,6 +1,8 @@
 //! Pure comparisons. The caller supplies prior valid samples, newest first.
 use crate::model::{Metric, Metrics, Reading, State};
 
+pub const RULE_VERSION: &str = "v2";
+
 pub struct Sample {
     pub at: i64,
     pub metrics: Metrics,

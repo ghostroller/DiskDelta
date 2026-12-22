@@ -541,3 +541,20 @@ fn ambiguous_serial_and_disconnect_do_not_reassign_events() {
         "new"
     );
 }
+
+#[test]
+fn clock_correction_does_not_reissue_the_same_warning_or_hide_a_changed_one() {
+    let l = Lab::new();
+    let mut n = drive("a", "A", 0);
+    n["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(4);
+    assert!(l.check(200000, vec![n.clone()]).contains("可靠性下降"));
+    assert!(l.check(1000, vec![n.clone()]).is_empty());
+    assert!(l.check(87400, vec![n.clone()]).contains("可靠性下降"));
+    n["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(8);
+    assert!(l.check(80000, vec![n]).contains("介质只读"));
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM notifications"), 3);
+    assert_eq!(
+        l.query::<i64>("SELECT count(*) FROM snapshots WHERE rule='v2'"),
+        4
+    );
+}

@@ -197,7 +197,7 @@ fn save(
     let d = &c.device;
     db.execute(
         "INSERT INTO snapshots(run,disk,at,path,kind,raw,stderr,exit,reading,valid,rule,reason)
-        VALUES(?,?,?,?,?,?,?,?,?,?,'v1',?)",
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             run,
             disk,
@@ -209,6 +209,7 @@ fn save(
             c.output.exit,
             serde_json::to_string(r)?,
             r.valid(),
+            crate::analysis::RULE_VERSION,
             reason
         ],
     )?;

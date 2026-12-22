@@ -47,9 +47,21 @@ pub fn changed(
         }
         return Ok(false);
     }
-    if existing.is_some_and(|(s, t)| s == signature && at >= t && at - t < cfg.remind_hours * 3600)
+    if let Some((s, t)) = existing
+        && s == signature
     {
-        return Ok(false);
+        if at < t {
+            // Re-anchor the cooldown after a clock correction. A backward
+            // jump is not new evidence and must not silence reminders forever.
+            db.execute(
+                "UPDATE issues SET last_alert=? WHERE subject=? AND kind=?",
+                params![at, subject, kind],
+            )?;
+            return Ok(false);
+        }
+        if at - t < cfg.remind_hours * 3600 {
+            return Ok(false);
+        }
     }
     db.execute(
         "INSERT INTO issues VALUES(?,?,?,?) ON CONFLICT(subject,kind) DO UPDATE SET
