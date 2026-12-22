@@ -13,14 +13,29 @@ pub enum Action {
 }
 
 pub fn manage(action: Action, dir: &Path) -> Result<()> {
+    for line in report(action, dir)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Called in the CLI process, including when the desktop requests an action.
+/// Captures scheduler output so machine-readable replies never mix with text.
+pub fn report(action: Action, dir: &Path) -> Result<Vec<String>> {
     let exe = env::current_exe()?;
+    if matches!(action, Action::Install) {
+        ensure!(
+            !exe.file_stem().is_some_and(|name| name == "diskdelta-gui"),
+            "安装计划需要使用配套的 diskdelta 命令行程序"
+        );
+    }
     let dir = std::path::absolute(dir)?;
     let scheduler = Scheduler {
         exe: path_text(&exe)?,
         dir: path_text(&dir)?,
         run: &|cmd| process::run(cmd, 30),
     };
-    match env::consts::OS {
+    let mut lines = match env::consts::OS {
         "linux" => scheduler.systemd(action, Path::new("/etc/systemd/system")),
         "macos" => scheduler.launchd(action, Path::new("/Library/LaunchDaemons")),
         "windows" => scheduler.windows(action),
@@ -28,11 +43,11 @@ pub fn manage(action: Action, dir: &Path) -> Result<()> {
     }
     .context("操作系统计划失败，请检查调度器及管理员权限")?;
     match action {
-        Action::Install => println!("已安装系统计划，数据目录 {}", dir.display()),
-        Action::Uninstall => println!("已移除 DiskDelta 计划，保留历史"),
+        Action::Install => lines.push(format!("已安装系统计划，数据目录 {}", dir.display())),
+        Action::Uninstall => lines.push("已移除 DiskDelta 计划，保留历史".into()),
         Action::Status => {}
     }
-    Ok(())
+    Ok(lines)
 }
 
 fn path_text(path: &Path) -> Result<&str> {
@@ -109,7 +124,8 @@ impl Scheduler<'_> {
         Ok(out.stdout)
     }
 
-    fn systemd(&self, action: Action, root: &Path) -> Result<()> {
+    fn systemd(&self, action: Action, root: &Path) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
         let ctl = |args: &[&str]| self.exec(Command::new("systemctl").args(args));
         // The ':' command prefix disables $ expansion. Escape unit specifiers separately.
         let quote = |s: &str| {
@@ -167,7 +183,9 @@ impl Scheduler<'_> {
                     }
                 }
                 Action::Status if !installed || !has_service => {
-                    println!("{unit} 定时器配置={installed} 服务配置={has_service}");
+                    lines.push(format!(
+                        "{unit} 定时器配置={installed} 服务配置={has_service}"
+                    ));
                 }
                 Action::Status => {
                     let state = ctl(&[
@@ -176,14 +194,16 @@ impl Scheduler<'_> {
                         "-p",
                         "UnitFileState,LoadState,ActiveState,NextElapseUSecRealtime",
                     ])?;
-                    println!("{unit}\n{}", state.trim());
+                    lines.push(unit);
+                    lines.extend(state.trim().lines().map(str::to_owned));
                 }
             }
         }
-        Ok(())
+        Ok(lines)
     }
 
-    fn launchd(&self, action: Action, root: &Path) -> Result<()> {
+    fn launchd(&self, action: Action, root: &Path) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
         let ctl = |args: &[&str]| self.exec(Command::new("/bin/launchctl").args(args));
         let xml = |s: &str| {
             s.replace('&', "&amp;")
@@ -250,13 +270,16 @@ impl Scheduler<'_> {
                         fs::remove_file(file)?;
                     }
                 }
-                Action::Status => println!("{label} 配置={} 已加载={loaded}", old.is_some()),
+                Action::Status => {
+                    lines.push(format!("{label} 配置={} 已加载={loaded}", old.is_some()))
+                }
             }
         }
-        Ok(())
+        Ok(lines)
     }
 
-    fn windows(&self, action: Action) -> Result<()> {
+    fn windows(&self, action: Action) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
         // Use separate Execute/Argument fields. Pass all path data outside the script.
         let body = match action {
             Action::Status => "if ($task) { $task.State.ToString() } else { 'Not installed' }",
@@ -318,10 +341,10 @@ $task = $jobs | Where-Object {{ $_.TaskName -eq $name }}
                     .env("DD_ARGS", format!(r#"--data-dir "{dir}" {args}"#)),
             )?;
             if matches!(action, Action::Status) {
-                println!("{name} {}", output.trim());
+                lines.push(format!("{name} {}", output.trim()));
             }
         }
-        Ok(())
+        Ok(lines)
     }
 }
 
@@ -329,6 +352,37 @@ $task = $jobs | Where-Object {{ $_.TaskName -eq $name }}
 mod tests {
     use super::*;
     use std::{cell::RefCell, collections::HashSet};
+
+    #[test]
+    fn authorization_failure_is_never_reported_as_a_success() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let scheduler = Scheduler {
+            exe: "/usr/local/bin/diskdelta",
+            dir: "/data",
+            run: &|_| {
+                Ok(process::Output {
+                    exit: 1,
+                    stderr: "Permission denied".into(),
+                    ..Default::default()
+                })
+            },
+        };
+        for action in [Action::Install, Action::Status, Action::Uninstall] {
+            for result in [
+                scheduler.windows(action),
+                scheduler.launchd(action, temp.path()),
+            ] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Permission denied")
+                );
+            }
+        }
+        assert_eq!(temp.path().read_dir()?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn three_schedulers_are_repeatable_and_preserve_history() -> Result<()> {
@@ -355,6 +409,7 @@ mod tests {
                             }
                             ["show", timer, ..] => {
                                 assert!(tasks.contains(*timer));
+                                out.stdout = "UnitFileState=enabled\nActiveState=active\n".into();
                             }
                             _ => panic!("unexpected systemctl {args:?}"),
                         }
@@ -444,7 +499,13 @@ mod tests {
                         } else if script.contains("Unregister-ScheduledTask") {
                             tasks.remove(name);
                         } else {
-                            assert!(script.contains("$task.State") && tasks.contains(name));
+                            assert!(script.contains("$task.State"));
+                            out.stdout = if tasks.contains(name) {
+                                "Ready\r\n"
+                            } else {
+                                "Not installed\r\n"
+                            }
+                            .into();
                         }
                     }
                     _ => unreachable!(),
@@ -468,7 +529,33 @@ mod tests {
             };
             manage(Action::Install)?;
             manage(Action::Install)?;
-            manage(Action::Status)?;
+            let status = manage(Action::Status)?;
+            assert!(status.iter().all(|s| !s.contains(['\n', '\r'])));
+            match os {
+                "linux" => assert_eq!(
+                    status,
+                    [
+                        "diskdelta-boot.timer",
+                        "UnitFileState=enabled",
+                        "ActiveState=active",
+                        "diskdelta-timer.timer",
+                        "UnitFileState=enabled",
+                        "ActiveState=active"
+                    ]
+                ),
+                "macos" => assert!(
+                    status.len() == 2 && status.iter().all(|s| s.contains("配置=true 已加载=true"))
+                ),
+                "windows" => assert_eq!(
+                    status,
+                    [
+                        "DiskDelta-Boot Ready",
+                        "DiskDelta-Timer Ready",
+                        "DiskDelta-Logon Ready"
+                    ]
+                ),
+                _ => unreachable!(),
+            }
             assert_eq!(tasks.borrow().len(), if os == "windows" { 3 } else { 2 });
             if os == "linux" {
                 let read = |file| fs::read_to_string(root.join(file));
@@ -480,6 +567,12 @@ mod tests {
             }
             manage(Action::Uninstall)?;
             manage(Action::Uninstall)?;
+            let status = manage(Action::Status)?;
+            assert!(
+                status
+                    .iter()
+                    .all(|s| s.contains("false") || s.contains("Not installed"))
+            );
             assert!(tasks.borrow().is_empty());
             assert_eq!(fs::read(&history)?, b"retained");
             assert_eq!(root.read_dir()?.count(), 1);
