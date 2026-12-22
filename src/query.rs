@@ -94,6 +94,55 @@ pub struct Run {
     pub log_gap: String,
 }
 
+/// Collection excludes log coverage and notification delivery, which have
+/// their own diagnostics. An idle timer must never reuse an older reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collection {
+    Complete,
+    Partial,
+    Failed,
+    Standby,
+    SomeStandby,
+    LogsOnly,
+}
+
+impl Collection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "采集完成",
+            Self::Partial => "采集部分失败",
+            Self::Failed => "采集失败",
+            Self::Standby => "休眠跳过",
+            Self::SomeStandby => "部分盘休眠跳过",
+            Self::LogsOnly => "仅处理日志，未读取 SMART",
+        }
+    }
+}
+
+impl Run {
+    pub fn collection<'a>(&self, snapshots: impl IntoIterator<Item = &'a Snapshot>) -> Collection {
+        let mut readable = false;
+        let mut standby = false;
+        let mut incomplete = !self.problem.is_empty();
+        for s in snapshots.into_iter().filter(|s| s.run == self.id) {
+            if s.reading.state == State::Standby {
+                standby = true;
+            } else {
+                readable |= s.valid;
+                incomplete |= !s.valid || s.reading.state != State::Read || s.disk.is_none();
+            }
+        }
+        match (readable, standby, incomplete) {
+            (false, false, false) if self.trigger != "manual" => Collection::LogsOnly,
+            (false, false, _) => Collection::Failed,
+            (_, _, true) => Collection::Partial,
+            (false, true, _) => Collection::Standby,
+            (true, true, _) => Collection::SomeStandby,
+            (true, false, _) => Collection::Complete,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub id: i64,
@@ -225,6 +274,16 @@ fn page(offset: usize, limit: usize) -> Result<()> {
 }
 
 const RUN: &str = "SELECT id,at,trigger,problem,log_gap FROM runs";
+pub(crate) fn manual_after(db: &Connection, previous: i64) -> Result<Option<Run>> {
+    Ok(db
+        .query_row(
+            &format!("{RUN} WHERE id>? AND trigger='manual' ORDER BY id LIMIT 1"),
+            [previous],
+            run_row,
+        )
+        .optional()?)
+}
+
 fn run_row(r: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         id: r.get(0)?,

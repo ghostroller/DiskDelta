@@ -184,6 +184,14 @@ impl Actions {
             Outcome::Failed => ("执行失败", DANGER),
             Outcome::Partial => ("部分完成", WARN),
         };
+        // A committed check has a collection summary followed by per-drive
+        // details and delivery status. The wire outcome covers all three.
+        let mut lines = reply.lines.iter();
+        let text = if *task == Task::Check && reply.run.is_some() {
+            lines.next().map_or(text, String::as_str)
+        } else {
+            text
+        };
         let mut dismiss = false;
         Frame::new()
             .fill(WHITE)
@@ -202,10 +210,10 @@ impl Actions {
                     .id_salt("results")
                     .max_height(138.)
                     .show(ui, |ui| {
-                        for line in &reply.lines {
+                        for line in lines {
                             ui.label(line);
                         }
-                        if reply.outcome == Outcome::Failed {
+                        if reply.outcome == Outcome::Failed && *task != Task::Check {
                             ui.label(muted(permission_hint()));
                         }
                     });
@@ -393,6 +401,37 @@ fn permission_hint() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn check_feedback_shows_collection_and_delivery_separately() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let reply = Reply {
+            outcome: Outcome::Partial,
+            run: Some(12),
+            lines: vec!["运行 #12  采集完成".into(), "通知投递失败".into()],
+        };
+        let mut actions = Actions {
+            result: Some((Task::Check, reply)),
+            ..Default::default()
+        };
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| actions.feedback(ui));
+        });
+        let text: String = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.contains("运行 #12  采集完成") && text.contains("通知投递失败"),
+            "{text}"
+        );
+        assert!(!text.contains("部分完成"));
+    }
+
     #[test]
     fn dry_run_operations_cannot_launch_a_child() {
         let source = Source {

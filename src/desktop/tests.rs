@@ -365,3 +365,64 @@ fn active_observation_survives_newer_messages_and_log_only_corrections() -> anyh
     );
     Ok(())
 }
+
+#[test]
+fn refreshed_and_reopened_overview_match_receipts_and_ignore_previous_samples() -> anyhow::Result<()>
+{
+    use diskdelta::control;
+    let dir = tempfile::tempdir()?;
+    let mut db = db::open(&dir.path().join("replay.sqlite"))?;
+    let ctx = Context::default();
+    let mut app = Desktop::new(&ctx, source(&dir));
+    wait(&mut app, &ctx);
+    assert!(frame(&mut app, &ctx, 1120., vec![]).contains("暂无检查记录"));
+    let mut next: Replay = serde_json::from_str(include_str!("../../examples/check-1.json"))?;
+    for (id, label) in [
+        (1, "采集完成"),
+        (2, "仅处理日志"),
+        (3, "采集失败"),
+        (4, "休眠跳过"),
+        (5, "采集部分失败"),
+    ] {
+        next.at += 60;
+        next.devices[0].timeout = id == 3;
+        next.devices[0].exit = if id == 4 { 3 } else { 0 };
+        if id == 5 {
+            let mut second: Replay =
+                serde_json::from_str(include_str!("../../examples/check-1.json"))?;
+            let b = &mut second.devices[0];
+            b.device.path = "B".into();
+            b.raw["serial_number"] = "B".into();
+            b.timeout = true;
+            next.devices.extend(second.devices);
+        }
+        if id == 2 {
+            engine::check(&mut db, &Default::default(), "timer", Some(&next))?;
+        } else {
+            let reply = control::check(
+                &mut db,
+                |db| engine::check(db, &Default::default(), "manual", Some(&next)),
+                |_| Ok(()),
+            )?;
+            assert!(reply.lines[0].contains(label), "{reply:?}");
+        }
+        app.reload(&ctx);
+        wait(&mut app, &ctx);
+        let text = frame(&mut app, &ctx, 1120., vec![]);
+        assert!(
+            text.contains(&format!("运行 #{id}")) && text.contains(label),
+            "{text}"
+        );
+        if id == 3 {
+            assert!(text.contains(&local(next.at - 120)), "{text}");
+        }
+        app = Desktop::new(&ctx, source(&dir));
+        wait(&mut app, &ctx);
+        let reopened = frame(&mut app, &ctx, 1120., vec![]);
+        assert!(
+            reopened.contains(&format!("运行 #{id}")) && reopened.contains(label),
+            "{reopened}"
+        );
+    }
+    Ok(())
+}

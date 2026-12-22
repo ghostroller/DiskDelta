@@ -2,7 +2,7 @@
 use crate::{
     alerts,
     model::{State, local},
-    query,
+    query::{self, Collection},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
@@ -42,35 +42,36 @@ pub fn check(
 ) -> Result<Reply> {
     let previous: i64 = db.query_row("SELECT coalesce(max(id),0) FROM runs", [], |r| r.get(0))?;
     let result = collect(db);
-    let delivery = alerts::flush(db, send);
-    let run: Option<(i64, i64, String, String)> = db
-        .query_row(
-            "SELECT id,at,problem,log_gap FROM runs
-             WHERE id>? AND trigger='manual' ORDER BY id LIMIT 1",
-            [previous],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    let delivery = deliver(db, send, "投递通知").unwrap_or_else(|e| {
+        Reply::new(
+            Outcome::Failed,
+            vec![format!("无法核实通知投递状态。{e:#}")],
         )
-        .optional()?;
-    let Some((id, at, problem, gap)) = run else {
+    });
+    let Some(run) = query::manual_after(db, previous)? else {
         result?;
         anyhow::bail!("本次检查未生成新的运行记录，无法确认完成。请检查数据目录和写入权限");
     };
-    let mut lines = vec![format!("运行 #{id}  {}", local(at))];
-    let mut incomplete = !problem.is_empty() || !gap.is_empty();
+    let snapshots = query::run_snapshots(db, run.id)?;
+    let collection = run.collection(&snapshots);
+    let query::Run {
+        id,
+        at,
+        problem,
+        log_gap: gap,
+        ..
+    } = run;
+    let mut lines = vec![format!("运行 #{id}  {}  {}", local(at), collection.label())];
+    lines.extend(delivery.lines);
     if !problem.is_empty() {
         lines.push(format!("{problem}。请检查 smartctl、访问权限及设备连接"));
     }
     if !gap.is_empty() {
         lines.push(format!("{gap}。请检查系统日志访问权限和保留范围"));
     }
-    let mut readable = false;
-    let mut skipped = false;
-    for snapshot in query::run_snapshots(db, id)? {
+    for snapshot in snapshots {
         let reading = snapshot.reading;
         let state = reading.state;
-        readable |= snapshot.valid;
-        skipped |= state == State::Standby;
-        incomplete |= state != State::Read || snapshot.disk.is_none();
         let disk = snapshot
             .disk
             .map_or_else(|| "待确认".into(), |n| format!("盘 {n}"));
@@ -110,19 +111,18 @@ pub fn check(
         }
         lines.push(description.trim_end().to_string());
     }
-    if let Err(error) = delivery {
-        incomplete = true;
-        lines.push(format!("通知暂未投递，已留待补发。{error:#}"));
-    }
     let outcome = if let Err(error) = result {
         if problem != format!("{error:#}") {
             lines.push(format!("检查失败。{error:#}"));
         }
         Outcome::Failed
-    } else if !readable && !skipped {
+    } else if collection == Collection::Failed {
         lines.push("本次没有取得有效的 SMART 数据。".into());
         Outcome::Failed
-    } else if incomplete {
+    } else if collection != Collection::Complete
+        || !gap.is_empty()
+        || delivery.outcome != Outcome::Done
+    {
         Outcome::Partial
     } else {
         Outcome::Done
@@ -135,6 +135,10 @@ pub fn check(
 }
 
 pub fn flush(db: &Connection, send: impl Fn(&str) -> Result<()>) -> Result<Reply> {
+    deliver(db, send, "补发")
+}
+
+fn deliver(db: &Connection, send: impl Fn(&str) -> Result<()>, action: &str) -> Result<Reply> {
     let pending = || {
         db.query_row(
             "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
@@ -146,7 +150,7 @@ pub fn flush(db: &Connection, send: impl Fn(&str) -> Result<()>) -> Result<Reply
     let result = alerts::flush(db, send);
     let after = pending()?;
     let sent = before - after;
-    let mut lines = vec![format!("本次补发 {sent} 条，待投递 {after} 条")];
+    let mut lines = vec![format!("本次{action} {sent} 条，待投递 {after} 条")];
     let outcome = if let Err(error) = result {
         lines.push(format!(
             "通知投递失败，请登录本机桌面并检查通知权限。{error:#}"

@@ -141,6 +141,7 @@ fn reports_only_new_records_with_per_disk_status_and_previous_valid_time() -> Re
     let mut db = db::open(Path::new(":memory:"))?;
     let first = run(&mut db, json!({"at":0,"devices":[drive()]}))?;
     assert_eq!((first.outcome, first.run), (Outcome::Done, Some(1)));
+    assert!(first.lines[0].contains("采集完成"));
     assert!(first.lines.join("").contains("已读取"));
     let mut failed = drive();
     failed["timeout"] = json!(true);
@@ -151,6 +152,7 @@ fn reports_only_new_records_with_per_disk_status_and_previous_valid_time() -> Re
     assert_eq!((partial.outcome, partial.run), (Outcome::Partial, Some(2)));
     for text in [
         "运行 #2",
+        "采集部分失败",
         "上次有效读数 #1",
         "超时",
         "Fixture / B",
@@ -213,6 +215,8 @@ fn undelivered_notifications_remain_pending_and_can_be_flushed() -> Result<()> {
         |_| bail!("no session"),
     )?;
     assert_eq!((reply.outcome, reply.run), (Outcome::Partial, Some(1)));
+    assert!(reply.lines[0].contains("采集完成"));
+    assert!(reply.lines[1].contains("本次投递通知 0 条，待投递 1 条"));
     assert!(reply.lines.join("").contains("no session"));
     let blocked = control::flush(&db, |_| bail!("no session"))?;
     assert_eq!(blocked.outcome, Outcome::Failed);
@@ -220,6 +224,34 @@ fn undelivered_notifications_remain_pending_and_can_be_flushed() -> Result<()> {
     let sent = control::flush(&db, |_| Ok(()))?;
     assert_eq!(sent.outcome, Outcome::Done);
     assert!(sent.lines.join("").contains("本次补发 1 条，待投递 0 条"));
+    Ok(())
+}
+
+#[test]
+fn distinguishes_standby_from_partial_and_total_failure() -> Result<()> {
+    let mut db = db::open(Path::new(":memory:"))?;
+    let mut a = drive();
+    a["exit"] = json!(3);
+    a["raw"]["power_mode"] = json!("STANDBY");
+    let standby = run(&mut db, json!({"at":0,"devices":[a]}))?;
+    assert_eq!(standby.outcome, Outcome::Partial);
+    assert!(standby.lines[0].contains("休眠跳过"));
+    let mut b = drive();
+    b["path"] = json!("B");
+    b["raw"]["serial_number"] = json!("B");
+    b["timeout"] = json!(true);
+    let mixed = run(&mut db, json!({"at":30,"devices":[a,b]}))?;
+    assert_eq!(mixed.outcome, Outcome::Partial);
+    assert!(mixed.lines[0].contains("采集部分失败"));
+    a["timeout"] = json!(true);
+    let failed = run(&mut db, json!({"at":60,"devices":[a,b]}))?;
+    assert_eq!(failed.outcome, Outcome::Failed);
+    assert!(failed.lines[0].contains("采集失败"));
+    b["timeout"] = json!(false);
+    a["timeout"] = json!(false);
+    let some = run(&mut db, json!({"at":90,"devices":[a,b]}))?;
+    assert_eq!(some.outcome, Outcome::Partial);
+    assert!(some.lines[0].contains("部分盘休眠跳过"));
     Ok(())
 }
 

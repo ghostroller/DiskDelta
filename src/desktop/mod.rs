@@ -209,26 +209,18 @@ impl Desktop {
             && let Some(run) = &page.home.last
         {
             ui.horizontal_wrapped(|ui| {
-                let outcome = if !run.problem.is_empty() {
-                    "扫描异常"
-                } else if !run.log_gap.is_empty() {
-                    "日志有缺口"
-                } else if page.home.slots.iter().any(|s| {
-                    s.snapshot.run == run.id
-                        && (!s.snapshot.valid
-                            || s.snapshot.disk.is_none()
-                            || s.snapshot.reading.state != diskdelta::model::State::Read)
-                }) {
-                    "采集不完整"
-                } else {
-                    "已完成"
-                };
+                let outcome = run
+                    .collection(page.home.slots.iter().map(|s| &s.snapshot))
+                    .label();
                 ui.label(muted(format!(
                     "最近{}检查   {}    运行 #{}    {outcome}",
                     trigger(&run.trigger),
                     local(run.at),
                     run.id
                 )));
+                if !run.log_gap.is_empty() {
+                    ui.colored_label(WARN, "日志有缺口");
+                }
                 ui.label(muted(format!(
                     "{}通知 {} 条",
                     if self.source.offline {
