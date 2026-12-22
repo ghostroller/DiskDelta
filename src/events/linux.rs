@@ -1,7 +1,7 @@
 //! journalctl --cursor is inclusive. Re-read the anchor to detect a rotated
 //! journal, then advance on every kernel record, including non-storage events.
 use super::{Batch, Event, Kind};
-use crate::process::{Output, run};
+use crate::process::{Output, capture};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::process::Command;
@@ -57,7 +57,7 @@ pub(super) fn namespace(
     Some(format!("/dev/{name}"))
 }
 
-fn query(cursor: Option<&str>, now: i64) -> Command {
+fn query(cursor: Option<&str>, now: i64, limit: usize) -> Command {
     let mut cmd = Command::new("/usr/bin/journalctl");
     // -k would restrict the journal to the current boot.
     cmd.env("LC_ALL", "C")
@@ -67,7 +67,8 @@ fn query(cursor: Option<&str>, now: i64) -> Command {
             "--output=json",
             "--output-fields=MESSAGE,_UDEV_DEVNODE",
         ])
-        .arg(format!("--lines={LIMIT}"))
+        // Read forward from the same inclusive anchor even on a smaller page.
+        .arg(format!("--lines=+{limit}"))
         .arg(format!("--until=@{now}"))
         .arg(match cursor {
             Some(c) => format!("--cursor={c}"),
@@ -78,7 +79,7 @@ fn query(cursor: Option<&str>, now: i64) -> Command {
 }
 
 pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
-    read_with(cursor, now, run)
+    read_with(cursor, now, capture)
 }
 
 fn read_with(
@@ -87,20 +88,44 @@ fn read_with(
     mut invoke: impl FnMut(&mut Command, u64) -> Result<Output>,
 ) -> Result<Batch> {
     let cursor = cursor.filter(|s| !s.is_empty());
-    let mut out = invoke(&mut query(cursor, now), 15)?;
+    let start = std::time::Instant::now();
+    let mut page = |anchor: Option<&str>| -> Result<(Output, usize)> {
+        let minimum = if anchor.is_some() { 2 } else { 1 };
+        let mut limit = LIMIT;
+        loop {
+            let seconds = 15_u64.saturating_sub(start.elapsed().as_secs());
+            ensure!(seconds > 0, "journalctl 超时");
+            let out = invoke(&mut query(anchor, now, limit), seconds)?;
+            ensure!(!out.timeout, "journalctl 超时");
+            if !out.truncated {
+                return Ok((out, limit));
+            }
+            // The anchor itself takes one row. Never parse a prefix or
+            // advance to a cursor from an incomplete response.
+            ensure!(
+                limit > minimum,
+                "journalctl 最小可推进页仍超过 8 MiB，保留原游标"
+            );
+            limit /= 2;
+        }
+    };
+    let (mut out, mut limit) = page(cursor)?;
     let mut seek_warning = String::new();
     if cursor.is_some()
-        && !out.timeout
         && (out.exit != 0 && out.stderr.contains("cursor")
             || out.exit == 0 && out.stdout.trim().is_empty())
     {
         // A rejected cursor or an absent anchor should not permanently block new events.
         seek_warning = out.stderr.trim().chars().take(240).collect();
-        out = invoke(&mut query(None, now), 15)?;
+        (out, limit) = page(None)?;
     }
-    ensure!(!out.timeout, "journalctl 超时");
     let quiet = out.stderr.trim().is_empty();
     let mut batch = finish(out, cursor)?;
+    if limit < LIMIT {
+        batch.gaps.push(format!(
+            "journald 原页超过 8 MiB，已缩至 {limit} 条，后续记录下次继续读取"
+        ));
+    }
     if !seek_warning.is_empty() {
         batch.gaps.push(format!("journalctl: {seek_warning}"));
     }
@@ -116,7 +141,7 @@ fn read_with(
         match probe {
             Err(e) => batch.gaps.push(format!("journalctl 权限检查失败 {e:#}")),
             Ok(p) if p.timeout => batch.gaps.push("journalctl 权限检查超时".into()),
-            Ok(p) if p.exit != 0 || !p.stderr.trim().is_empty() => {
+            Ok(p) if p.truncated || p.exit != 0 || !p.stderr.trim().is_empty() => {
                 let detail: String = p.stderr.trim().chars().take(240).collect();
                 batch
                     .gaps
@@ -294,6 +319,101 @@ fn parse(lines: &str, cursor: Option<&str>) -> Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_journal_retries_from_the_anchor_and_never_uses_a_truncated_cursor() -> Result<()> {
+        let mut sizes = Vec::new();
+        let batch = read_with(Some("old"), 123, |cmd, seconds| {
+            let has = |arg: &str| cmd.get_args().any(|a| a == arg);
+            if has("--lines=0") {
+                return Ok(Output {
+                    stderr: "Insufficient permissions".into(),
+                    ..Output::default()
+                });
+            }
+            assert!(has("--cursor=old") && has("--until=@123"));
+            assert!((1..=15).contains(&seconds));
+            let limit = cmd
+                .get_args()
+                .find_map(|s| s.to_str()?.strip_prefix("--lines=")?.parse::<usize>().ok())
+                .unwrap();
+            sizes.push(limit);
+            if limit > 2048 {
+                return Ok(Output {
+                    truncated: true,
+                    stdout: "{\"__CURSOR\":\"bogus\"}\n".into(),
+                    ..Output::default()
+                });
+            }
+            assert!(has("--lines=+2048"));
+            let mut stdout = String::from("{\"__CURSOR\":\"old\"}\n");
+            for i in 1..limit {
+                stdout.push_str(&format!("{{\"__CURSOR\":\"c{i}\",\"__REALTIME_TIMESTAMP\":1000000,\"MESSAGE\":\"I/O error, dev sda\"}}\n"));
+            }
+            Ok(Output {
+                stdout,
+                ..Output::default()
+            })
+        })?;
+        assert_eq!(sizes, [4096, 2048]);
+        assert_eq!(batch.cursor, "c2047");
+        assert_eq!(batch.events.len(), 2047);
+        assert!(batch.gaps.iter().any(|g| g.contains("2048")));
+        assert!(batch.gaps.iter().any(|g| g.contains("permissions")));
+        let next = read_with(Some(&batch.cursor), 160, |cmd, _| {
+            if cmd.get_args().any(|a| a == "--lines=0") {
+                return Ok(Output::default());
+            }
+            assert!(cmd.get_args().any(|a| a == "--cursor=c2047"));
+            Ok(Output { stdout:concat!(
+                r#"{"__CURSOR":"c2047","MESSAGE":"I/O error, dev sda","__REALTIME_TIMESTAMP":1000000}"#, "\n",
+                r#"{"__CURSOR":"c2048","MESSAGE":"I/O error, dev sda","__REALTIME_TIMESTAMP":2000000}"#
+            ).into(), ..Output::default()})
+        })?;
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.cursor, "c2048");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_journal_bounds_retries_and_preserves_rotation_diagnostics() -> Result<()> {
+        for anchor in [None, Some("anchor")] {
+            let mut calls = 0;
+            let result = read_with(anchor, 100, |_, _| {
+                calls += 1;
+                assert!(calls <= 13);
+                Ok(Output {
+                    truncated: true,
+                    ..Output::default()
+                })
+            });
+            assert!(result.unwrap_err().to_string().contains("8 MiB"));
+        }
+        let mut calls = 0;
+        let batch = read_with(Some("rotated"), 100, |cmd, _| {
+            calls += 1;
+            let mut out = Output::default();
+            match calls {
+                1 => {
+                    out.exit = 1;
+                    out.stderr = "Failed to seek cursor".into();
+                }
+                2 => out.truncated = true,
+                3 => {
+                    assert!(!cmd.get_args().any(|s| s == "--cursor=rotated"));
+                    out.stdout =
+                        r#"{"__CURSOR":"now","MESSAGE":"ok","__REALTIME_TIMESTAMP":2000000}"#
+                            .into();
+                }
+                _ => assert!(cmd.get_args().any(|s| s == "--lines=0")),
+            }
+            Ok(out)
+        })?;
+        assert_eq!(batch.cursor, "now");
+        assert!(batch.gaps.iter().any(|g| g.contains("轮转")));
+        assert!(batch.gaps.iter().any(|g| g.contains("seek cursor")));
+        Ok(())
+    }
 
     #[test]
     fn nvme_namespace_needs_a_unique_topology_and_matching_hardware() -> Result<()> {
