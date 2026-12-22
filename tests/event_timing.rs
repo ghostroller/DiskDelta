@@ -59,3 +59,79 @@ fn out_of_order_pages_use_occurrence_time_and_skip_isolated_errors() -> Result<(
     assert_eq!(notification_count(&db)?, 1);
     Ok(())
 }
+
+fn disconnect(at: i64) -> Value {
+    json!({"source":"test","key":"detached","kind":"disconnect","at":at,"hint":"a","summary":"removed"})
+}
+
+fn watch(db: &Connection) -> Result<(bool, bool)> {
+    Ok(db.query_row("SELECT watch,watch_io FROM disks", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?)
+}
+
+#[test]
+fn late_detach_retracts_path_evidence_but_preserves_the_original_decision() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    check(&mut db, 200, vec![error("a", 120), error("b", 150)], 0)?;
+    assert_eq!(watch(&db)?, (true, true));
+    check(&mut db, 300, vec![disconnect(135)], 0)?;
+    assert_eq!(watch(&db)?, (false, false));
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM events WHERE disk IS NULL AND original_disk=1
+        AND corrected_run=3 AND correction LIKE '%断开%' AND summary='I/O timeout'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 2);
+    let reason: String =
+        db.query_row("SELECT reason FROM snapshots WHERE run=2", [], |r| r.get(0))?;
+    assert!(reason.contains("超时 2 次"));
+    let count = notification_count(&db)?;
+    check(
+        &mut db,
+        500,
+        vec![disconnect(135), error("a", 120), error("c", 350)],
+        0,
+    )?;
+    assert_eq!(notification_count(&db)?, count);
+    assert_eq!(watch(&db)?, (false, false));
+    Ok(())
+}
+
+#[test]
+fn unrelated_smart_or_serial_evidence_survives_a_late_detach() -> Result<()> {
+    for media in [0, 1] {
+        let mut db = db::open(":memory:".as_ref())?;
+        check(&mut db, 100, vec![], 0)?;
+        let mut records = vec![error("a", 120), error("b", 150)];
+        if media == 0 {
+            for key in ["s1", "s2"] {
+                let mut e = error(key, 165);
+                e["serial"] = json!("A");
+                records.push(e);
+            }
+        }
+        check(&mut db, 200, records, media)?;
+        check(&mut db, 300, vec![disconnect(110)], media)?;
+        assert_eq!(watch(&db)?, (true, media == 0));
+        let kept: i64 = db.query_row("SELECT count(disk) FROM events", [], |r| r.get(0))?;
+        assert_eq!(kept, if media == 0 { 2 } else { 0 });
+    }
+    Ok(())
+}
+
+#[test]
+fn disconnect_outside_the_verification_interval_keeps_prior_evidence() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    check(&mut db, 200, vec![error("a", 120), error("b", 150)], 0)?;
+    check(&mut db, 400, vec![disconnect(250)], 0)?;
+    assert_eq!(watch(&db)?, (true, true));
+    assert_eq!(
+        db.query_row("SELECT count(disk) FROM events", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
+}

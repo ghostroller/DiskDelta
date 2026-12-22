@@ -95,6 +95,7 @@ pub fn ingest(
     mut batch: Batch,
     confirmed: &[(String, i64)],
     ambiguous: &HashSet<&str>,
+    cfg: &crate::config::Config,
 ) -> Result<Evidence> {
     let disks = if batch.events.iter().any(|e| e.serial.is_some()) {
         db::disks(db)?
@@ -102,6 +103,7 @@ pub fn ingest(
         vec![]
     };
     let mut fresh = BTreeMap::<i64, BTreeSet<i64>>::new();
+    let mut corrected = BTreeSet::new();
     for event in batch.events {
         if event.key.is_empty() || event.source.is_empty() || event.at < 0 || event.at > now + 60 {
             batch.gaps.push("缺少事件标识、来源或有效时间".into());
@@ -122,12 +124,48 @@ pub fn ingest(
                     .is_some_and(|hint| confirmed.iter().any(|(p, d)| p == hint && *d != id));
                 (hits.next().is_none() && !conflict && event.kind != Kind::Reset).then_some(id)
             });
-        let added=db.execute("INSERT INTO events(source,event_key,at,kind,hint,serial,summary,disk,run) VALUES(?,?,?,?,?,?,?,?,?)
+        let added = db.execute(
+            "INSERT INTO events(source,event_key,at,kind,hint,serial,summary,disk,run,assigned_run)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(source,event_key) DO NOTHING",
-            params![event.source,event.key,event.at,format!("{:?}",event.kind),event.hint,event.serial,
-             event.summary.replace(char::is_control," ").chars().take(240).collect::<String>(),disk,run])?;
-        if added > 0
-            && matches!(event.kind, Kind::Io | Kind::Timeout)
+            params![
+                event.source,
+                event.key,
+                event.at,
+                format!("{:?}", event.kind),
+                event.hint,
+                event.serial,
+                event
+                    .summary
+                    .replace(char::is_control, " ")
+                    .chars()
+                    .take(240)
+                    .collect::<String>(),
+                disk,
+                run,
+                disk.map(|_| run)
+            ],
+        )?;
+        if added == 0 {
+            continue;
+        }
+        if event.kind == Kind::Disconnect
+            && let Some(hint) = event.hint
+        {
+            let reason = format!(
+                "运行 #{run} 更正，补读到 {} 的断开事件 #{}，撤销此前按路径归属的盘 ",
+                local(event.at),
+                db.last_insert_rowid()
+            );
+            let mut retract = db.prepare(
+                "UPDATE events SET original_disk=disk,disk=NULL,corrected_run=?3,correction=?4 || disk
+                 WHERE hint=?1 AND disk IS NOT NULL AND serial IS NULL AND kind IN ('Io','Timeout')
+                 AND ?2 BETWEEN path_from AND path_to RETURNING original_disk")?;
+            let mut ids = retract.query(params![hint, event.at, run, reason])?;
+            while let Some(row) = ids.next()? {
+                corrected.insert(row.get::<_, i64>(0)?);
+            }
+        } else if matches!(event.kind, Kind::Io | Kind::Timeout)
             && let Some(id) = disk
         {
             fresh.entry(id).or_default().insert(event.at);
@@ -146,13 +184,21 @@ pub fn ingest(
             |r| r.get(0),
         )?;
         let Some(lower) = lower else { continue };
-        let mut resolve=db.prepare("UPDATE events SET disk=?1 WHERE hint=?2 AND disk IS NULL AND serial IS NULL
+        // Save the closest pair of observations surrounding each event.
+        // A disconnect in a different interval must not erase this match.
+        let mut resolve=db.prepare("UPDATE events SET disk=?1,assigned_run=?5,
+            path_from=coalesce((SELECT max(at) FROM snapshots WHERE disk=?1 AND at BETWEEN ?3 AND events.at),?3),
+            path_to=coalesce((SELECT min(at) FROM snapshots WHERE disk=?1 AND at BETWEEN events.at AND ?4),?4)
+            WHERE hint=?2 AND disk IS NULL AND serial IS NULL AND corrected_run IS NULL
             AND at BETWEEN ?3 AND ?4 AND kind IN ('Io','Timeout')
             AND NOT EXISTS(SELECT 1 FROM events WHERE hint=?2 AND kind='Disconnect' AND at BETWEEN ?3 AND ?4) RETURNING at")?;
-        let mut times = resolve.query(params![id, hint, lower, now])?;
+        let mut times = resolve.query(params![id, hint, lower, now, run])?;
         while let Some(row) = times.next()? {
             fresh.entry(*id).or_default().insert(row.get(0)?);
         }
+    }
+    for id in corrected {
+        reconcile_watch(db, id, now, cfg.normal_minutes)?;
     }
     if !batch.cursor.is_empty() {
         db.execute("INSERT INTO log_cursor VALUES(?,?) ON CONFLICT(source) DO UPDATE SET token=excluded.token",params![std::env::consts::OS,batch.cursor])?;
@@ -178,6 +224,10 @@ pub fn ingest(
     };
     for (id, times) in fresh {
         if let Some(text) = repeated(db, id, now, &times)? {
+            db.execute(
+                "UPDATE disks SET io_since_run=? WHERE id=? AND NOT watch_io",
+                params![run, id],
+            )?;
             evidence.affected.insert(id);
             evidence.repeated.insert(id, text);
         } else if times.last().is_some_and(|t| *t >= now - 86400) {
@@ -185,6 +235,40 @@ pub fn ingest(
         }
     }
     Ok(evidence)
+}
+
+// Re-evaluate only the active I/O episode. A valid pair involving an event
+// assigned during this episode, or a separate SMART reason, can keep watch.
+fn reconcile_watch(db: &Connection, id: i64, now: i64, normal_minutes: i64) -> Result<()> {
+    let updated = db.execute(
+        "UPDATE disks SET watch_io=0,io_since_run=NULL,watch=watch_smart,
+          stable=CASE WHEN watch_smart THEN stable ELSE 0 END,
+          watch_fields=CASE WHEN watch_smart THEN watch_fields ELSE '{}' END,
+          due=CASE WHEN watch_smart THEN due ELSE
+            coalesce((SELECT at FROM snapshots WHERE disk=?1 ORDER BY id DESC LIMIT 1)+?2,due) END
+         WHERE id=?1 AND watch_io AND NOT EXISTS(
+           SELECT 1 FROM events a WHERE a.disk=?1 AND a.kind IN ('Io','Timeout')
+             AND a.assigned_run>=coalesce(disks.io_since_run,0)
+             AND EXISTS(SELECT 1 FROM events b WHERE b.disk=?1 AND b.kind IN ('Io','Timeout')
+               AND b.id<>a.id AND b.at BETWEEN a.at-86400 AND a.at+86400))",
+        params![id, normal_minutes * 60],
+    )?;
+    if updated > 0 {
+        let key: String =
+            db.query_row("SELECT identity FROM disks WHERE id=?", [id], |r| r.get(0))?;
+        let label = serde_json::from_str::<crate::model::Identity>(&key)?.label();
+        alerts::enqueue(
+            db,
+            now,
+            Some(id),
+            None,
+            &format!(
+                "{label} {} 归属更正，补读到断开记录，已撤销本次重复 I/O 的观察依据。请核对设备连接及独立 SMART 证据",
+                local(now)
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 // Anchor a rolling day on occurrence time, not discovery time. A late record
@@ -247,7 +331,7 @@ pub fn observe(db: &Connection, now: i64, watch_due: i64, mut evidence: Evidence
 
 pub fn list(db: &Connection, disk: Option<i64>) -> Result<()> {
     let mut stmt = db.prepare(
-        "SELECT e.at,e.source,e.event_key,e.kind,e.hint,e.disk,e.summary,e.run
+        "SELECT e.at,e.source,e.event_key,e.kind,e.hint,e.disk,e.summary,e.run,e.correction
         FROM events e WHERE ?1 IS NULL OR e.disk=?1 ORDER BY e.at DESC,e.id DESC",
     )?;
     let mut rows = stmt.query([disk])?;
@@ -272,6 +356,10 @@ pub fn list(db: &Connection, disk: Option<i64>) -> Result<()> {
             r.get::<_, i64>(7)?,
             r.get::<_, String>(6)?
         );
+        let correction: String = r.get(8)?;
+        if !correction.is_empty() {
+            println!("  {correction}");
+        }
     }
     let mut gaps = db.prepare("SELECT at,log_gap FROM runs WHERE log_gap!='' ORDER BY id DESC")?;
     let mut rows = gaps.query([])?;
