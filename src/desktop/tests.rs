@@ -115,13 +115,13 @@ fn raw_is_loaded_only_on_request_and_comparisons_cannot_cross_disks() {
         tab: Tab::History,
         ..Default::default()
     };
-    let p = load(&s, &f).unwrap();
+    let p = load(&s, &f, None).unwrap();
     assert!(p.evidence.is_none());
     assert_eq!(p.comparison.unwrap().unwrap().from.id, 2);
     f.pair = [Some(1), Some(3)];
     f.mode = 1;
     f.evidence = Some(Evidence::Raw(1));
-    let p = load(&s, &f).unwrap();
+    let p = load(&s, &f, None).unwrap();
     let evidence = p.evidence.unwrap();
     assert!(evidence.contains("DEMO-A") && evidence.contains("stderr\n\nstdout\n"));
     assert_eq!(p.comparison.unwrap().unwrap().rows[0].delta, "+5");
@@ -129,7 +129,7 @@ fn raw_is_loaded_only_on_request_and_comparisons_cannot_cross_disks() {
     assert_eq!(f.pair, [None, None]);
     assert!(f.evidence.is_none());
     f.pair = [Some(1), Some(3)];
-    assert!(load(&s, &f).unwrap().comparison.unwrap().is_err());
+    assert!(load(&s, &f, None).unwrap().comparison.unwrap().is_err());
 }
 
 #[test]
@@ -462,5 +462,82 @@ fn refreshed_and_reopened_overview_match_receipts_and_ignore_previous_samples() 
             "{reopened}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn history_worker_moves_only_the_current_comparison_between_pages() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    for tmp in [&dir, &other] {
+        let mut db = db::open(&tmp.path().join("replay.sqlite"))?;
+        let mut input: Replay = serde_json::from_str(include_str!("../../examples/check-1.json"))?;
+        for n in 0..54 {
+            input.at += 60;
+            input.devices[0].raw["nvme_smart_health_information_log"]["media_errors"] = n.into();
+            engine::check(&mut db, &Default::default(), "manual", Some(&input))?;
+        }
+    }
+    let ctx = Context::default();
+    let mut app = Desktop::new(&ctx, source(&dir));
+    wait(&mut app, &ctx);
+    app.filter.show(Tab::History, Some(1));
+    app.filter.pair = [Some(1), Some(54)];
+    let read = |app: &mut Desktop| {
+        app.reload(&ctx);
+        wait(app, &ctx);
+    };
+    fn page(app: &mut Desktop) -> &mut Page {
+        app.loaded.as_mut().unwrap().page.as_mut().unwrap()
+    }
+    fn marked(app: &mut Desktop) -> bool {
+        let from = &mut page(app)
+            .comparison
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .from;
+        // Mark just the in-memory result. Re-running compare reloads the original.
+        std::mem::replace(&mut from.reason, "test-marker".into()) == "test-marker"
+    }
+    read(&mut app);
+    assert!(!marked(&mut app));
+    let next = page(&mut app).next.unwrap();
+    app.filter.pages.push(next);
+    read(&mut app);
+    assert_eq!(page(&mut app).history[0].id, 29);
+    assert!(marked(&mut app));
+    app.filter.evidence = Some(Evidence::Raw(1));
+    read(&mut app);
+    assert!(page(&mut app).evidence.is_some() && marked(&mut app));
+    app.filter.evidence = None;
+    app.filter.pages.pop();
+    read(&mut app);
+    assert!(page(&mut app).evidence.is_none() && marked(&mut app));
+    let db = db::open(&dir.path().join("replay.sqlite"))?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.execute_batch("BEGIN EXCLUSIVE; ROLLBACK")?;
+    app.filter.mode = 2;
+    read(&mut app);
+    assert!(!marked(&mut app));
+    app.filter.pair[0] = Some(2);
+    read(&mut app);
+    assert!(!marked(&mut app));
+    app.filter.pair[1] = Some(53);
+    read(&mut app);
+    assert!(!marked(&mut app));
+    app.source = source(&other);
+    read(&mut app);
+    assert!(!marked(&mut app));
+    app.filter.pages.clear();
+    read(&mut app);
+    assert!(!marked(&mut app));
+    app.filter.disk = Some(2);
+    read(&mut app);
+    assert!(page(&mut app).comparison.as_ref().unwrap().is_err());
+    app.filter.disk = Some(1);
+    read(&mut app);
+    assert!(!marked(&mut app));
     Ok(())
 }

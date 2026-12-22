@@ -66,7 +66,11 @@ impl Desktop {
         app
     }
     fn reload(&mut self, ctx: &Context) {
-        self.loaded = None;
+        let previous = self
+            .loaded
+            .take()
+            .and_then(|r| r.page.ok())
+            .and_then(|page| page.reuse(&self.source, &self.filter));
         // Coalesce clicks and navigation into one read of the latest selection.
         // Never show a reply from an earlier directory or filter.
         self.reload_pending = self.reader.is_some();
@@ -79,7 +83,7 @@ impl Desktop {
         std::thread::spawn(move || {
             // Settings stay usable even before the first database exists.
             // Read outside the SQLite transaction, on the same bounded worker.
-            let page = load(&source, &filter).map_err(|e| format!("{e:#}"));
+            let page = load(&source, &filter, previous).map_err(|e| format!("{e:#}"));
             let needs_target = filter.tab == Tab::Overview
                 && page
                     .as_ref()
@@ -328,7 +332,7 @@ impl Desktop {
         if self.tasks.receive() || (self.reader.is_none() && self.reload_pending) {
             self.reload(ctx);
         }
-        // Keep only seek keys, never a connection or a transaction, between clicks.
+        // Pin the browsing range without keeping a read transaction open.
         if self.filter.pages.is_empty()
             && let Some(Ok(p)) = self.loaded.as_ref().map(|r| &r.page)
             && let Some(first) = p.current

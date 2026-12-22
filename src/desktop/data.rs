@@ -43,12 +43,23 @@ impl Filter {
     }
 }
 pub const PAGE: usize = 25;
+
+// The first seek key freezes the automatic pair as new snapshots arrive.
+// An explicit refresh clears the keys, even if the newest ID is unchanged.
+struct Scope {
+    source: Source,
+    first: PageStart,
+    pair: [Option<i64>; 2],
+    mode: usize,
+}
+
 #[derive(Default)]
 pub struct Page {
     pub home: Overview,
     pub selected: Option<i64>,
     pub history: Vec<Snapshot>,
     pub comparison: Option<Result<Comparison>>,
+    scope: Option<Scope>,
     pub events: Vec<Event>,
     pub runs: Vec<Run>,
     pub evidence: Option<String>,
@@ -57,7 +68,27 @@ pub struct Page {
     pub next: Option<PageStart>,
 }
 
-pub fn load(source: &Source, f: &Filter) -> Result<Page> {
+impl Page {
+    // Move only a successful comparison to the next worker. Drop raw output,
+    // the previous history page and the overview before spawning it.
+    pub fn reuse(self, source: &Source, f: &Filter) -> Option<Comparison> {
+        let scope = self.scope?;
+        if f.tab == Tab::History
+            && !f.unconfirmed
+            && self.selected == f.disk
+            && scope.source == *source
+            && f.pages.first() == Some(&scope.first)
+            && f.pair == scope.pair
+            && f.mode == scope.mode
+        {
+            self.comparison?.ok()
+        } else {
+            None
+        }
+    }
+}
+
+pub fn load(source: &Source, f: &Filter, previous: Option<Comparison>) -> Result<Page> {
     let db = query::open(&source.dir, source.offline)?;
     query::consistent(&db, |db| {
         let mut home = query::overview(db)?;
@@ -91,13 +122,17 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
                     && let Some(id) = selected
                     && f.pair[0].is_some() == f.pair[1].is_some()
                 {
-                    let selection = match f.pair {
-                        [Some(a), Some(b)] => Ok([a, b]),
-                        _ => f.pages.first().unwrap_or(&start).latest_pair(db, id),
-                    };
-                    data.comparison = Some(selection.and_then(|[a, b]| {
-                        query::compare(db, id, Some(a), Some(b), f.mode == 1, f.mode == 2)
-                    }));
+                    data.comparison = Some(if let Some(c) = previous {
+                        Ok(c)
+                    } else {
+                        let selection = match f.pair {
+                            [Some(a), Some(b)] => Ok([a, b]),
+                            _ => f.pages.first().unwrap_or(&start).latest_pair(db, id),
+                        };
+                        selection.and_then(|[a, b]| {
+                            query::compare(db, id, Some(a), Some(b), f.mode == 1, f.mode == 2)
+                        })
+                    });
                 }
             }
             Tab::Events => {
@@ -129,6 +164,16 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
                     data.next = ids.next_back().map(|id| PageStart::through(id - 1));
                 }
             }
+        }
+        if data.comparison.as_ref().is_some_and(Result::is_ok)
+            && let Some(first) = f.pages.first().copied().or(data.current)
+        {
+            data.scope = Some(Scope {
+                source: source.clone(),
+                first,
+                pair: f.pair,
+                mode: f.mode,
+            });
         }
         data.evidence = f
             .evidence
@@ -230,12 +275,18 @@ mod tests {
             disk: Some(1),
             ..Default::default()
         };
-        let page = load(&s, &f)?;
+        let page = load(&s, &f, None)?;
         f.pages.push(page.current.unwrap());
 
         f.pages.push(page.next.unwrap());
         check()?;
-        let second = load(&s, &f)?;
+        let newest = page.history[0].id;
+        let cached = page.reuse(&s, &f).expect("same automatic selection");
+        // Reuse and a cold read of the same range must also agree after
+        // another process appends a newer sample.
+        let old = load(&s, &f, Some(cached))?.comparison.unwrap()?;
+        assert_eq!((old.from.id, old.to.id), (49, 50));
+        let second = load(&s, &f, None)?;
         assert_eq!(
             second.history.iter().map(|s| s.id).collect::<Vec<_>>(),
             (1..=25).rev().collect::<Vec<_>>()
@@ -243,15 +294,15 @@ mod tests {
         assert!(!second.more);
         let automatic = second.comparison.unwrap()?;
         assert_eq!((automatic.from.id, automatic.to.id), (49, 50));
-        f.pair = [Some(second.history[24].id), Some(page.history[0].id)];
+        f.pair = [Some(second.history[24].id), Some(newest)];
         f.pages.pop();
-        let back = load(&s, &f)?;
+        let back = load(&s, &f, None)?;
         assert_eq!(back.history[0].id, 50);
         let comparison = back.comparison.unwrap()?;
         assert_eq!((comparison.from.id, comparison.to.id), (1, 50));
         f.pages.clear();
         f.pair = [None; 2];
-        let refreshed = load(&s, &f)?;
+        let refreshed = load(&s, &f, None)?;
         assert_eq!(refreshed.history[0].id, 51);
         assert_eq!(refreshed.comparison.unwrap()?.to.id, 51);
         Ok(())
