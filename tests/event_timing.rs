@@ -14,15 +14,23 @@ fn identified(key: &str, at: i64, serial: &str) -> Value {
     e
 }
 
+fn drive(path: &str, serial: &str, media: i64) -> Value {
+    json!({"path":path,"kind":"nvme","raw":{"model_name":"M","serial_number":serial,
+        "user_capacity":{"bytes":1024},"smart_status":{"passed":true},
+        "nvme_smart_health_information_log":{"critical_warning":0,"media_errors":media}}})
+}
+
+fn run(db: &mut Connection, trigger: &str, input: Value) -> Result<()> {
+    let replay: Replay = serde_json::from_value(input)?;
+    engine::check(db, &Config::default(), trigger, Some(&replay))
+}
+
 fn check(db: &mut Connection, now: i64, events: Vec<Value>, media: i64) -> Result<()> {
-    let replay: Replay = serde_json::from_value(json!({
-        "at":now, "events":events,
-        "devices":[{"path":"a","kind":"nvme","raw":{"model_name":"M","serial_number":"A",
-            "user_capacity":{"bytes":1024},"smart_status":{"passed":true},
-            "nvme_smart_health_information_log":{"critical_warning":0,"media_errors":media}}}]
-    }))?;
-    engine::check(db, &Config::default(), "manual", Some(&replay))?;
-    Ok(())
+    run(
+        db,
+        "manual",
+        json!({"at":now, "events":events, "devices":[drive("a","A",media)]}),
+    )
 }
 
 fn notification_count(db: &Connection) -> Result<i64> {
@@ -243,6 +251,247 @@ fn log_reader_time_cannot_extend_a_disks_own_observation() -> Result<()> {
     assert_eq!(db.query_row(
         "SELECT count(*) FROM events WHERE disk=1 AND path_from=200 AND path_to=400 AND run=2 AND assigned_run=3",
         [], |r| r.get::<_,i64>(0))?,2);
+    Ok(())
+}
+
+#[test]
+fn idle_serial_conflict_never_alerts_regardless_of_arrival_order() -> Result<()> {
+    let devices = [drive("a", "A", 0), drive("b", "B", 0)];
+    let events = [
+        identified("first", 130, "B"),
+        identified("second", 150, "B"),
+    ];
+    for arrival in [180, 200, 220] {
+        let mut db = db::open(":memory:".as_ref())?;
+        for at in [100, 180, 200, 220, 240] {
+            let trigger = if matches!(at, 100 | 200) {
+                "manual"
+            } else {
+                "timer"
+            };
+            let mut input = json!({"at":at, "devices":devices});
+            if at == arrival || at == 240 {
+                input["events"] = json!(events);
+            }
+            run(&mut db, trigger, input)?;
+            assert_eq!(notification_count(&db)?, 0, "arrival={arrival}, at={at}");
+        }
+        for (sql, count) in [
+            ("SELECT count(*) FROM events WHERE disk IS NULL", 2),
+            ("SELECT count(*) FROM disks WHERE watch OR watch_io", 0),
+            ("SELECT count(*) FROM snapshots", 4),
+        ] {
+            assert_eq!(db.query_row(sql, [], |r| r.get::<_, i64>(0))?, count);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn current_observation_and_serial_only_matches_are_immediate() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    check(&mut db, 100, vec![], 0)?;
+    let mut alone = identified("serial", 130, "A");
+    alone["hint"] = Value::Null;
+    run(
+        &mut db,
+        "manual",
+        json!({"at":200,"devices":[drive("a","B",0)],"events":[alone,identified("current",190,"B")]}),
+    )?;
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM events WHERE assigned_run=2
+           AND ((serial='A' AND disk=1) OR (serial='B' AND disk=2))",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
+fn a_verified_path_cannot_resolve_a_duplicate_serial() -> Result<()> {
+    let mut other = drive("b", "A", 0);
+    other["raw"]["model_name"] = json!("Other");
+    let devices = [drive("a", "A", 0), other];
+    let mut db = db::open(":memory:".as_ref())?;
+    run(&mut db, "manual", json!({"at":100,"devices":devices}))?;
+    let events = [
+        identified("first", 130, "A"),
+        identified("second", 150, "A"),
+    ];
+    run(
+        &mut db,
+        "timer",
+        json!({"at":180,"devices":devices,"events":events}),
+    )?;
+    run(&mut db, "manual", json!({"at":200,"devices":devices}))?;
+    let count: i64 = db.query_row("SELECT count(disk) FROM events", [], |r| r.get(0))?;
+    assert_eq!(count, 0);
+    assert_eq!(notification_count(&db)?, 0);
+    Ok(())
+}
+
+#[test]
+fn interval_rechecks_serials_when_a_hardware_id_gains_a_serial() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    let mut device = drive("a", "A", 0);
+    device["raw"]["wwn"] = json!({"naa":5,"oui":123,"id":99});
+    device["raw"]["serial_number"] = Value::Null;
+    run(&mut db, "manual", json!({"at":100, "devices":[device]}))?;
+    let events = [
+        identified("first", 130, "A"),
+        identified("second", 150, "A"),
+        identified("other", 160, "B"),
+    ];
+    run(
+        &mut db,
+        "timer",
+        json!({"at":180,"devices":[device],"events":events}),
+    )?;
+    assert_eq!(notification_count(&db)?, 0);
+    device["raw"]["serial_number"] = json!("A");
+    run(&mut db, "manual", json!({"at":200, "devices":[device]}))?;
+    assert_eq!(notification_count(&db)?, 1);
+    run(
+        &mut db,
+        "timer",
+        json!({"at":220,"devices":[device],"events":events}),
+    )?;
+    assert_eq!(notification_count(&db)?, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE disk=1 AND run=2 AND assigned_run=3 AND serial='A'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE disk IS NULL AND serial='B'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn rollback_disconnect_cannot_retract_or_block_another_epochs_evidence() -> Result<()> {
+    for late in [false, true] {
+        let mut db = db::open(":memory:".as_ref())?;
+        check(&mut db, 100, vec![], 0)?;
+        // Before rollback, the later pair was already proven. When its page
+        // arrives after rollback, only the earlier unambiguous times are usable.
+        let pair = if late {
+            vec![error("one", 120), identified("two", 140, "A")]
+        } else {
+            vec![error("one", 200), error("two", 240)]
+        };
+        check(&mut db, 300, if late { vec![] } else { pair.clone() }, 0)?;
+        let b = drive("a", "B", 0);
+        run(&mut db, "manual", json!({"at":150,"devices":[b]}))?;
+        let mut detached = disconnect(220);
+        detached["serial"] = json!("B");
+        run(
+            &mut db,
+            "manual",
+            json!({"at":250,"devices":[b],"events":[detached]}),
+        )?;
+        run(
+            &mut db,
+            "timer",
+            json!({"at":400,"devices":[b],"events":pair}),
+        )?;
+        assert_eq!(notification_count(&db)?, 1, "late={late}");
+        assert!(
+            db.query_row("SELECT watch_io FROM disks WHERE id=1", [], |r| r
+                .get::<_, bool>(0))?
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM events WHERE disk=1 AND corrected_run IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_keeps_explainable_future_events_and_advances_past_bad_times() -> Result<()> {
+    let mut db = db::open(":memory:".as_ref())?;
+    let d = drive("a", "A", 0);
+    check(&mut db, 100, vec![], 0)?;
+    run(
+        &mut db,
+        "manual",
+        json!({"at":300,"devices":[d],"cursor":"c1"}),
+    )?;
+    let mut pair = [
+        identified("first", 230, "A"),
+        identified("second", 250, "A"),
+    ];
+    for e in &mut pair {
+        e["hint"] = Value::Null;
+    }
+    let events = json!([
+        pair[0],
+        pair[1],
+        identified("contradiction", 260, "A"),
+        error("path", 270)
+    ]);
+    run(
+        &mut db,
+        "manual",
+        json!({"at":150,"devices":[d],"events":events,"cursor":"c2"}),
+    )?;
+    assert_eq!(notification_count(&db)?, 1);
+    let saved: i64 = db.query_row(
+        "SELECT count(*) FROM events WHERE run=3
+         AND ((disk=1 AND at IN (230,250)) OR (disk IS NULL AND at IN (260,270)))",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(saved, 4);
+    assert_eq!(
+        db.query_row("SELECT token FROM log_cursor", [], |r| r
+            .get::<_, String>(0))?,
+        "c2"
+    );
+    let next = [
+        error("still_covered", 300),
+        error("bad", 301),
+        error("negative", -1),
+    ];
+    run(
+        &mut db,
+        "timer",
+        json!({"at":160,"devices":[d],"events":next,"cursor":"c3"}),
+    )?;
+    assert!(
+        db.query_row("SELECT log_gap FROM runs WHERE id=4", [], |r| r
+            .get::<_, String>(0))?
+            .contains("有效时间")
+    );
+    run(
+        &mut db,
+        "timer",
+        json!({"at":400,"devices":[d],"events":events,"cursor":"c4"}),
+    )?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))?,
+        5
+    );
+    assert_eq!(
+        db.query_row("SELECT token FROM log_cursor", [], |r| r
+            .get::<_, String>(0))?,
+        "c4"
+    );
+    assert_eq!(notification_count(&db)?, 1);
     Ok(())
 }
 

@@ -94,6 +94,26 @@ pub struct Evidence {
     pub gap: bool,
 }
 
+// Use the same identity test for a newly read serial and for a pending
+// record whose path has just been verified by a second observation.
+fn serial_owners(db: &Connection, ambiguous: &HashSet<&str>) -> Result<BTreeMap<String, i64>> {
+    let mut disputed: HashSet<String> = db
+        .prepare("SELECT serial FROM identity_conflicts WHERE serial IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut owners = BTreeMap::new();
+    for disk in db::disks(db)? {
+        if let Some(serial) = disk.identity.serial
+            && !ambiguous.contains(serial.as_str())
+            && owners.insert(serial.clone(), disk.id).is_some()
+        {
+            disputed.insert(serial);
+        }
+    }
+    owners.retain(|serial, _| !disputed.contains(serial));
+    Ok(owners)
+}
+
 // Store the log before attempting attribution. Errors without corroborating
 // identity remain visible at host level, even if their message mentions a disk.
 pub fn ingest(
@@ -110,34 +130,31 @@ pub fn ingest(
             .gaps
             .push("系统时间倒退，重叠时段的路径事件无法可靠归盘".into());
     }
-    let mut disputed = HashSet::new();
-    let disks = if batch.events.iter().any(|e| e.serial.is_some()) {
-        disputed = db
-            .prepare("SELECT serial FROM identity_conflicts WHERE serial IS NOT NULL")?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        db::disks(db)?
-    } else {
-        vec![]
+    let mut serials = None;
+    let mut lookup = |serial: &str| -> Result<Option<i64>> {
+        if serials.is_none() {
+            serials = Some(serial_owners(db, ambiguous)?);
+        }
+        Ok(serials
+            .as_ref()
+            .and_then(|owners| owners.get(serial))
+            .copied())
     };
     let mut fresh = BTreeMap::<i64, BTreeSet<i64>>::new();
     let mut corrected = BTreeSet::new();
     for event in batch.events {
-        if event.key.is_empty() || event.source.is_empty() || event.at < 0 || event.at > now + 60 {
+        if event.key.is_empty()
+            || event.source.is_empty()
+            || event.at < 0
+            || (event.at > now.saturating_add(60) && !paths::in_rollback(db, event.at)?)
+        {
             batch.gaps.push("缺少事件标识、来源或有效时间".into());
             continue;
         }
-        let mut disk = event
-            .serial
-            .as_ref()
-            .filter(|s| !ambiguous.contains(s.as_str()) && !disputed.contains(s.as_str()))
-            .and_then(|s| {
-                let mut hits = disks
-                    .iter()
-                    .filter(|d| d.identity.serial.as_ref() == Some(s));
-                let id = hits.next()?.id;
-                (hits.next().is_none() && event.kind != Kind::Reset).then_some(id)
-            });
+        let mut disk = match event.serial.as_deref() {
+            Some(serial) if event.kind != Kind::Reset => lookup(serial)?,
+            _ => None,
+        };
         if let (Some(id), Some(hint)) = (disk, event.hint.as_deref())
             && !paths::compatible(db, hint, event.at, id, confirmed)?
         {
@@ -170,6 +187,7 @@ pub fn ingest(
         }
         if event.kind == Kind::Disconnect
             && let Some(hint) = event.hint
+            && !paths::in_rollback(db, event.at)?
         {
             let reason = format!(
                 "运行 #{run} 更正，补读到 {} 的断开事件 #{}，撤销此前按路径归属的盘 ",
@@ -190,7 +208,7 @@ pub fn ingest(
             fresh.entry(id).or_default().insert(event.at);
         }
     }
-    paths::resolve(db, run, confirmed, &mut fresh)?;
+    paths::resolve(db, run, confirmed, lookup, &mut fresh)?;
     for id in corrected {
         reconcile_watch(db, id, now, cfg.normal_minutes)?;
     }
