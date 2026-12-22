@@ -90,6 +90,13 @@ fn interval(a: &Sample, b_at: i64, b: &Metric, key: &str) -> Option<(i128, i64)>
     (first.unit == b.unit && elapsed > 0 && diff >= 0).then_some((diff, elapsed))
 }
 
+// Compare integer quotients, then remainders. Each denominator fits i64,
+// so the cross-products of the remainders fit i128 even for NVMe counters.
+fn faster((delta, seconds): (i128, i64), (prior, earlier): (i128, i64)) -> bool {
+    let (s, t) = (i128::from(seconds), i128::from(earlier));
+    (delta / s, (delta % s) * t) > (prior / t, (prior % t) * s)
+}
+
 fn rate((delta, seconds): (i128, i64)) -> String {
     let value = delta as f64 * 3600.0 / seconds as f64;
     let n = if value < 0.0001 && delta > 0 {
@@ -118,7 +125,8 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
     let time_ok = prior.is_none_or(|s| at > s.at);
     if !time_ok {
         out.interrupted = true;
-        out.notes.push("时间未前进，中断速率".into());
+        out.notes
+            .push("时间未前进，中断变化比较，保留当前健康证据".into());
     }
     if let Some(p) = prior {
         for (k, m) in &p.metrics {
@@ -130,6 +138,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
     }
     for (key, m) in &r.metrics {
         let old = prior
+            .filter(|_| time_ok)
             .and_then(|s| s.metrics.get(key))
             .filter(|v| v.unit == m.unit);
         let (why, bad) = explain(key, old, &r.metrics);
@@ -145,7 +154,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                 if old.is_some_and(|o| o.value > v) {
                     out.interrupted = true;
                 }
-                if let Some(p) = prior
+                if let Some(p) = prior.filter(|_| time_ok)
                     && let Some(current) = interval(p, at, m, key)
                     && current.0 > 0
                 {
@@ -154,7 +163,7 @@ pub fn analyze(at: i64, r: &Reading, previous: &[Sample]) -> Report {
                         .and_then(|first| interval(first, p.at, &p.metrics[key], key));
                     if let Some(first) = before.filter(|x| x.0 > 0) {
                         detail.push_str(&format!("，前段 {}，本段 {}", rate(first), rate(current)));
-                        if current.0 as f64 / current.1 as f64 > first.0 as f64 / first.1 as f64 {
+                        if faster(current, first) {
                             detail.push_str("，增长加快");
                         } else {
                             detail.push_str("，持续增长");
@@ -276,6 +285,13 @@ mod tests {
             let r = evaluate(10, 1, &[prev]);
             assert!(!r.notes.join("").contains("次/小时"));
         }
+    }
+    #[test]
+    fn rates_compare_exactly_even_beyond_f64_integer_precision() {
+        let n = 1i128 << 100;
+        assert!(faster((n + 1, 3600), (n, 3600)));
+        assert!(!faster((n, 10), (n * 2, 20)));
+        assert!(!faster((n, 20), (n, 10)));
     }
     #[test]
     fn threshold_and_direction() {

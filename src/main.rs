@@ -84,9 +84,9 @@ fn main() -> Result<()> {
         ensure!(!cli.offline, "回放模式禁止更改调度");
         return schedule::manage(action, &std::path::absolute(&dir)?);
     }
-    let cfg = config::Config::read(&dir)?;
     if matches!(cli.action, Action::Doctor) {
-        return config::doctor(&cfg, &dir);
+        ensure!(!cli.offline, "离线模式禁止调用系统采集工具");
+        return config::doctor(&config::Config::read(&dir)?, &dir);
     }
     let replay = matches!(
         cli.action,
@@ -116,7 +116,8 @@ fn main() -> Result<()> {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(file.with_extension("lock"))?;
+            .open(file.with_extension("lock"))
+            .with_context(|| format!("无法打开检查锁，请确认 {} 的读写权限", dir.display()))?;
         // A boot arriving during a timer must still get a chance to check the other disks.
         if matches!(&cli.action,Action::Check{trigger,..} if trigger=="boot") {
             lock.lock()?;
@@ -135,6 +136,7 @@ fn main() -> Result<()> {
         .with_context(|| format!("无法打开 {}，请检查权限及数据库版本", file.display()))?;
     match cli.action {
         Action::Check { replay, trigger } => {
+            let cfg = config::Config::read(&dir)?;
             let input = replay.as_deref().map(collect::Replay::load).transpose()?;
             let result = engine::check(&mut db, &cfg, &trigger, input.as_ref());
             if input.is_none()

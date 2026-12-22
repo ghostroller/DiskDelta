@@ -405,3 +405,58 @@ fn enumerated_but_missing_device_respects_retry_deadline() {
         1
     );
 }
+
+#[test]
+fn rollback_and_reverse_diff_do_not_invent_growth_or_reset() {
+    let l = Lab::new();
+    l.check(4000, vec![drive("a", "A", 0)]);
+    assert!(l.check(3000, vec![drive("a", "A", 3)]).is_empty());
+    assert_eq!(l.query::<i64>("SELECT watch FROM disks"), 0);
+    assert!(l.run(&["history", "--disk", "1"]).contains("时间未前进"));
+    l.check(5000, vec![drive("a", "A", 4)]);
+    let diff = l.run(&[
+        "diff",
+        "--disk",
+        "1",
+        "--from",
+        "3",
+        "--to",
+        "2",
+        "--changed-only",
+    ]);
+    assert!(diff.contains("4\t3\t-1") && !diff.contains("重置"));
+    let mut bad = drive("a", "A", 6);
+    bad["raw"]["nvme_smart_health_information_log"]["critical_warning"] = json!(4);
+    let out = l.check(4000, vec![bad]);
+    assert!(out.contains("可靠性下降") && !out.contains("新增介质"));
+}
+
+#[test]
+fn incomplete_capture_cannot_supply_deltas_in_an_explicit_diff() {
+    let l = Lab::new();
+    l.check(100, vec![drive("a", "A", 5)]);
+    let mut failed = drive("a", "A", 100);
+    failed["timeout"] = json!(true);
+    l.check(200, vec![failed]);
+    let diff = l.run(&["diff", "--disk", "1", "--from", "1", "--to", "2"]);
+    assert!(diff.contains("media_errors\tcount\t5\t未知\t未知") && !diff.contains("+95"));
+    assert!(l.run(&["raw", "2"]).contains("100"));
+}
+
+#[test]
+fn invalid_configuration_cannot_hide_stored_evidence() {
+    let l = Lab::new();
+    l.check(100, vec![drive("a", "A", 5)]);
+    std::fs::write(l.0.path().join("config.toml"), "retry_minutes = 0").unwrap();
+    assert!(l.run(&["history", "--disk", "1"]).contains("历史存量"));
+    assert!(l.run(&["status"]).contains("最近有效"));
+    assert!(
+        !l.command()
+            .args(["check", "--replay", "bad"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!l.command().arg("doctor").output().unwrap().status.success());
+}

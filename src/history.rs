@@ -83,6 +83,7 @@ fn differences(
     new: &Metrics,
     changed_only: bool,
     abnormal_only: bool,
+    chronological: bool,
 ) -> Vec<String> {
     let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     let value = |m: Option<&Metric>| m.map_or_else(|| "未知".into(), |m| m.value.to_string());
@@ -97,14 +98,20 @@ fn differences(
             (Some(x), Some(y)) if x.unit != y.unit => format!("{} → {}", x.unit, y.unit),
             _ => a.or(b).unwrap().unit.clone(),
         };
-        let (why, abnormal) = explain(key, comparable.map(|(x, _)| x), new);
+        let (why, abnormal) = explain(
+            key,
+            comparable.filter(|_| chronological).map(|(x, _)| x),
+            new,
+        );
+        let old_abnormal = explain(key, None, old).1;
         let reason = match (a, b) {
             (_, None) => "新快照缺少该字段".into(),
             (None, _) => format!("旧快照缺少该字段  {why}"),
             _ if comparable.is_none() => format!("单位或含义变化，无法计算差值  {why}"),
+            _ if !chronological => "非正序，仅显示差值，不判断趋势".into(),
             _ => why,
         };
-        if abnormal_only && !abnormal {
+        if abnormal_only && !abnormal && !old_abnormal {
             continue;
         }
         let delta = comparable
@@ -153,11 +160,21 @@ pub fn diff(
         }
     }
     println!("字段\t单位\t旧值\t新值\t差值\t原因");
+    let unknown = Metrics::new();
     for row in differences(
-        &a.reading.metrics,
-        &b.reading.metrics,
+        if a.reading.valid() {
+            &a.reading.metrics
+        } else {
+            &unknown
+        },
+        if b.reading.valid() {
+            &b.reading.metrics
+        } else {
+            &unknown
+        },
         changed_only,
         abnormal_only,
+        a.at < b.at && a.id < b.id,
     ) {
         println!("{row}");
     }
@@ -210,14 +227,14 @@ mod tests {
             ("data_units_written".into(), metric(1, "512000 B")),
             ("media_errors".into(), metric(4, "count")),
         ]);
-        assert_eq!(differences(&old, &new, false, false).len(), 5);
-        let changed = differences(&old, &new, true, false);
+        assert_eq!(differences(&old, &new, false, false, true).len(), 5);
+        let changed = differences(&old, &new, true, false, true);
         assert_eq!(changed.len(), 4);
         assert!(changed[0].contains("B → 512000 B\t1\t1\t未知"));
         assert!(changed[1].contains("media_errors\tcount\t1\t4\t+3"));
         assert!(changed[2].contains("未知\t20\t未知"));
         assert!(changed[3].contains("25\t未知\t未知"));
-        let abnormal = differences(&old, &new, false, true);
+        let abnormal = differences(&old, &new, false, true, true);
         assert!(abnormal.iter().any(|line| line.starts_with("media_errors")));
         assert!(
             !abnormal
