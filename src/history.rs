@@ -134,18 +134,7 @@ pub struct Comparison {
 
 fn pair(db: &Connection, disk: i64, from: Option<i64>, to: Option<i64>) -> Result<[Snapshot; 2]> {
     let ids = match (from, to) {
-        (None, None) => {
-            // Insertion order remains reliable even when the system clock moves backwards.
-            let mut stmt = db.prepare(
-                "SELECT id FROM snapshots WHERE disk=? AND valid=1 ORDER BY id DESC LIMIT 2",
-            )?;
-            let mut rows = stmt.query([disk])?;
-            let mut next_id = || -> Result<i64> {
-                Ok(rows.next()?.context("该盘不足两次有效快照")?.get(0)?)
-            };
-            let newest = next_id()?;
-            [next_id()?, newest]
-        }
+        (None, None) => query::PageStart::through(i64::MAX).latest_pair(db, disk)?,
         (Some(a), Some(b)) if a != b => [a, b],
         (Some(_), Some(_)) => bail!("请选择两次不同的快照"),
         _ => bail!("--from 和 --to 需同时指定"),

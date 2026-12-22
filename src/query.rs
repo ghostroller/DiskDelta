@@ -237,6 +237,20 @@ impl PageStart {
         }
     }
 
+    /// Limit the automatic comparison to the first page's newest snapshot.
+    /// Insertion order remains reliable across system clock corrections.
+    pub fn latest_pair(self, db: &Connection, disk: i64) -> Result<[i64; 2]> {
+        let mut stmt = db.prepare(
+            "SELECT id FROM snapshots WHERE disk=? AND id<=? AND valid=1 ORDER BY id DESC LIMIT 2",
+        )?;
+        let mut rows = stmt.query([disk, self.id])?;
+        let mut next_id = || -> Result<i64> {
+            Ok(rows.next()?.context("该盘不足两次有效快照")?.get(0)?)
+        };
+        let newest = next_id()?;
+        Ok([next_id()?, newest])
+    }
+
     pub fn events(db: &Connection) -> Result<Self> {
         let ceiling = db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?;
         Ok(Self {
@@ -668,4 +682,27 @@ pub fn evidence_text(db: &Connection, source: Evidence) -> Result<String> {
         }
         Ok(String::from_utf8(bytes)?)
     })
+}
+
+#[test]
+fn event_pages_seek_without_full_scans_or_sorting() -> Result<()> {
+    use rusqlite::StatementStatus;
+    let db = db::open(Path::new(":memory:"))?;
+    db.execute_batch(
+        "INSERT INTO disks(id,identity,due) VALUES(1,'{}',0);
+         INSERT INTO runs(at,trigger,scan,problem) VALUES(0,'manual','','');
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<256)
+         INSERT INTO events(at,run,source,event_key,kind,summary,disk,original_disk)
+         SELECT n/4,1,'test',n,'Io','',iif(n%2,1,NULL),iif(n%2,NULL,1) FROM seq;",
+    )?;
+    for single in [false, true] {
+        let mut stmt = db.prepare(&events_sql(single))?;
+        let ids = stmt
+            .query_map([8, 32, 256, 1, 25, 0], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ids, (8..=32).rev().collect::<Vec<_>>());
+        assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+        assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+    }
+    Ok(())
 }

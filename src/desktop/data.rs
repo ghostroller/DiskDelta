@@ -91,14 +91,13 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
                     && let Some(id) = selected
                     && f.pair[0].is_some() == f.pair[1].is_some()
                 {
-                    data.comparison = Some(query::compare(
-                        db,
-                        id,
-                        f.pair[0],
-                        f.pair[1],
-                        f.mode == 1,
-                        f.mode == 2,
-                    ));
+                    let selection = match f.pair {
+                        [Some(a), Some(b)] => Ok([a, b]),
+                        _ => f.pages.first().unwrap_or(&start).latest_pair(db, id),
+                    };
+                    data.comparison = Some(selection.and_then(|[a, b]| {
+                        query::compare(db, id, Some(a), Some(b), f.mode == 1, f.mode == 2)
+                    }));
                 }
             }
             Tab::Events => {
@@ -131,7 +130,10 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
                 }
             }
         }
-        data.evidence = f.evidence.map(|source| query::evidence_text(db,source)).transpose()?;
+        data.evidence = f
+            .evidence
+            .map(|source| query::evidence_text(db, source))
+            .transpose()?;
         Ok(data)
     })
 }
@@ -230,7 +232,7 @@ mod tests {
         };
         let page = load(&s, &f)?;
         f.pages.push(page.current.unwrap());
-        f.pair[1] = Some(page.history[0].id);
+
         f.pages.push(page.next.unwrap());
         check()?;
         let second = load(&s, &f)?;
@@ -239,14 +241,19 @@ mod tests {
             (1..=25).rev().collect::<Vec<_>>()
         );
         assert!(!second.more);
-        f.pair[0] = Some(second.history[24].id);
+        let automatic = second.comparison.unwrap()?;
+        assert_eq!((automatic.from.id, automatic.to.id), (49, 50));
+        f.pair = [Some(second.history[24].id), Some(page.history[0].id)];
         f.pages.pop();
         let back = load(&s, &f)?;
         assert_eq!(back.history[0].id, 50);
         let comparison = back.comparison.unwrap()?;
         assert_eq!((comparison.from.id, comparison.to.id), (1, 50));
         f.pages.clear();
-        assert_eq!(load(&s, &f)?.history[0].id, 51);
+        f.pair = [None; 2];
+        let refreshed = load(&s, &f)?;
+        assert_eq!(refreshed.history[0].id, 51);
+        assert_eq!(refreshed.comparison.unwrap()?.to.id, 51);
         Ok(())
     }
 }
