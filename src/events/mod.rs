@@ -225,3 +225,138 @@ pub fn list(db: &Connection, disk: Option<i64>) -> Result<()> {
     }
     Ok(())
 }
+
+// A path-only error may arrive while SMART is not due. Check cached OS
+// metadata on demand. Never issue an extra SMART query to resolve a log.
+pub fn cached_paths(
+    db: &Connection,
+    batch: &Batch,
+    captures: &[Capture],
+) -> Result<Vec<(String, i64)>> {
+    cached_with(db, batch, captures, cache_matches)
+}
+
+fn cached_with(
+    db: &Connection,
+    batch: &Batch,
+    captures: &[Capture],
+    verify: impl Fn(&str, &str, Option<&str>) -> Option<bool>,
+) -> Result<Vec<(String, i64)>> {
+    let hints: HashSet<_> = batch
+        .events
+        .iter()
+        .filter(|e| e.serial.is_none() && matches!(e.kind, Kind::Io | Kind::Timeout))
+        .filter_map(|e| e.hint.as_deref())
+        .collect();
+    let mut verified = Vec::new();
+    if hints.is_empty() {
+        return Ok(verified);
+    }
+    let known = db::disks(db)?;
+    for hint in hints {
+        let mut stmt=db.prepare("SELECT path,kind,last_disk FROM slots WHERE present AND event_path=? AND last_disk IS NOT NULL")?;
+        let mut rows = stmt.query([hint])?;
+        let Some(row) = rows.next()? else { continue };
+        let (path, kind, id): (String, String, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        if rows.next()?.is_some()
+            || captures
+                .iter()
+                .any(|c| c.device.path == path && c.device.kind == kind)
+        {
+            continue;
+        }
+        let Some(disk) = known.iter().find(|d| d.id == id) else {
+            continue;
+        };
+        let Some(serial) = disk.identity.serial.as_deref() else {
+            continue;
+        };
+        if known
+            .iter()
+            .filter(|d| d.identity.serial.as_deref() == Some(serial))
+            .count()
+            != 1
+        {
+            continue;
+        }
+        if verify(hint, serial, disk.identity.model.as_deref()) == Some(true) {
+            verified.push((hint.to_string(), id));
+        }
+    }
+    Ok(verified)
+}
+
+fn cache_matches(hint: &str, serial: &str, model: Option<&str>) -> Option<bool> {
+    use std::process::Command;
+    match std::env::consts::OS {
+        "macos" => {
+            let registry = crate::process::checked(Command::new("/usr/sbin/ioreg").args([
+                "-r",
+                "-c",
+                "IONVMeBlockStorageDevice",
+                "-d",
+                "3",
+                "-l",
+                "-w0",
+            ]))
+            .ok()?;
+            let (_, bsd) = crate::collect::mac_media(&registry, model?, serial)?;
+            Some(bsd? == hint)
+        }
+        "linux" => {
+            let block = hint.strip_prefix("/dev/")?;
+            if !block.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let device = std::fs::read_to_string(format!("/sys/class/block/{block}/dev")).ok()?;
+            let cache =
+                std::fs::read_to_string(format!("/run/udev/data/b{}", device.trim())).ok()?;
+            Some(
+                cache
+                    .lines()
+                    .any(|l| l.strip_prefix("E:ID_SERIAL_SHORT=") == Some(serial)),
+            )
+        }
+        "windows" => {
+            let index = hint.strip_prefix("/dev/pd")?.parse::<u32>().ok()?;
+            let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            let output = crate::process::checked(Command::new(shell).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("(Get-CimInstance Win32_DiskDrive -Filter 'Index={index}').SerialNumber"),
+            ]))
+            .ok()?;
+            Some(output.trim() == serial)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn cached_metadata_confirms_a_path_only_when_identity_matches() -> Result<()> {
+    let db = crate::db::open(std::path::Path::new(":memory:"))?;
+    let identity = crate::model::Identity {
+        serial: Some("A".into()),
+        model: Some("M".into()),
+        capacity: Some(10),
+        hardware: None,
+    };
+    let id = crate::db::identify(&db, &identity)?.unwrap();
+    db.execute("INSERT INTO slots(path,kind,present,last_disk,event_path) VALUES('x','sat',1,?,'/dev/sda')",[id])?;
+    let logs = Batch {
+        events: vec![Event {
+            hint: Some("/dev/sda".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(cached_with(&db, &logs, &[], |_, _, _| None)?.is_empty());
+    assert!(cached_with(&db, &logs, &[], |_, s, _| Some(s == "other"))?.is_empty());
+    let found = cached_with(&db, &logs, &[], |p, s, m| {
+        Some(p == "/dev/sda" && s == "A" && m == Some("M"))
+    })?;
+    assert_eq!(found, vec![("/dev/sda".into(), id)]);
+    Ok(())
+}

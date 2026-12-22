@@ -78,3 +78,87 @@ impl Config {
         Ok(cfg)
     }
 }
+
+pub fn doctor(cfg: &Config, dir: &Path) -> Result<()> {
+    use std::process::Command;
+    let optional: &[&str] = match env::consts::OS {
+        "linux" => &[
+            "/usr/bin/systemctl",
+            "/usr/bin/journalctl",
+            "/usr/bin/loginctl",
+            "/usr/bin/notify-send",
+            "/usr/sbin/runuser",
+            "/usr/bin/id",
+            "/usr/bin/env",
+        ],
+        "macos" => &[
+            "/bin/launchctl",
+            "/usr/bin/log",
+            "/usr/sbin/ioreg",
+            "/usr/bin/osascript",
+            "/usr/bin/sudo",
+            "/usr/bin/id",
+            "/bin/sleep",
+            "/bin/sh",
+        ],
+        _ => &[],
+    };
+    println!("SQLite {}  数据目录 {}", rusqlite::version(), dir.display());
+    let mut tools: Vec<PathBuf> = optional.iter().map(PathBuf::from).collect();
+    if cfg!(windows) {
+        tools.push(
+            PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        );
+    }
+    for path in tools {
+        println!(
+            "{}  {}",
+            if path.is_file() {
+                "存在"
+            } else {
+                "缺少，相关功能受限"
+            },
+            path.display()
+        );
+    }
+    let version = crate::process::checked(Command::new(&cfg.smartctl).arg("-V"))?;
+    println!(
+        "{}  {}",
+        cfg.smartctl.display(),
+        version.lines().next().unwrap_or_default()
+    );
+    let (devices, _) = crate::collect::scan(cfg, None)?;
+    println!(
+        "扫描发现 {} 个设备路径，读取权限和桥接支持需通过 check 验证",
+        devices.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn example_matches_defaults_and_invalid_intervals_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, include_str!("../config.example.toml")).unwrap();
+    let cfg = Config::read(dir.path()).unwrap();
+    assert_eq!(
+        (
+            cfg.watch_minutes,
+            cfg.normal_minutes,
+            cfg.stable_checks,
+            cfg.retry_minutes,
+            cfg.remind_hours
+        ),
+        (30, 360, 3, 60, 24)
+    );
+    for bad in [
+        "watch_minutes=0",
+        "watch_minutes=361",
+        "stable_checks=0",
+        "unknown=7",
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(Config::read(dir.path()).is_err());
+    }
+}

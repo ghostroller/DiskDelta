@@ -127,13 +127,24 @@ pub fn status(db: &Connection) -> Result<()> {
             db.query_row("SELECT max(id) FROM snapshots WHERE disk=?", [d.id], |r| {
                 r.get(0)
             })?;
+        let valid: Option<(i64, i64)> = db
+            .query_row(
+                "SELECT id,at FROM snapshots WHERE disk=? AND valid ORDER BY id DESC LIMIT 1",
+                [d.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let evidence = valid.map_or_else(
+            || "暂无有效快照".into(),
+            |(id, t)| format!("最近有效 #{id} {}", local(t)),
+        );
         let next = if present {
             local(d.due)
         } else {
             "未发现或路径已变".into()
         };
         println!(
-            "盘 {}  {}  快照 #{last}  {}  稳定 {}  下次 {}",
+            "盘 {}  {}  快照 #{last}  {evidence}  {}  稳定 {}  下次 {}",
             d.id,
             d.identity.label(),
             if d.watch { "观察" } else { "常规" },

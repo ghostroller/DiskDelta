@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 pub fn list(db: &Connection, disk: i64) -> Result<()> {
     let mut stmt = db.prepare(
-        "SELECT s.id,s.at,r.trigger,s.reading,s.rule,s.reason
+        "SELECT s.id,s.at,r.trigger,s.reading,s.rule,s.reason,s.run
          FROM snapshots s JOIN runs r ON s.run=r.id
          WHERE s.disk=? ORDER BY s.id DESC",
     )?;
@@ -21,7 +21,7 @@ pub fn list(db: &Connection, disk: i64) -> Result<()> {
             found = true;
         }
         println!(
-            "#{}  {}  {}  {}  {}  {}  {}",
+            "#{}  {}  {}  {}  {}  {}  {}  运行 #{}",
             row.get::<_, i64>(0)?,
             local(row.get(1)?),
             row.get::<_, String>(2)?,
@@ -29,6 +29,7 @@ pub fn list(db: &Connection, disk: i64) -> Result<()> {
             row.get::<_, String>(4)?,
             reading.detail,
             row.get::<_, String>(5)?,
+            row.get::<_, i64>(6)?,
         );
     }
     ensure!(found, "盘 {disk} 没有历史快照");

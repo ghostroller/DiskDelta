@@ -73,7 +73,7 @@ enum Action {
     },
     /// 输出指定快照的 smartctl 原始内容
     Raw { snapshot: i64 },
-    /// 检查 smartctl 依赖
+    /// 检查采集、调度、日志和通知依赖
     Doctor,
 }
 
@@ -86,14 +86,7 @@ fn main() -> Result<()> {
     }
     let cfg = config::Config::read(&dir)?;
     if matches!(cli.action, Action::Doctor) {
-        let version = process::checked(std::process::Command::new(&cfg.smartctl).arg("-V"))?;
-        println!(
-            "{}\nSQLite {}\n数据目录 {}",
-            version.lines().next().unwrap_or_default(),
-            rusqlite::version(),
-            dir.display()
-        );
-        return Ok(());
+        return config::doctor(&cfg, &dir);
     }
     let replay = matches!(
         cli.action,

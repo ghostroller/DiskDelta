@@ -35,7 +35,7 @@ pub fn due(db: &Connection, d: &Device, trigger: &str, now: i64) -> Result<bool>
             !(matches!(source.as_str(), "timer" | "boot") && (0..=150).contains(&(now - at)))
         );
     }
-    Ok(now >= due || now < at)
+    Ok(now >= due || now < at - 150)
 }
 
 pub fn update(
@@ -121,4 +121,47 @@ pub fn update(
         ))
     };
     Ok(transition)
+}
+
+// A persistent calendar timer can fire immediately after power-on. Leave
+// the initial two minutes to the separate delayed boot job.
+pub fn boot_delay_active(now: i64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::process::checked(
+            std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.boottime"]),
+        )
+        .ok()
+        .is_some_and(|value| mac_starting(&value, now))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = now;
+        std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .is_some_and(|n| n < 120.0)
+    }
+    #[cfg(windows)]
+    {
+        let _ = now;
+        // SAFETY: GetTickCount64 takes no pointers and has no preconditions.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() < 120_000 }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_starting(output: &str, now: i64) -> bool {
+    output
+        .split_once("sec = ")
+        .and_then(|(_, tail)| tail.split(',').next()?.parse::<i64>().ok())
+        .is_some_and(|t| (0..120).contains(&(now - t)))
+}
+
+#[test]
+fn timer_defers_first_two_minutes_after_boot() {
+    let value = "{ sec = 150, usec = 207153 } Sat Oct 24 03:30:21 2026";
+    assert!(mac_starting(value, 269));
+    assert!(!mac_starting(value, 270));
+    assert!(!mac_starting("unknown", 150));
 }

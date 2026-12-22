@@ -1,0 +1,11 @@
+# 复制至数据目录，命名为 config.toml，可仅保留要修改的项。
+# smartctl = "/opt/homebrew/bin/smartctl"
+# smartctl = "/usr/sbin/smartctl"
+# smartctl = 'C:\Program Files\smartmontools\bin\smartctl.exe'
+
+timeout_seconds = 20  # 单次 smartctl 上限，1–300 秒
+normal_minutes = 360  # 1–10080 分钟
+watch_minutes = 30    # 1 至 normal_minutes
+retry_minutes = 60    # 无有效读数后重试，1–10080 分钟
+stable_checks = 3     # 1–100 次
+remind_hours = 24     # 1–8760 小时

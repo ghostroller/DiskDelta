@@ -3,3 +3,6 @@
 *.sqlite*
 *.db
 /diskdelta-data/
+diskdelta.lock
+replay.lock
+/config.toml

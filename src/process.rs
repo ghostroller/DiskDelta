@@ -72,3 +72,10 @@ pub fn checked(cmd: &mut Command) -> Result<String> {
     }
     Ok(out.stdout)
 }
+
+#[cfg(unix)]
+#[test]
+fn timeout_terminates_the_command() {
+    let timed = run(Command::new("/bin/sleep").arg("10"), 1).unwrap();
+    assert!(timed.timeout);
+}

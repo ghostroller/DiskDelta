@@ -15,6 +15,9 @@ pub fn check(
     replay: Option<&Replay>,
 ) -> Result<()> {
     let now = replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
+    if replay.is_none() && trigger == "timer" && crate::cadence::boot_delay_active(now) {
+        return Ok(());
+    }
     let scanned = collect::scan(cfg, replay);
     let (captures, scan, problem) = match &scanned {
         Ok((devices, raw)) => {
@@ -29,6 +32,11 @@ pub fn check(
         Err(e) => (vec![], "", format!("{e:#}")),
     };
     let logs = events::read(db, now, replay)?;
+    let mut paths = if replay.is_none() {
+        events::cached_paths(db, &logs, &captures)?
+    } else {
+        vec![]
+    };
     let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO runs(at,trigger,scan,problem) VALUES(?1,?2,?3,?4)",
@@ -47,7 +55,6 @@ pub fn check(
     }
     let known = db::disks(&tx)?;
     let mut ids = Vec::new();
-    let mut paths = Vec::new();
     for (i, c) in captures.iter().enumerate() {
         let key = &c.reading.identity;
         let duplicate = captures.iter().enumerate().any(|(j, other)| {
@@ -68,9 +75,16 @@ pub fn check(
         ids.push(disk);
     }
     let mut issues = events::ingest(&tx, run, now, logs, &paths)?;
+    // Timer jobs use calendar minutes. Anchor the next deadline to the tick,
+    // not the last disk's completion time or normal scheduler jitter.
+    let tick = if trigger == "timer" && replay.is_none() {
+        now - now.rem_euclid(60)
+    } else {
+        now
+    };
     for (c, disk) in captures.iter().zip(ids) {
         let io = disk.and_then(|id| issues.remove(&id));
-        save(&tx, cfg, c, disk, run, now, io)?;
+        save(&tx, cfg, c, disk, run, tick, io)?;
     }
     events::observe(&tx, cfg, now, issues)?;
     tx.commit()?;

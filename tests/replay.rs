@@ -354,3 +354,37 @@ fn complementary_partial_keys_cannot_claim_the_same_history_twice() {
     l.check(60, vec![full, drive("b", "A", 1)]);
     assert_eq!(l.query::<i64>("SELECT count(disk) FROM snapshots"), 1);
 }
+
+#[test]
+fn standby_and_no_identity_retain_history_without_confirming_recovery() {
+    let l = Lab::new();
+    l.check(0, vec![drive("a", "A", 0)]);
+    l.check(300, vec![drive("a", "A", 1)]);
+    let sleep = json!({"path":"a","kind":"nvme","raw":{"power_mode":"STANDBY"},"exit":3});
+    l.tick(2100, "timer", vec![sleep]);
+    assert!(l.run(&["status"]).contains("休眠跳过"));
+    assert_eq!(l.query::<i64>("SELECT stable FROM disks"), 0);
+    l.tick(3900, "timer", vec![drive("a", "A", 0)]);
+    assert_eq!(l.query::<i64>("SELECT count(*) FROM snapshots"), 3);
+    assert!(
+        l.tick(5700, "timer", vec![drive("a", "A", 2)])
+            .contains("1 → 2")
+    );
+    assert_eq!(l.query::<i64>("SELECT count(disk) FROM snapshots"), 3);
+}
+
+#[test]
+fn first_nonzero_pending_and_crc_growth_allow_different_advice() {
+    let l = Lab::new();
+    let ata = |pending: u32, crc: u32| {
+        json!({"path":"a","kind":"sat","raw":{"model_name":"HDD","serial_number":"A",
+        "user_capacity":{"bytes":1024},"smart_status":{"passed":true},
+        "ata_smart_attributes":{"table":[{"id":197,"name":"Current_Pending_Sector","raw":{"value":pending}},
+        {"id":199,"name":"UDMA_CRC_Error_Count","raw":{"value":crc}}]}}})
+    };
+    assert!(l.check(0, vec![ata(1, 1)]).contains("备份"));
+    assert!(l.check(3600, vec![ata(1, 1)]).is_empty());
+    let out = l.check(7200, vec![ata(0, 2)]);
+    assert!(out.contains("检查线缆") && !out.contains("介质错误"));
+    assert!(l.run(&["history", "--disk", "1"]).contains("不能认定修复"));
+}
