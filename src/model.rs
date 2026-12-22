@@ -9,7 +9,7 @@ pub struct Device {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Identity {
     pub hardware: Option<String>,
     pub model: Option<String>,

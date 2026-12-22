@@ -31,7 +31,11 @@ pub fn check(
         }
         Err(e) => (vec![], "", format!("{e:#}")),
     };
-    let logs = events::read(db, now, replay)?;
+    // A long or timed-out SMART read may span new log records. Use the
+    // log reader's window, not the older start time, for event attribution.
+    let clock = || replay.map_or_else(|| chrono::Utc::now().timestamp(), |f| f.at);
+    let logs = events::read(db, clock(), replay)?;
+    let log_at = clock();
     let mut paths = if replay.is_none() {
         events::cached_paths(db, &logs, &captures)?
     } else {
@@ -53,31 +57,17 @@ pub fn check(
             &format!("{} {brief}，请检查 smartctl、权限和设备连接", local(now)),
         )?;
     }
-    let known = db::disks(&tx)?;
-    let mut ids = Vec::new();
+    let keys: Vec<_> = captures.iter().map(|c| &c.reading.identity).collect();
+    let ids = db::identify(&tx, &keys)?;
     let mut ambiguous = std::collections::HashSet::new();
-    for (i, c) in captures.iter().enumerate() {
-        let key = &c.reading.identity;
-        let duplicate = captures.iter().enumerate().any(|(j, other)| {
-            i != j
-                && (key.overlaps(&other.reading.identity)
-                    || known.iter().any(|d| {
-                        d.identity.overlaps(key) && d.identity.overlaps(&other.reading.identity)
-                    }))
-        });
-        let disk = if duplicate {
-            None
-        } else {
-            db::identify(&tx, key)?
-        };
+    for (c, &disk) in captures.iter().zip(&ids) {
         if let Some(id) = disk {
             paths.push((events::path(c), id));
-        } else if let Some(serial) = key.serial.as_deref() {
+        } else if let Some(serial) = c.reading.identity.serial.as_deref() {
             ambiguous.insert(serial);
         }
-        ids.push(disk);
     }
-    let mut issues = events::ingest(&tx, run, now, logs, &paths, &ambiguous)?;
+    let mut issues = events::ingest(&tx, run, log_at, logs, &paths, &ambiguous)?;
     // Timer jobs use calendar minutes. Anchor the next deadline to the tick,
     // not the last disk's completion time or normal scheduler jitter.
     let tick = if trigger == "timer" && replay.is_none() {
@@ -103,7 +93,6 @@ fn gather(
 ) -> Result<Vec<Capture>> {
     let devices = &scan.devices;
     let mut captures = Vec::new();
-    let known = db::disks(db)?;
     let mut queue = std::collections::VecDeque::new();
     let mut visited = std::collections::HashSet::new();
     for (i, d) in devices.iter().enumerate() {
@@ -111,6 +100,11 @@ fn gather(
             queue.push_back(i);
         }
     }
+    let known = if queue.is_empty() || queue.len() == devices.len() {
+        Vec::new()
+    } else {
+        db::disks(db)?
+    };
     while let Some(i) = queue.pop_front() {
         if !visited.insert(i) {
             continue;

@@ -373,7 +373,7 @@ fn cached_metadata_confirms_a_path_only_when_identity_matches() -> Result<()> {
         capacity: Some(10),
         hardware: None,
     };
-    let id = crate::db::identify(&db, &identity)?.unwrap();
+    let id = crate::db::identify(&db, &[&identity])?[0].unwrap();
     db.execute("INSERT INTO slots(path,kind,present,last_disk,event_path) VALUES('x','sat',1,?,'/dev/sda')",[id])?;
     let logs = Batch {
         events: vec![Event {

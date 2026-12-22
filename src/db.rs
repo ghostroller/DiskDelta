@@ -53,32 +53,57 @@ pub fn disks(db: &Connection) -> Result<Vec<Disk>> {
     Ok(disks)
 }
 
-// Caller also rejects identities duplicated in this scan, before any writes.
-pub fn identify(db: &Connection, key: &Identity) -> Result<Option<i64>> {
-    if !key.reliable() {
-        return Ok(None);
+// Use one immutable view of the catalog. A new match must not change the
+// interpretation of a later device in the same run. No catalog read on idle ticks.
+pub fn identify(db: &Connection, keys: &[&Identity]) -> Result<Vec<Option<i64>>> {
+    if !keys.iter().any(|k| k.reliable()) {
+        return Ok(vec![None; keys.len()]);
     }
     let known = disks(db)?;
-    let mut hits = known.iter().filter(|d| key.overlaps(&d.identity));
-    if let Some(d) = hits.next() {
-        if hits.next().is_some() {
-            return Ok(None);
-        }
-        let Some(merged) = d.identity.merge(key) else {
-            return Ok(None);
+    let mut claims = std::collections::HashMap::new();
+    let candidates: Vec<Vec<&Disk>> = keys
+        .iter()
+        .map(|key| {
+            let hits: Vec<_> = known.iter().filter(|d| key.overlaps(&d.identity)).collect();
+            for d in &hits {
+                *claims.entry(d.id).or_insert(0usize) += 1;
+            }
+            hits
+        })
+        .collect();
+    let mut result = Vec::with_capacity(keys.len());
+    for (i, key) in keys.iter().enumerate() {
+        let duplicate = keys
+            .iter()
+            .enumerate()
+            .any(|(j, k)| j != i && key.overlaps(k));
+        let id = match candidates[i].as_slice() {
+            _ if !key.reliable() || duplicate => None,
+            [] => {
+                db.execute(
+                    "INSERT INTO disks(identity,due) VALUES(?1,0)",
+                    [serde_json::to_string(key)?],
+                )?;
+                Some(db.last_insert_rowid())
+            }
+            [disk] if claims[&disk.id] == 1 => {
+                if let Some(merged) = disk.identity.merge(key) {
+                    if disk.identity != merged {
+                        db.execute(
+                            "UPDATE disks SET identity=?1 WHERE id=?2",
+                            params![serde_json::to_string(&merged)?, disk.id],
+                        )?;
+                    }
+                    Some(disk.id)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        db.execute(
-            "UPDATE disks SET identity=?1 WHERE id=?2",
-            params![serde_json::to_string(&merged)?, d.id],
-        )?;
-        Ok(Some(d.id))
-    } else {
-        db.execute(
-            "INSERT INTO disks(identity,due) VALUES(?1,0)",
-            [serde_json::to_string(key)?],
-        )?;
-        Ok(Some(db.last_insert_rowid()))
+        result.push(id);
     }
+    Ok(result)
 }
 
 pub fn present(db: &Connection) -> Result<Vec<Device>> {
@@ -182,6 +207,7 @@ pub fn status(db: &Connection) -> Result<()> {
 }
 
 pub fn samples(db: &Connection, id: Option<i64>) -> Result<Vec<crate::analysis::Sample>> {
+    let Some(id) = id else { return Ok(vec![]) };
     let mut stmt = db.prepare(
         "SELECT at,reading FROM snapshots WHERE disk=? AND valid ORDER BY id DESC LIMIT 2",
     )?;
@@ -232,5 +258,23 @@ fn migrate_v4_retains_pending_notifications_and_verified_history() -> Result<()>
         assert_eq!(values, (10, true, "original".into(), "pending".into()));
         assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     }
+    Ok(())
+}
+
+#[test]
+fn repeated_identity_only_writes_when_learning_a_new_field() -> Result<()> {
+    let db = open(Path::new(":memory:"))?;
+    let mut key = Identity {
+        hardware: Some("wwn:demo".into()),
+        ..Default::default()
+    };
+    let first = identify(&db, &[&key])?;
+    let writes = db.total_changes();
+    assert_eq!(identify(&db, &[&key])?, first);
+    assert_eq!(identify(&db, &[])?, Vec::<Option<i64>>::new());
+    assert_eq!(db.total_changes(), writes);
+    key.serial = Some("A".into());
+    assert_eq!(identify(&db, &[&key])?, first);
+    assert_eq!(db.total_changes(), writes + 1);
     Ok(())
 }
