@@ -36,14 +36,18 @@ fn disk_picker(ui: &mut Ui, p: &Page, f: &mut Filter) {
 }
 fn pager(ui: &mut Ui, p: &Page, f: &mut Filter) {
     if ui
-        .add_enabled(f.offset > 0, Button::new("上一页"))
+        .add_enabled(f.pages.len() > 1, Button::new("上一页"))
         .clicked()
     {
-        f.offset = f.offset.saturating_sub(PAGE);
+        f.pages.pop();
     }
-    ui.label(muted(format!("第 {} 页", f.offset / PAGE + 1)));
-    if ui.add_enabled(p.more, Button::new("下一页")).clicked() {
-        f.offset += PAGE;
+    ui.label(muted(format!("第 {} 页", f.pages.len().max(1))));
+    if ui
+        .add_enabled(p.next.is_some(), Button::new("下一页"))
+        .clicked()
+        && let Some(start) = p.next
+    {
+        f.pages.push(start);
     }
 }
 
@@ -206,7 +210,7 @@ pub fn events(ui: &mut Ui, p: &Page, f: &mut Filter) {
             for (i, name) in ["系统事件", "日志缺口", "扫描异常"].into_iter().enumerate()
             {
                 if ui.selectable_value(&mut f.event_view, i, name).changed() {
-                    f.offset = 0;
+                    f.pages.clear();
                 }
             }
             if f.event_view == 0 {

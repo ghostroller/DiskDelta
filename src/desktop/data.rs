@@ -30,7 +30,7 @@ pub struct Filter {
     pub tab: Tab,
     pub disk: Option<i64>,
     pub unconfirmed: bool,
-    pub offset: usize,
+    pub pages: Vec<PageStart>,
     pub pair: [Option<i64>; 2],
     pub mode: usize,
     pub event_view: usize,
@@ -57,6 +57,8 @@ pub struct Page {
     pub runs: Vec<Run>,
     pub evidence: Option<String>,
     pub more: bool,
+    pub current: Option<PageStart>,
+    pub next: Option<PageStart>,
 }
 
 pub fn load(source: &Source, f: &Filter) -> Result<Page> {
@@ -79,9 +81,14 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
             Tab::Overview => 120,
             _ => PAGE,
         };
+        let start = match f.pages.last() {
+            Some(start) => *start,
+            None if f.tab == Tab::Events && f.event_view == 0 => PageStart::events(db)?,
+            None => PageStart::through(i64::MAX),
+        };
         match f.tab {
             Tab::Overview | Tab::History if selected.is_some() || f.tab == Tab::History => {
-                data.history = query::history(db, selected, f.offset, n + 1)?;
+                data.history = query::history(db, selected, start, n + 1)?;
                 data.more = data.history.len() > n;
                 data.history.truncate(n);
                 if f.tab == Tab::History
@@ -100,15 +107,33 @@ pub fn load(source: &Source, f: &Filter) -> Result<Page> {
             }
             Tab::Events => {
                 match f.event_view {
-                    1 => data.runs = query::gaps(db, f.offset, n + 1)?,
-                    2 => data.runs = query::scans(db, f.offset, n + 1)?,
-                    _ => data.events = query::events(db, selected, f.offset, n + 1)?,
+                    1 => data.runs = query::gaps(db, start, n + 1)?,
+                    2 => data.runs = query::scans(db, start, n + 1)?,
+                    _ => data.events = query::events(db, selected, start, n + 1)?,
                 };
                 data.more = data.runs.len() > n || data.events.len() > n;
                 data.runs.truncate(n);
                 data.events.truncate(n);
             }
             _ => {}
+        }
+        if f.tab == Tab::History || f.tab == Tab::Events {
+            if f.tab == Tab::Events && f.event_view == 0 {
+                data.current = Some(start);
+                if data.more {
+                    data.next = data.events.last().map(|row| start.after_event(row));
+                }
+            } else {
+                let mut ids = data
+                    .history
+                    .iter()
+                    .map(|s| s.id)
+                    .chain(data.runs.iter().map(|r| r.id));
+                data.current = ids.next().map(PageStart::through);
+                if data.more {
+                    data.next = ids.next_back().map(|id| PageStart::through(id - 1));
+                }
+            }
         }
         data.evidence = match f.evidence {
             None => None,
@@ -197,5 +222,55 @@ pub fn reason_line(line: &str) -> String {
         }
     } else {
         line.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskdelta::{collect::Replay, db, engine};
+
+    #[test]
+    fn cross_page_comparison_is_stable_until_refresh() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let s = Source {
+            dir: tmp.path().into(),
+            offline: true,
+        };
+        let mut conn = db::open(&s.dir.join("replay.sqlite"))?;
+        let mut input: Replay = serde_json::from_str(include_str!("../../examples/check-1.json"))?;
+        let config = Default::default();
+        let mut check = || {
+            input.at += 60;
+            engine::check(&mut conn, &config, "manual", Some(&input))
+        };
+        for _ in 0..50 {
+            check()?;
+        }
+        let mut f = Filter {
+            tab: Tab::History,
+            disk: Some(1),
+            ..Default::default()
+        };
+        let page = load(&s, &f)?;
+        f.pages.push(page.current.unwrap());
+        f.pair[1] = Some(page.history[0].id);
+        f.pages.push(page.next.unwrap());
+        check()?;
+        let second = load(&s, &f)?;
+        assert_eq!(
+            second.history.iter().map(|s| s.id).collect::<Vec<_>>(),
+            (1..=25).rev().collect::<Vec<_>>()
+        );
+        assert!(!second.more);
+        f.pair[0] = Some(second.history[24].id);
+        f.pages.pop();
+        let back = load(&s, &f)?;
+        assert_eq!(back.history[0].id, 50);
+        let comparison = back.comparison.unwrap()?;
+        assert_eq!((comparison.from.id, comparison.to.id), (1, 50));
+        f.pages.clear();
+        assert_eq!(load(&s, &f)?.history[0].id, 51);
+        Ok(())
     }
 }

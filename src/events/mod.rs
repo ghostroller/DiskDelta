@@ -328,8 +328,9 @@ pub fn list(db: &Connection, disk: Option<i64>) -> Result<()> {
 
 fn list_to(db: &Connection, disk: Option<i64>, out: &mut impl std::io::Write) -> Result<()> {
     const PAGE: usize = 128;
-    for offset in (0..).step_by(PAGE) {
-        let events = crate::query::events(db, disk, offset, PAGE)?;
+    let mut start = crate::query::PageStart::events(db)?;
+    loop {
+        let events = crate::query::events(db, disk, start, PAGE)?;
         for e in &events {
             let target = e
                 .disk
@@ -359,15 +360,18 @@ fn list_to(db: &Connection, disk: Option<i64>, out: &mut impl std::io::Write) ->
         if events.len() < PAGE {
             break;
         }
+        start = start.after_event(&events[PAGE - 1]);
     }
-    for offset in (0..).step_by(PAGE) {
-        let gaps = crate::query::gaps(db, offset, PAGE)?;
+    let mut start = crate::query::PageStart::through(i64::MAX);
+    loop {
+        let gaps = crate::query::gaps(db, start, PAGE)?;
         for r in &gaps {
             writeln!(out, "{}  运行 #{}  {}", local(r.at), r.id, r.log_gap)?;
         }
         if gaps.len() < PAGE {
             break;
         }
+        start = crate::query::PageStart::through(gaps[PAGE - 1].id - 1);
     }
     Ok(())
 }

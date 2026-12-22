@@ -168,6 +168,54 @@ pub struct Point {
     pub break_reason: Option<&'static str>,
 }
 
+/// Seek by insertion ID for snapshots/runs, or by (occurrence, ID) for
+/// events. The separate event ceiling also excludes newly ingested old events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageStart {
+    id: i64,
+    at: i64,
+    ceiling: i64,
+    offset: usize,
+}
+
+impl PageStart {
+    pub fn through(id: i64) -> Self {
+        Self {
+            id,
+            at: i64::MAX,
+            ceiling: i64::MAX,
+            offset: 0,
+        }
+    }
+
+    pub fn events(db: &Connection) -> Result<Self> {
+        let ceiling = db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?;
+        Ok(Self {
+            ceiling,
+            ..Self::through(i64::MAX)
+        })
+    }
+
+    pub fn after_event(self, last: &Event) -> Self {
+        Self {
+            id: last.id - 1,
+            at: last.at,
+            offset: 0,
+            ..self
+        }
+    }
+}
+
+// Retain direct numeric offsets for callers jumping to a particular row.
+impl From<usize> for PageStart {
+    fn from(offset: usize) -> Self {
+        Self {
+            offset,
+            ..Self::through(i64::MAX)
+        }
+    }
+}
+
 fn page(offset: usize, limit: usize) -> Result<()> {
     ensure!(
         (1..=500).contains(&limit) && i64::try_from(offset).is_ok(),
@@ -228,16 +276,20 @@ pub fn run_snapshots(db: &Connection, run: i64) -> Result<Vec<Snapshot>> {
 pub fn history(
     db: &Connection,
     disk: Option<i64>,
-    offset: usize,
+    start: impl Into<PageStart>,
     limit: usize,
 ) -> Result<Vec<Snapshot>> {
-    page(offset, limit)?;
+    let start = start.into();
+    page(start.offset, limit)?;
     let mut stmt = db.prepare(&format!(
-        "{SNAP} WHERE s.disk IS ? ORDER BY s.id DESC LIMIT ? OFFSET ?"
+        "{SNAP} WHERE s.disk IS ? AND s.id<=? ORDER BY s.id DESC LIMIT ? OFFSET ?"
     ))?;
-    stmt.query_map(params![disk, limit as i64, offset as i64], snapshot_row)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(read_error)
+    stmt.query_map(
+        params![disk, start.id, limit as i64, start.offset as i64],
+        snapshot_row,
+    )?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(read_error)
 }
 
 pub fn raw(db: &Connection, id: i64) -> Result<Raw> {
@@ -263,53 +315,81 @@ pub fn scan(db: &Connection, run: i64) -> Result<Scan> {
         .optional().map_err(read_error)?.with_context(||format!("未找到运行 #{run}"))
 }
 
-fn runs(db: &Connection, filter: &str, offset: usize, limit: usize) -> Result<Vec<Run>> {
-    page(offset, limit)?;
+fn runs(db: &Connection, filter: &str, start: PageStart, limit: usize) -> Result<Vec<Run>> {
+    page(start.offset, limit)?;
     let mut stmt = db.prepare(&format!(
-        "{RUN} WHERE {filter} ORDER BY id DESC LIMIT ? OFFSET ?"
+        "{RUN} WHERE {filter} AND id<=? ORDER BY id DESC LIMIT ? OFFSET ?"
     ))?;
-    stmt.query_map(params![limit as i64, offset as i64], run_row)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(read_error)
+    stmt.query_map(
+        params![start.id, limit as i64, start.offset as i64],
+        run_row,
+    )?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(read_error)
 }
 
-pub fn gaps(db: &Connection, offset: usize, limit: usize) -> Result<Vec<Run>> {
-    runs(db, "log_gap<>''", offset, limit)
+pub fn gaps(db: &Connection, start: impl Into<PageStart>, limit: usize) -> Result<Vec<Run>> {
+    runs(db, "log_gap<>''", start.into(), limit)
 }
 
-pub fn scans(db: &Connection, offset: usize, limit: usize) -> Result<Vec<Run>> {
-    runs(db, "problem<>''", offset, limit)
+pub fn scans(db: &Connection, start: impl Into<PageStart>, limit: usize) -> Result<Vec<Run>> {
+    runs(db, "problem<>''", start.into(), limit)
+}
+
+fn events_sql(single_disk: bool) -> String {
+    let select="SELECT e.id,e.at,e.run,r.log_at,e.source,e.event_key,e.kind,e.summary,e.hint,
+        e.serial,e.disk,e.original_disk,e.corrected_run,e.correction FROM events e JOIN runs r ON r.id=e.run
+        WHERE (e.at,e.id)<=(?1,?2) AND e.id<=?3";
+    // Two indexed streams let SQLite merge current and corrected ownership in
+    // order. The second branch excludes any row already in the first.
+    let rows = if single_disk {
+        format!(
+            "{select} AND e.disk=?4 UNION ALL
+                {select} AND e.original_disk=?4 AND e.disk IS NOT ?4"
+        )
+    } else {
+        select.to_owned()
+    };
+    format!("{rows} ORDER BY 2 DESC,1 DESC LIMIT ?5 OFFSET ?6")
 }
 
 pub fn events(
     db: &Connection,
     disk: Option<i64>,
-    offset: usize,
+    start: impl Into<PageStart>,
     limit: usize,
 ) -> Result<Vec<Event>> {
-    page(offset, limit)?;
-    let mut stmt=db.prepare("SELECT e.id,e.at,e.run,r.log_at,e.source,e.event_key,e.kind,e.summary,e.hint,
-        e.serial,e.disk,e.original_disk,e.corrected_run,e.correction FROM events e JOIN runs r ON r.id=e.run
-        WHERE ?1 IS NULL OR e.disk=?1 OR e.original_disk=?1
-        ORDER BY e.at DESC,e.id DESC LIMIT ?2 OFFSET ?3")?;
-    stmt.query_map(params![disk, limit as i64, offset as i64], |r| {
-        Ok(Event {
-            id: r.get(0)?,
-            at: r.get(1)?,
-            run: r.get(2)?,
-            found_at: r.get(3)?,
-            source: r.get(4)?,
-            key: r.get(5)?,
-            kind: r.get(6)?,
-            summary: r.get(7)?,
-            hint: r.get(8)?,
-            serial: r.get(9)?,
-            disk: r.get(10)?,
-            original_disk: r.get(11)?,
-            corrected_run: r.get(12)?,
-            correction: r.get(13)?,
-        })
-    })?
+    let start = start.into();
+    page(start.offset, limit)?;
+    let mut stmt = db.prepare(&events_sql(disk.is_some()))?;
+    stmt.query_map(
+        params![
+            start.at,
+            start.id,
+            start.ceiling,
+            disk,
+            limit as i64,
+            start.offset as i64
+        ],
+        |r| {
+            Ok(Event {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                run: r.get(2)?,
+                found_at: r.get(3)?,
+                source: r.get(4)?,
+                key: r.get(5)?,
+                kind: r.get(6)?,
+                summary: r.get(7)?,
+                hint: r.get(8)?,
+                serial: r.get(9)?,
+                disk: r.get(10)?,
+                original_disk: r.get(11)?,
+                corrected_run: r.get(12)?,
+                correction: r.get(13)?,
+            })
+        },
+    )?
     .collect::<rusqlite::Result<_>>()
     .map_err(read_error)
 }

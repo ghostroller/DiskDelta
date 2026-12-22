@@ -191,7 +191,12 @@ impl Desktop {
                     self.tasks.check(ui, &self.source);
                 }
                 if action(ui, "刷新", false).clicked() {
-                    self.reload(ui.ctx());
+                    if self.filter.pages.is_empty() {
+                        self.reload(ui.ctx());
+                    } else {
+                        // The filter change at the end of this frame schedules a new read.
+                        self.filter.pages.clear();
+                    }
                 }
             });
         });
@@ -237,7 +242,7 @@ impl Desktop {
         }
         ui.add_space(10.);
         ScrollArea::vertical()
-            .id_salt((tab as u8, self.filter.offset))
+            .id_salt((tab as u8, self.filter.pages.len()))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -330,6 +335,14 @@ impl Desktop {
         }
         if self.tasks.receive() || (self.reader.is_none() && self.reload_pending) {
             self.reload(ctx);
+        }
+        // Keep only seek keys, never a connection or a transaction, between clicks.
+        if self.filter.pages.is_empty()
+            && let Some(Ok(p)) = self.loaded.as_ref().map(|r| &r.page)
+            && let Some(first) = p.current
+        {
+            self.filter.pages.push(first);
+            self.filter.disk = p.selected;
         }
         let before = self.filter.clone();
         self.sidebar(ctx);

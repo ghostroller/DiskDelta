@@ -18,10 +18,15 @@ pub fn unconfirmed(db: &Connection) -> Result<()> {
 }
 
 fn list_rows(db: &Connection, disk: Option<i64>) -> Result<()> {
-    let mut offset = 0;
+    let mut start = None;
     loop {
-        let rows = query::history(db, disk, offset, PAGE)?;
-        if offset == 0 {
+        let rows = query::history(
+            db,
+            disk,
+            start.unwrap_or_else(|| query::PageStart::through(i64::MAX)),
+            PAGE,
+        )?;
+        if start.is_none() {
             if let Some(disk) = disk {
                 let first = rows
                     .first()
@@ -52,7 +57,7 @@ fn list_rows(db: &Connection, disk: Option<i64>) -> Result<()> {
         if rows.len() < PAGE {
             break;
         }
-        offset += PAGE;
+        start = rows.last().map(|row| query::PageStart::through(row.id - 1));
     }
     Ok(())
 }
@@ -71,10 +76,14 @@ pub fn scan(db: &Connection, id: Option<i64>) -> Result<()> {
         );
         println!("stderr\n{}\nstdout\n{}", scan.stderr, scan.stdout);
     } else {
-        let mut offset = 0;
+        let mut start = None;
         loop {
-            let rows = query::scans(db, offset, PAGE)?;
-            if offset == 0 && rows.is_empty() {
+            let rows = query::scans(
+                db,
+                start.unwrap_or_else(|| query::PageStart::through(i64::MAX)),
+                PAGE,
+            )?;
+            if start.is_none() && rows.is_empty() {
                 println!("暂无扫描异常")
             }
             for r in &rows {
@@ -89,7 +98,7 @@ pub fn scan(db: &Connection, id: Option<i64>) -> Result<()> {
             if rows.len() < PAGE {
                 break;
             }
-            offset += PAGE;
+            start = rows.last().map(|row| query::PageStart::through(row.id - 1));
         }
     }
     Ok(())
