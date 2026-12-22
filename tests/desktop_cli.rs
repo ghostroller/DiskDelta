@@ -234,3 +234,74 @@ fn one_batch_does_not_claim_to_have_delivered_the_entire_queue() -> Result<()> {
     assert!(sent.lines.join("").contains("本次补发 20 条，待投递 1 条"));
     Ok(())
 }
+
+#[test]
+fn closing_the_desktop_reply_pipe_does_not_crash_the_paired_cli() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("目录 with spaces");
+    // The GUI owns the read end and can disappear between spawn and reply.
+    // An empty queue exercises the same reply path without touching a session.
+    let (read, write) = std::io::pipe()?;
+    drop(read);
+    let output = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--data-dir")
+        .arg(&dir)
+        .args(["desktop", VERSION, "flush"])
+        .stdout(write)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("diskdelta.sqlite").is_file());
+    assert_eq!(desktop(&dir, &[VERSION, "flush"]).outcome, Outcome::Done);
+    Ok(())
+}
+
+#[test]
+fn an_inflight_check_commits_once_after_the_window_disconnects() -> Result<()> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("检查中 断开");
+    fs::create_dir(&dir)?;
+    let fixture = dir.join("输入.json");
+    fs::write(&fixture, include_str!("../examples/check-2.json"))?;
+    // Hold the writer behind the same SQLite boundary as a concurrent reader.
+    // The real check executable runs only against a replay, with no OS calls.
+    let db = db::open(&dir.join("replay.sqlite"))?;
+    db.execute_batch("BEGIN EXCLUSIVE")?;
+    let mut check = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--data-dir")
+        .arg(&dir)
+        .args(["--offline", "check", "--replay"])
+        .arg(fixture)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("replay.lock").exists() && Instant::now() < deadline {
+        if check.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = dir.join("replay.lock").exists() && check.try_wait()?.is_none();
+    drop(check.stdout.take());
+    db.execute_batch("COMMIT")?;
+    assert!(check.wait()?.success() && started);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM snapshots WHERE valid", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert!(!dir.join("diskdelta.sqlite").exists());
+    Ok(())
+}

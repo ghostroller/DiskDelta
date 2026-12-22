@@ -4,6 +4,7 @@ use diskdelta::control::{self, Outcome, Reply};
 use diskdelta::{alerts, collect, config, db, engine, events, history, notify, schedule};
 use std::{
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -160,7 +161,13 @@ fn main() -> Result<()> {
     if let Action::Desktop { version, op } = &cli.action {
         let reply = desktop(&cli, version.as_deref(), op.as_deref())
             .unwrap_or_else(|error| Reply::new(Outcome::Failed, vec![format!("{error:#}")]));
-        println!("{}", serde_json::to_string(&reply)?);
+        // A window can close while its one-shot request runs. The result has
+        // already been committed and there is then no desktop left to notify.
+        if let Err(error) = writeln!(io::stdout().lock(), "{}", serde_json::to_string(&reply)?)
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
         return Ok(());
     }
     let dir = cli.data_dir.unwrap_or_else(config::default_dir);
