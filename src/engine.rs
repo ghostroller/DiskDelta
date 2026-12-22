@@ -89,13 +89,7 @@ pub fn check_requested(
         }
     }
     let mut issues = events::ingest(&tx, run, log_at, logs, &paths, &ambiguous, cfg)?;
-    // Timer jobs use calendar minutes. Anchor the next deadline to the tick,
-    // not the last disk's completion time or normal scheduler jitter.
-    let tick = if trigger == "timer" {
-        now - now.rem_euclid(60)
-    } else {
-        now
-    };
+    let tick = crate::cadence::tick(now, trigger);
     for (mut c, disk) in captures.into_iter().zip(ids) {
         save(&tx, cfg, &mut c, disk, run, tick, &mut issues)?;
     }

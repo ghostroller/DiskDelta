@@ -255,14 +255,13 @@ fn reconcile_watch(db: &Connection, id: i64, now: i64, normal_minutes: i64) -> R
         "UPDATE disks SET watch_io=0,io_since_run=NULL,watch=watch_smart,
           stable=CASE WHEN watch_smart THEN stable ELSE 0 END,
           watch_fields=CASE WHEN watch_smart THEN watch_fields ELSE '{}' END,
-          due=CASE WHEN watch_smart THEN due ELSE
-            coalesce((SELECT at FROM snapshots WHERE disk=?1 ORDER BY id DESC LIMIT 1)+?2,due) END
+          due=CASE WHEN watch_smart THEN due ELSE coalesce(?2,due) END
          WHERE id=?1 AND watch_io AND NOT EXISTS(
            SELECT 1 FROM events a WHERE a.disk=?1 AND a.kind IN ('Io','Timeout')
              AND a.assigned_run>=coalesce(disks.io_since_run,0)
              AND EXISTS(SELECT 1 FROM events b WHERE b.disk=?1 AND b.kind IN ('Io','Timeout')
                AND b.id<>a.id AND b.at BETWEEN a.at-86400 AND a.at+86400))",
-        params![id, normal_minutes * 60],
+        params![id, paths::normal_due(db, id, normal_minutes)?],
     )?;
     if updated > 0 {
         let key: String =

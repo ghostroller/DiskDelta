@@ -367,6 +367,30 @@ fn active_observation_survives_newer_messages_and_log_only_corrections() -> anyh
 }
 
 #[test]
+fn overview_shows_the_active_retry_even_after_a_log_only_watch() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::open(&dir.path().join("replay.sqlite"))?;
+    let mut sample: Replay = serde_json::from_str(include_str!("../../examples/check-1.json"))?;
+    sample.devices[0].timeout = true;
+    engine::check(&mut db, &Default::default(), "manual", Some(&sample))?;
+    // Existing databases may have an earlier policy deadline from I/O logs.
+    db.execute(
+        "UPDATE disks SET watch=1,watch_io=1,due=?",
+        [sample.at + 1800],
+    )?;
+    let ctx = Context::default();
+    let mut app = Desktop::new(&ctx, source(&dir));
+    wait(&mut app, &ctx);
+    let text = frame(&mut app, &ctx, 1120., vec![]);
+    assert!(
+        text.contains("下次重试") && text.contains(&local(sample.at + 3600)[..16]),
+        "{text}"
+    );
+    assert!(!text.contains(&local(sample.at + 1800)[..16]), "{text}");
+    Ok(())
+}
+
+#[test]
 fn refreshed_and_reopened_overview_match_receipts_and_ignore_previous_samples() -> anyhow::Result<()>
 {
     use diskdelta::control;

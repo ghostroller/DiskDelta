@@ -45,6 +45,21 @@ pub(crate) fn restore_ata_watch(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Timers follow calendar minutes. Manual and boot jobs keep their start time.
+pub(crate) fn tick(at: i64, trigger: &str) -> i64 {
+    if trigger == "timer" {
+        at - at.rem_euclid(60)
+    } else {
+        at
+    }
+}
+
+// Log-only runs may change a disk's cadence while its slot awaits a retry.
+// The retry takes precedence until a new read updates the slot.
+pub(crate) fn effective_due(due: i64, retry_at: Option<i64>) -> i64 {
+    retry_at.unwrap_or(due)
+}
+
 pub fn due(
     db: &Connection,
     d: &Device,
@@ -58,15 +73,15 @@ pub fn due(
     }
     let last = db
         .query_row(
-            "SELECT coalesce(s.retry_at,d.due,0),n.at,r.trigger
+            "SELECT coalesce(d.due,0),s.retry_at,n.at,r.trigger
          FROM slots s JOIN snapshots n ON n.id=s.last_snapshot JOIN runs r ON r.id=n.run
          LEFT JOIN disks d ON d.id=s.last_disk WHERE s.present AND s.path=? AND s.kind=?",
             params![d.path, d.kind],
             |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
+                    effective_due(r.get(0)?, r.get(1)?),
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             },
         )

@@ -85,6 +85,84 @@ fn watch(db: &Connection) -> Result<(bool, bool)> {
 }
 
 #[test]
+fn io_watch_during_a_retry_reports_the_time_the_timer_will_use() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::open(&dir.path().join("replay.sqlite"))?;
+    let d = drive("a", "A", 0);
+    check(&mut db, 0, vec![], 0)?;
+    let mut failed = d.clone();
+    failed["timeout"] = json!(true);
+    run(&mut db, "manual", json!({"at":60,"devices":[failed]}))?;
+    let events = [identified("one", 110, "A"), identified("two", 120, "A")];
+    run(
+        &mut db,
+        "timer",
+        json!({"at":180,"devices":[d],"events":events}),
+    )?;
+    let view = diskdelta::query::overview(&db)?;
+    assert!(view.disks[0].watch_io);
+    assert_eq!(view.slots[0].retry_at, Some(3660));
+    assert_eq!(view.disks[0].disk.due, 3660);
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["--offline", "status"])
+        .output()?;
+    assert!(status.status.success());
+    let text = String::from_utf8(status.stdout)?;
+    assert!(
+        text.contains(&local(3660)) && !text.contains(&local(1980)),
+        "{text}"
+    );
+    for (at, latest) in [(1980, 60), (3659, 60), (3660, 3660)] {
+        run(&mut db, "timer", json!({"at":at,"devices":[d]}))?;
+        assert_eq!(diskdelta::query::overview(&db)?.disks[0].latest.at, latest);
+    }
+    Ok(())
+}
+
+#[test]
+fn corrected_io_deadline_preserves_the_original_tick_smart_watch_and_retry() -> Result<()> {
+    for (source, media, timeout, due) in [
+        ("timer", 0, false, 43200),
+        ("manual", 0, false, 43204),
+        ("boot", 0, false, 43204),
+        ("timer", 1, false, 23400),
+        ("timer", 0, true, 25200),
+    ] {
+        let mut db = db::open(":memory:".as_ref())?;
+        check(&mut db, 0, vec![], 0)?;
+        let mut d = drive("a", "A", media);
+        d["timeout"] = json!(timeout);
+        let events = [error("one", 20000), error("two", 20001)];
+        run(
+            &mut db,
+            source,
+            json!({"at":21604,"devices":[d],"events":events}),
+        )?;
+        assert_eq!(watch(&db)?, (true, true));
+        d["timeout"] = json!(false);
+        run(
+            &mut db,
+            "timer",
+            json!({"at":21700,"devices":[d],"events":[disconnect(19000)]}),
+        )?;
+        let view = diskdelta::query::overview(&db)?;
+        assert_eq!(watch(&db)?, (media != 0, false));
+        assert_eq!(view.slots[0].retry_at, timeout.then_some(25200));
+        assert_eq!(
+            view.disks[0].disk.due, due,
+            "{source}, media={media}, timeout={timeout}"
+        );
+        for (at, latest) in [(due - 1, 21604), (due, due)] {
+            run(&mut db, "timer", json!({"at":at,"devices":[d]}))?;
+            assert_eq!(diskdelta::query::overview(&db)?.disks[0].latest.at, latest);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn late_detach_retracts_path_evidence_but_preserves_the_original_decision() -> Result<()> {
     let mut db = db::open(":memory:".as_ref())?;
     check(&mut db, 100, vec![], 0)?;

@@ -8,6 +8,18 @@ pub struct Observation {
     pub at: i64,
 }
 
+// Restore the original run's schedule even when a slow disk completed later.
+pub(super) fn normal_due(db: &Connection, id: i64, minutes: i64) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT r.at,r.trigger FROM snapshots s JOIN runs r ON r.id=s.run
+         WHERE s.disk=? ORDER BY s.id DESC LIMIT 1",
+            [id],
+            |row| Ok(crate::cadence::tick(row.get(0)?, &row.get::<_, String>(1)?) + minutes * 60),
+        )
+        .optional()?)
+}
+
 // v5 collected watch_fields even for pure I/O observations. v6 interpreted
 // those fields as a SMART fault. Recover the cause from the open episode only.
 pub(crate) fn restore_watch(db: &Connection, path: &std::path::Path) -> Result<()> {
@@ -26,7 +38,6 @@ pub(crate) fn restore_watch(db: &Connection, path: &std::path::Path) -> Result<(
             .and_then(|dir| crate::config::Config::read(dir).ok())
             .unwrap_or_default()
             .normal_minutes
-            * 60
     });
     for (id, io, closed) in disks {
         if smart_evidence(db, id, closed)? {
@@ -35,12 +46,9 @@ pub(crate) fn restore_watch(db: &Connection, path: &std::path::Path) -> Result<(
         db.execute(
             "UPDATE disks SET watch_smart=0,watch=?2,
             stable=CASE WHEN ?2 THEN stable ELSE 0 END,
-            due=CASE WHEN ?2 THEN due ELSE coalesce((SELECT r.at-
-                CASE WHEN r.trigger='timer' THEN r.at%60 ELSE 0 END
-                FROM snapshots s JOIN runs r ON r.id=s.run WHERE s.disk=?1
-                ORDER BY s.id DESC LIMIT 1)+?3,due) END,
+            due=CASE WHEN ?2 THEN due ELSE coalesce(?3,due) END,
             watch_fields=CASE WHEN ?2 THEN watch_fields ELSE '{}' END WHERE id=?1",
-            params![id, io, *normal],
+            params![id, io, normal_due(db, id, *normal)?],
         )?;
     }
     db.execute(

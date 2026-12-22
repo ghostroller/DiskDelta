@@ -65,6 +65,7 @@ pub struct Overview {
 
 #[derive(Clone, Debug)]
 pub struct DiskView {
+    /// For a present disk, due includes the slot's effective retry deadline.
     pub disk: Disk,
     pub present: bool,
     pub latest: Snapshot,
@@ -497,7 +498,7 @@ pub fn overview(db: &Connection) -> Result<Overview> {
         };
         // Show newly missing paths once. Older removals remain in history and
         // the known disk list, without rendering one warning for every old slot.
-        let mut present_ids = std::collections::HashSet::new();
+        let mut active_slots = std::collections::HashMap::new();
         let mut slots = tx.prepare(
             "SELECT present,retry_at,last_snapshot FROM slots WHERE last_snapshot IS NOT NULL
              AND (present OR last_snapshot IN (SELECT id FROM snapshots WHERE run=?))
@@ -507,13 +508,14 @@ pub fn overview(db: &Connection) -> Result<Overview> {
         let mut by_id = tx.prepare(&format!("{SNAP} WHERE s.id=?"))?;
         while let Some(r) = rows.next()? {
             let present = r.get(0)?;
+            let retry_at = r.get(1)?;
             let snapshot = by_id.query_row([r.get::<_, i64>(2)?], snapshot_row)?;
-            if present && let Some(id) = snapshot.disk {
-                present_ids.insert(id);
+            if present && snapshot.disk.is_some() {
+                active_slots.insert(snapshot.id, retry_at);
             }
             view.slots.push(Slot {
                 present,
-                retry_at: r.get(1)?,
+                retry_at,
                 snapshot,
             });
         }
@@ -526,11 +528,15 @@ pub fn overview(db: &Connection) -> Result<Overview> {
             tx.prepare("SELECT body FROM notifications WHERE disk=? ORDER BY id DESC LIMIT 1")?;
         let mut watch =
             tx.prepare("SELECT watch_smart,watch_io,watch_fields FROM disks WHERE id=?")?;
-        for disk in db::disks(tx)? {
-            let present = present_ids.contains(&disk.id);
+        for mut disk in db::disks(tx)? {
             let Some(latest) = newest.query_row([disk.id], snapshot_row).optional()? else {
                 continue;
             };
+            // A partial scan may retain the same disk's former slot. Only
+            // the slot of the displayed observation can supply its retry.
+            let slot = active_slots.get(&latest.id);
+            let present = slot.is_some();
+            disk.due = crate::cadence::effective_due(disk.due, slot.copied().flatten());
             let valid = if latest.valid {
                 Some(latest.clone())
             } else {
