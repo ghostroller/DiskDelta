@@ -11,75 +11,7 @@ pub const DANGER: Color32 = Color32::from_rgb(176, 46, 54);
 pub const WHITE: Color32 = Color32::WHITE;
 
 pub fn setup(ctx: &Context) {
-    let mut fonts = FontDefinitions::default();
-    // Prefer a local CJK font. No downloads or redistribution of OS fonts.
-    #[cfg(target_os = "macos")]
-    let paths = [
-        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, 2),
-        ("/System/Library/Fonts/STHeiti Light.ttc", 0, 0),
-    ];
-    #[cfg(windows)]
-    let paths = [("msyh.ttc", 0, 0), ("simsun.ttc", 0, 0)];
-    #[cfg(target_os = "linux")]
-    let paths = [
-        (
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            2,
-            2,
-        ),
-        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2, 2),
-        (
-            "/usr/share/fonts/google-noto-sans-cjk-ttc-fonts/NotoSansCJK-Regular.ttc",
-            2,
-            2,
-        ),
-        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0, 0),
-    ];
-    let mut headings = fonts.families[&FontFamily::Proportional].clone();
-    for (path, index, weight) in paths {
-        #[cfg(windows)]
-        let path = std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
-        )
-        .join("Fonts")
-        .join(path);
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        // One shared TTC allocation for the lifetime of all desktop windows.
-        static CJK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let mut face = FontData::from_static(CJK.get_or_init(|| bytes));
-        #[cfg(target_os = "macos")]
-        {
-            face.tweak.y_offset_factor = 0.245;
-        }
-        face.index = index;
-        // Load the bold face only where the collection includes it.
-        if weight != index {
-            let mut bold = face.clone();
-            bold.index = weight;
-            fonts.font_data.insert("cjk-bold".into(), bold.into());
-            headings.push("cjk-bold".into());
-        } else {
-            headings.push("cjk".into());
-        }
-        fonts.font_data.insert("cjk".into(), face.into());
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.get_mut(&family).unwrap().push("cjk".into());
-        }
-        break;
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") {
-        let mut latin = FontData::from_owned(bytes);
-        latin.index = 1;
-        fonts.font_data.insert("latin-bold".into(), latin.into());
-        headings.insert(0, "latin-bold".into());
-    }
-    fonts
-        .families
-        .insert(FontFamily::Name("heading".into()), headings);
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(super::fonts::definitions());
     ctx.set_theme(Theme::Light);
     ctx.set_visuals(Visuals::light());
     ctx.style_mut(|s| {

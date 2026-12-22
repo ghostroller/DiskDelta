@@ -19,8 +19,10 @@ cargo test --locked --features gui
 | 平台 | 启动与依赖 |
 | --- | --- |
 | macOS | 执行 `./target/release/diskdelta-gui`，或运行 `sh scripts/package-macos.sh` 后双击 `target/release/DiskDelta.app`。这是当前 Mac 的本地构建，未公证。配套 CLI 在应用包的 `Contents/MacOS`。 |
-| Windows | 在 PowerShell 中执行 `.\target\release\diskdelta-gui.exe`，也可双击。将它和 `diskdelta.exe` 放在同一目录。中文字体使用微软雅黑或宋体。 |
-| Linux | 在 X11 或 Wayland 桌面执行 `./target/release/diskdelta-gui`。需可用的 OpenGL 环境和中文字体，Debian 可安装 `fonts-noto-cjk`。构建依赖见 [CI](.github/workflows/ci.yml)。无桌面主机只需 CLI。 |
+| Windows | 在 PowerShell 中执行 `.\target\release\diskdelta-gui.exe`，也可双击。将它和 `diskdelta.exe` 放在同一目录。缺少中文字体时请安装系统的简体中文字体。 |
+| Linux | 在 X11 或 Wayland 桌面执行 `./target/release/diskdelta-gui`。需可用的 OpenGL 环境和中文字体，Debian 可安装 `fontconfig fonts-noto-cjk`。构建依赖见 [CI](.github/workflows/ci.yml)。无桌面主机只需 CLI。 |
+
+桌面版启动时优先读取系统界面字体。macOS 使用 Core Text，Windows 使用系统消息字体和 DirectWrite。Linux 优先读取 GNOME 或 KDE 的字体偏好，再通过 Fontconfig 匹配字体。缺少字形时使用本机备用字体。修改系统字体后请重启窗口。原始输出保留等宽排版。
 
 启动和“刷新”仅查询本地记录。无历史时，先检查数据目录和 smartmontools，再点“立即检查”。查看示例可直接使用[离线回放](#离线回放)，无需设备访问权限。命令行参数 `--data-dir` 指定数据目录，窗口左下角可切换同一来源的目录。切换目录不会改写已注册计划。
 

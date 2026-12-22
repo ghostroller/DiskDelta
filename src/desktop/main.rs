@@ -3,6 +3,7 @@ mod actions;
 mod chart;
 mod data;
 mod evidence;
+mod fonts;
 mod overview;
 mod style;
 #[cfg(test)]
