@@ -1,45 +1,125 @@
 use crate::{
     analysis::explain,
-    model::{Metric, Metrics, Reading, local},
+    model::{Metric, Metrics, local},
+    query::{self, Snapshot},
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 use std::collections::BTreeSet;
 
+const PAGE: usize = 128;
+
 pub fn list(db: &Connection, disk: i64) -> Result<()> {
-    let mut stmt = db.prepare(
-        "SELECT s.id,s.at,r.trigger,s.reading,s.rule,s.reason,s.run
-         FROM snapshots s JOIN runs r ON s.run=r.id
-         WHERE s.disk=? ORDER BY s.id DESC",
-    )?;
-    let mut rows = stmt.query([disk])?;
-    let mut found = false;
-    while let Some(row) = rows.next()? {
-        let reading: Reading = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        if !found {
-            println!("盘 {disk}  {}", reading.identity.label());
-            found = true;
+    list_rows(db, Some(disk))
+}
+
+pub fn unconfirmed(db: &Connection) -> Result<()> {
+    list_rows(db, None)
+}
+
+fn list_rows(db: &Connection, disk: Option<i64>) -> Result<()> {
+    let mut offset = 0;
+    loop {
+        let rows = query::history(db, disk, offset, PAGE)?;
+        if offset == 0 {
+            if let Some(disk) = disk {
+                let first = rows
+                    .first()
+                    .with_context(|| format!("盘 {disk} 没有历史快照"))?;
+                println!("盘 {disk}  {}", first.reading.identity.label());
+            } else if rows.is_empty() {
+                println!("暂无待确认记录");
+            }
         }
-        println!(
-            "#{}  {}  {}  {}  {}  {}  {}  运行 #{}",
-            row.get::<_, i64>(0)?,
-            local(row.get(1)?),
-            row.get::<_, String>(2)?,
-            reading.state.label(),
-            row.get::<_, String>(4)?,
-            reading.detail,
-            row.get::<_, String>(5)?,
-            row.get::<_, i64>(6)?,
-        );
+        for s in &rows {
+            let path = if disk.is_none() {
+                format!("待确认  {} [{}]  ", s.path, s.kind)
+            } else {
+                String::new()
+            };
+            println!(
+                "#{}  {}  {}  {path}{}  {}  {}  {}  运行 #{}",
+                s.id,
+                local(s.at),
+                s.trigger,
+                s.reading.state.label(),
+                s.rule,
+                s.reading.detail,
+                s.reason,
+                s.run
+            );
+        }
+        if rows.len() < PAGE {
+            break;
+        }
+        offset += PAGE;
     }
-    ensure!(found, "盘 {disk} 没有历史快照");
     Ok(())
 }
 
-struct Snapshot {
-    id: i64,
-    at: i64,
-    reading: Reading,
+/// Without an ID list only scans that reported problems; fetch raw evidence on demand.
+pub fn scan(db: &Connection, id: Option<i64>) -> Result<()> {
+    if let Some(id) = id {
+        let scan = query::scan(db, id)?;
+        let exit = scan.exit.map_or_else(|| "未知".into(), |e| e.to_string());
+        println!(
+            "运行 #{id}  {}  {}  exit={exit}  超时={}  {}",
+            local(scan.run.at),
+            scan.run.trigger,
+            scan.timeout,
+            scan.run.problem
+        );
+        println!("stderr\n{}\nstdout\n{}", scan.stderr, scan.stdout);
+    } else {
+        let mut offset = 0;
+        loop {
+            let rows = query::scans(db, offset, PAGE)?;
+            if offset == 0 && rows.is_empty() {
+                println!("暂无扫描异常")
+            }
+            for r in &rows {
+                println!(
+                    "运行 #{}  {}  {}  {}",
+                    r.id,
+                    local(r.at),
+                    r.trigger,
+                    r.problem
+                );
+            }
+            if rows.len() < PAGE {
+                break;
+            }
+            offset += PAGE;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct Difference {
+    pub key: String,
+    pub unit: String,
+    pub old: String,
+    pub new: String,
+    pub delta: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Difference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.key, self.unit, self.old, self.new, self.delta, self.reason
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Comparison {
+    pub from: Snapshot,
+    pub to: Snapshot,
+    pub rows: Vec<Difference>,
 }
 
 fn pair(db: &Connection, disk: i64, from: Option<i64>, to: Option<i64>) -> Result<[Snapshot; 2]> {
@@ -61,19 +141,12 @@ fn pair(db: &Connection, disk: i64, from: Option<i64>, to: Option<i64>) -> Resul
         _ => bail!("--from 和 --to 需同时指定"),
     };
     let get = |id| -> Result<Snapshot> {
-        let (at, json): (i64, String) = db
-            .query_row(
-                "SELECT at,reading FROM snapshots WHERE disk=? AND id=?",
-                params![disk, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .with_context(|| format!("快照 #{id} 不存在或不属于盘 {disk}，禁止跨盘比较"))?;
-        Ok(Snapshot {
-            id,
-            at,
-            reading: serde_json::from_str(&json)?,
-        })
+        let s = query::snapshot(db, id)?;
+        ensure!(
+            s.disk == Some(disk),
+            "快照 #{id} 不属于盘 {disk}，禁止跨盘比较"
+        );
+        Ok(s)
     };
     Ok([get(ids[0])?, get(ids[1])?])
 }
@@ -84,7 +157,7 @@ fn differences(
     changed_only: bool,
     abnormal_only: bool,
     chronological: bool,
-) -> Vec<String> {
+) -> Vec<Difference> {
     let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     let value = |m: Option<&Metric>| m.map_or_else(|| "未知".into(), |m| m.value.to_string());
     let mut rows = Vec::new();
@@ -118,13 +191,51 @@ fn differences(
             .filter(|_| !key.starts_with("ata_raw_"))
             .and_then(|(x, y)| y.value.checked_sub(x.value))
             .map_or_else(|| "未知".into(), |n| format!("{n:+}"));
-        rows.push(format!(
-            "{key}\t{unit}\t{}\t{}\t{delta}\t{reason}",
-            value(a),
-            value(b)
-        ));
+        rows.push(Difference {
+            key: key.clone(),
+            unit,
+            old: value(a),
+            new: value(b),
+            delta,
+            reason,
+        });
     }
     rows
+}
+
+pub fn compare(
+    db: &Connection,
+    disk: i64,
+    from: Option<i64>,
+    to: Option<i64>,
+    changed_only: bool,
+    abnormal_only: bool,
+) -> Result<Comparison> {
+    ensure!(!(changed_only && abnormal_only), "请选择一种对比视图");
+    let tx = db.unchecked_transaction()?;
+    let [a, b] = pair(&tx, disk, from, to)?;
+    tx.commit()?;
+    let unknown = Metrics::new();
+    let rows = differences(
+        if a.valid && a.reading.valid() {
+            &a.reading.metrics
+        } else {
+            &unknown
+        },
+        if b.valid && b.reading.valid() {
+            &b.reading.metrics
+        } else {
+            &unknown
+        },
+        changed_only,
+        abnormal_only,
+        a.at < b.at && a.id < b.id,
+    );
+    Ok(Comparison {
+        from: a,
+        to: b,
+        rows,
+    })
 }
 
 pub fn diff(
@@ -135,8 +246,11 @@ pub fn diff(
     changed_only: bool,
     abnormal_only: bool,
 ) -> Result<()> {
-    ensure!(!(changed_only && abnormal_only), "请选择一种对比视图");
-    let [a, b] = pair(db, disk, from, to)?;
+    let Comparison {
+        from: a,
+        to: b,
+        rows,
+    } = compare(db, disk, from, to, changed_only, abnormal_only)?;
     println!(
         "盘 {disk}  #{} {} {} → #{} {} {}",
         a.id,
@@ -160,22 +274,7 @@ pub fn diff(
         }
     }
     println!("字段\t单位\t旧值\t新值\t差值\t原因");
-    let unknown = Metrics::new();
-    for row in differences(
-        if a.reading.valid() {
-            &a.reading.metrics
-        } else {
-            &unknown
-        },
-        if b.reading.valid() {
-            &b.reading.metrics
-        } else {
-            &unknown
-        },
-        changed_only,
-        abnormal_only,
-        a.at < b.at && a.id < b.id,
-    ) {
+    for row in rows {
         println!("{row}");
     }
     Ok(())
@@ -184,6 +283,8 @@ pub fn diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Reading;
+    use rusqlite::params;
 
     #[test]
     fn latest_valid_pair_skips_failures_and_rejects_foreign_ids() -> Result<()> {
@@ -230,16 +331,24 @@ mod tests {
         assert_eq!(differences(&old, &new, false, false, true).len(), 5);
         let changed = differences(&old, &new, true, false, true);
         assert_eq!(changed.len(), 4);
-        assert!(changed[0].contains("B → 512000 B\t1\t1\t未知"));
-        assert!(changed[1].contains("media_errors\tcount\t1\t4\t+3"));
-        assert!(changed[2].contains("未知\t20\t未知"));
-        assert!(changed[3].contains("25\t未知\t未知"));
+        assert!(changed[0].to_string().contains("B → 512000 B\t1\t1\t未知"));
+        assert!(
+            changed[1]
+                .to_string()
+                .contains("media_errors\tcount\t1\t4\t+3")
+        );
+        assert!(changed[2].to_string().contains("未知\t20\t未知"));
+        assert!(changed[3].to_string().contains("25\t未知\t未知"));
         let abnormal = differences(&old, &new, false, true, true);
-        assert!(abnormal.iter().any(|line| line.starts_with("media_errors")));
+        assert!(
+            abnormal
+                .iter()
+                .any(|line| line.key.starts_with("media_errors"))
+        );
         assert!(
             !abnormal
                 .iter()
-                .any(|line| line.starts_with("health_passed"))
+                .any(|line| line.key.starts_with("health_passed"))
         );
     }
 }

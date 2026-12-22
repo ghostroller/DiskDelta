@@ -1,0 +1,411 @@
+//! Shared, read-only views. Return owned data, never a live cursor to the UI.
+//! Times are UTC seconds; callers format them in the local timezone.
+pub use crate::history::{Comparison, Difference, compare};
+use crate::{
+    db::{self, Disk},
+    model::{Reading, State},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
+use std::{path::Path, time::Duration};
+
+/// Use the requested local database only. In particular, no CREATE, schema
+/// migration, config loading, lock-file creation, SMART or system API calls.
+pub fn open(dir: &Path, offline: bool) -> Result<Connection> {
+    let path = dir.join(if offline {
+        "replay.sqlite"
+    } else {
+        "diskdelta.sqlite"
+    });
+    match path.metadata() {
+        Ok(meta) if !meta.is_file() => bail!("数据库路径不是文件 {}", path.display()),
+        Ok(meta) if meta.len() == 0 => bail!("暂无数据，数据库为空 {}", path.display()),
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("暂无数据，未找到 {}", path.display())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            bail!("数据库权限不足 {}", path.display())
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(read_error)
+        .with_context(|| format!("无法读取 {}", path.display()))?;
+    db.busy_timeout(Duration::from_millis(150))?;
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(read_error)?;
+    ensure!(
+        version == db::VERSION,
+        "数据库版本不兼容，当前 {version}，需版本 {}。旧库请先使用配套 CLI 升级",
+        db::VERSION
+    );
+    Ok(db)
+}
+
+fn read_error(e: rusqlite::Error) -> anyhow::Error {
+    let note = match e.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "数据库忙，请稍后刷新",
+        Some(ErrorCode::PermissionDenied | ErrorCode::ReadOnly | ErrorCode::CannotOpen) => {
+            "数据库权限不足或文件不可访问"
+        }
+        _ => "读取数据库失败",
+    };
+    anyhow::Error::new(e).context(note)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Overview {
+    pub last: Option<Run>,
+    pub pending: i64,
+    pub disks: Vec<DiskView>,
+    pub slots: Vec<Slot>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiskView {
+    pub disk: Disk,
+    pub present: bool,
+    pub latest: Snapshot,
+    pub valid: Option<Snapshot>,
+    /// Most recent saved notification, including its original timestamp and advice.
+    pub alert: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Slot {
+    pub snapshot: Snapshot,
+    pub present: bool,
+    pub retry_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Run {
+    pub id: i64,
+    pub at: i64,
+    pub trigger: String,
+    pub problem: String,
+    pub log_gap: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub id: i64,
+    pub run: i64,
+    pub disk: Option<i64>,
+    pub at: i64,
+    pub path: String,
+    pub kind: String,
+    pub trigger: String,
+    pub reading: Reading,
+    pub valid: bool,
+    pub rule: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Raw {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scan {
+    pub run: Run,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit: Option<i32>,
+    pub timeout: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Event {
+    pub id: i64,
+    pub at: i64,
+    pub run: i64,
+    pub found_at: i64,
+    pub source: String,
+    pub key: String,
+    pub kind: String,
+    pub summary: String,
+    pub hint: Option<String>,
+    pub serial: Option<String>,
+    pub disk: Option<i64>,
+    pub original_disk: Option<i64>,
+    pub corrected_run: Option<i64>,
+    pub correction: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Point {
+    pub id: i64,
+    pub at: i64,
+    pub state: State,
+    pub value: Option<i128>,
+    pub unit: String,
+    /// Never draw a line from the preceding point when set.
+    pub break_reason: Option<&'static str>,
+}
+
+fn page(offset: usize, limit: usize) -> Result<()> {
+    ensure!(
+        (1..=500).contains(&limit) && i64::try_from(offset).is_ok(),
+        "每页需 1–500 条且偏移不能越界"
+    );
+    Ok(())
+}
+
+const RUN: &str = "SELECT id,at,trigger,problem,log_gap FROM runs";
+fn run_row(r: &Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: r.get(0)?,
+        at: r.get(1)?,
+        trigger: r.get(2)?,
+        problem: r.get(3)?,
+        log_gap: r.get(4)?,
+    })
+}
+
+const SNAP: &str =
+    "SELECT s.id,s.run,s.disk,s.at,s.path,s.kind,r.trigger,s.reading,s.valid,s.rule,s.reason
+    FROM snapshots s JOIN runs r ON r.id=s.run";
+fn snapshot_row(r: &Row<'_>) -> rusqlite::Result<Snapshot> {
+    let reading: Reading = serde_json::from_str(&r.get::<_, String>(7)?).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    Ok(Snapshot {
+        id: r.get(0)?,
+        run: r.get(1)?,
+        disk: r.get(2)?,
+        at: r.get(3)?,
+        path: r.get(4)?,
+        kind: r.get(5)?,
+        trigger: r.get(6)?,
+        reading,
+        valid: r.get(8)?,
+        rule: r.get(9)?,
+        reason: r.get(10)?,
+    })
+}
+
+pub fn snapshot(db: &Connection, id: i64) -> Result<Snapshot> {
+    db.query_row(&format!("{SNAP} WHERE s.id=?"), [id], snapshot_row)
+        .optional()
+        .map_err(read_error)?
+        .with_context(|| format!("未找到快照 #{id}"))
+}
+
+pub fn run_snapshots(db: &Connection, run: i64) -> Result<Vec<Snapshot>> {
+    let mut stmt = db.prepare(&format!("{SNAP} WHERE s.run=? ORDER BY s.id"))?;
+    stmt.query_map([run], snapshot_row)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(read_error)
+}
+
+/// None selects *only* unconfirmed records, even after a device reappears.
+/// Never use the current occupant of a slot to identify a former occupant.
+pub fn history(
+    db: &Connection,
+    disk: Option<i64>,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Snapshot>> {
+    page(offset, limit)?;
+    let mut stmt = db.prepare(&format!(
+        "{SNAP} WHERE s.disk IS ? ORDER BY s.id DESC LIMIT ? OFFSET ?"
+    ))?;
+    stmt.query_map(params![disk, limit as i64, offset as i64], snapshot_row)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(read_error)
+}
+
+pub fn raw(db: &Connection, id: i64) -> Result<Raw> {
+    db.query_row(
+        "SELECT raw,stderr,exit FROM snapshots WHERE id=?",
+        [id],
+        |r| {
+            Ok(Raw {
+                stdout: r.get(0)?,
+                stderr: r.get(1)?,
+                exit: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(read_error)?
+    .with_context(|| format!("未找到快照 #{id}"))
+}
+
+pub fn scan(db: &Connection, run: i64) -> Result<Scan> {
+    db.query_row("SELECT id,at,trigger,problem,log_gap,scan,scan_stderr,scan_exit,scan_timeout FROM runs WHERE id=?",
+        [run],|r|Ok(Scan{run:run_row(r)?,stdout:r.get(5)?,stderr:r.get(6)?,exit:r.get(7)?,timeout:r.get(8)?}))
+        .optional().map_err(read_error)?.with_context(||format!("未找到运行 #{run}"))
+}
+
+fn runs(db: &Connection, filter: &str, offset: usize, limit: usize) -> Result<Vec<Run>> {
+    page(offset, limit)?;
+    let mut stmt = db.prepare(&format!(
+        "{RUN} WHERE {filter} ORDER BY id DESC LIMIT ? OFFSET ?"
+    ))?;
+    stmt.query_map(params![limit as i64, offset as i64], run_row)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(read_error)
+}
+
+pub fn gaps(db: &Connection, offset: usize, limit: usize) -> Result<Vec<Run>> {
+    runs(db, "log_gap<>''", offset, limit)
+}
+
+pub fn scans(db: &Connection, offset: usize, limit: usize) -> Result<Vec<Run>> {
+    runs(db, "problem<>''", offset, limit)
+}
+
+pub fn events(
+    db: &Connection,
+    disk: Option<i64>,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Event>> {
+    page(offset, limit)?;
+    let mut stmt=db.prepare("SELECT e.id,e.at,e.run,r.at,e.source,e.event_key,e.kind,e.summary,e.hint,
+        e.serial,e.disk,e.original_disk,e.corrected_run,e.correction FROM events e JOIN runs r ON r.id=e.run
+        WHERE ?1 IS NULL OR e.disk=?1 OR e.original_disk=?1
+        ORDER BY e.at DESC,e.id DESC LIMIT ?2 OFFSET ?3")?;
+    stmt.query_map(params![disk, limit as i64, offset as i64], |r| {
+        Ok(Event {
+            id: r.get(0)?,
+            at: r.get(1)?,
+            run: r.get(2)?,
+            found_at: r.get(3)?,
+            source: r.get(4)?,
+            key: r.get(5)?,
+            kind: r.get(6)?,
+            summary: r.get(7)?,
+            hint: r.get(8)?,
+            serial: r.get(9)?,
+            disk: r.get(10)?,
+            original_disk: r.get(11)?,
+            corrected_run: r.get(12)?,
+            correction: r.get(13)?,
+        })
+    })?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(read_error)
+}
+
+pub fn overview(db: &Connection) -> Result<Overview> {
+    // Keep this snapshot consistent across the join, release it before rendering.
+    let tx = db.unchecked_transaction().map_err(read_error)?;
+    let last = tx
+        .query_row(&format!("{RUN} ORDER BY id DESC LIMIT 1"), [], run_row)
+        .optional()
+        .map_err(read_error)?;
+    let pending = tx.query_row(
+        "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut view = Overview {
+        last,
+        pending,
+        ..Default::default()
+    };
+    {
+        let mut slots=tx.prepare("SELECT present,retry_at,last_snapshot FROM slots WHERE last_snapshot IS NOT NULL ORDER BY path,kind")?;
+        let mut rows = slots.query([])?;
+        while let Some(r) = rows.next()? {
+            view.slots.push(Slot {
+                present: r.get(0)?,
+                retry_at: r.get(1)?,
+                snapshot: snapshot(&tx, r.get(2)?)?,
+            });
+        }
+    }
+    for disk in db::disks(&tx)? {
+        let present = view
+            .slots
+            .iter()
+            .any(|s| s.present && s.snapshot.disk == Some(disk.id));
+        let Some(latest) = history(&tx, Some(disk.id), 0, 1)?.pop() else {
+            continue;
+        };
+        let valid = if latest.valid {
+            Some(latest.clone())
+        } else {
+            tx.query_row(
+                &format!("{SNAP} WHERE s.disk=? AND s.valid ORDER BY s.id DESC LIMIT 1"),
+                [disk.id],
+                snapshot_row,
+            )
+            .optional()?
+        };
+        let alert = tx
+            .query_row(
+                "SELECT body FROM notifications WHERE disk=? ORDER BY id DESC LIMIT 1",
+                [disk.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        view.disks.push(DiskView {
+            disk,
+            present,
+            latest,
+            valid,
+            alert,
+        });
+    }
+    tx.commit()?;
+    Ok(view)
+}
+
+/// Convert one newest-first history page to insertion order. Missing, failed
+/// and incompatible samples remain visible as breaks; do not infer a zero.
+pub fn trend(history: &[Snapshot], key: &str) -> Vec<Point> {
+    let mut points = Vec::with_capacity(history.len());
+    let mut prior: Option<&Snapshot> = None;
+    for s in history.iter().rev() {
+        let metric = s.reading.metrics.get(key);
+        let old = prior.and_then(|p| p.reading.metrics.get(key));
+        let valid = s.valid && s.reading.valid();
+        let value = metric.filter(|_| valid).map(|m| m.value);
+        let break_reason = if s.disk.is_none() {
+            Some("身份待确认")
+        } else if !valid {
+            Some("采集无效")
+        } else if metric.is_none() {
+            Some("字段缺失")
+        } else if let Some(p) = prior {
+            if s.disk != p.disk {
+                Some("不同硬盘")
+            } else if !p.valid || !p.reading.valid() || old.is_none() {
+                Some("前次缺少有效值")
+            } else if s.at <= p.at || s.id <= p.id {
+                Some("时间未前进")
+            } else if let Some((a, b)) = old.zip(metric) {
+                if a.unit != b.unit {
+                    Some("单位变化")
+                } else if crate::analysis::counter(key) && b.value < a.value {
+                    Some("计数器重置")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        points.push(Point {
+            id: s.id,
+            at: s.at,
+            state: s.reading.state,
+            value,
+            unit: metric.map_or_else(String::new, |m| m.unit.clone()),
+            break_reason,
+        });
+        prior = Some(s);
+    }
+    points
+}

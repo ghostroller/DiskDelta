@@ -1,6 +1,6 @@
 use crate::model::{Device, Identity, Reading, local};
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::path::Path;
 
 pub const VERSION: i64 = 6;
@@ -125,86 +125,59 @@ pub fn present(db: &Connection) -> Result<Vec<Device>> {
 }
 
 pub fn status(db: &Connection) -> Result<()> {
-    let last = db
-        .query_row(
-            "SELECT at,trigger,problem || ' ' || log_gap FROM runs ORDER BY id DESC LIMIT 1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    if let Some((at, trigger, problem)) = last {
-        println!("最近运行 {}  {trigger}  {problem}", local(at))
+    let view = crate::query::overview(db)?;
+    if let Some(r) = view.last {
+        println!(
+            "最近运行 {}  {}  {} {}",
+            local(r.at),
+            r.trigger,
+            r.problem,
+            r.log_gap
+        );
     } else {
         println!("暂无检查");
     }
-    let pending: i64 = db.query_row(
-        "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    if pending > 0 {
-        println!("待投递通知 {pending} 条");
+    if view.pending > 0 {
+        println!("待投递通知 {} 条", view.pending);
     }
-    for d in disks(db)? {
-        let present: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM slots WHERE present AND last_disk=?)",
-            [d.id],
-            |r| r.get(0),
-        )?;
-        let last: i64 =
-            db.query_row("SELECT max(id) FROM snapshots WHERE disk=?", [d.id], |r| {
-                r.get(0)
-            })?;
-        let valid: Option<(i64, i64)> = db
-            .query_row(
-                "SELECT id,at FROM snapshots WHERE disk=? AND valid ORDER BY id DESC LIMIT 1",
-                [d.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let evidence = valid.map_or_else(
+    for item in view.disks {
+        let d = item.disk;
+        let evidence = item.valid.map_or_else(
             || "暂无有效快照".into(),
-            |(id, t)| format!("最近有效 #{id} {}", local(t)),
+            |s| format!("最近有效 #{} {}", s.id, local(s.at)),
         );
-        let next = if present {
+        let next = if item.present {
             local(d.due)
         } else {
             "未发现或路径已变".into()
         };
         println!(
-            "盘 {}  {}  快照 #{last}  {evidence}  {}  稳定 {}  下次 {}",
+            "盘 {}  {}  快照 #{}  {evidence}  {}  稳定 {}  下次 {}",
             d.id,
             d.identity.label(),
+            item.latest.id,
             if d.watch { "观察" } else { "常规" },
             d.stable,
             next
         );
     }
-    let mut stmt=db.prepare("SELECT s.path,s.kind,s.retry_at,n.disk,n.id,n.at,n.reading,n.reason FROM slots s JOIN snapshots n ON s.last_snapshot=n.id ORDER BY s.path")?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let reading: Reading = serde_json::from_str(&r.get::<_, String>(6)?)?;
-        let disk = r
-            .get::<_, Option<i64>>(3)?
+    for slot in view.slots {
+        let s = slot.snapshot;
+        let disk = s
+            .disk
             .map(|id| id.to_string())
             .unwrap_or_else(|| "待确认".into());
         println!(
             "{} [{}]  盘 {}  #{}  {}  {}  {}  {} {}",
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
+            s.path,
+            s.kind,
             disk,
-            r.get::<_, i64>(4)?,
-            local(r.get(5)?),
-            reading.state.label(),
-            reading.detail,
-            r.get::<_, String>(7)?,
-            r.get::<_, Option<i64>>(2)?
+            s.id,
+            local(s.at),
+            s.reading.state.label(),
+            s.reading.detail,
+            s.reason,
+            slot.retry_at
                 .map(|v| format!("重试 {}", local(v)))
                 .unwrap_or_default()
         );

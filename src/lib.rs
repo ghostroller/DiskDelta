@@ -11,5 +11,6 @@ pub mod history;
 pub mod model;
 pub mod notify;
 pub mod process;
+pub mod query;
 pub mod schedule;
 pub mod smart;
