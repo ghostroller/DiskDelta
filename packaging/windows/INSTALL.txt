@@ -2,12 +2,14 @@
 
 首次使用
 
-1. 从 https://www.smartmontools.org/ 安装支持 JSON 的 smartmontools。
-   默认查找 C:\Program Files\smartmontools\bin\smartctl.exe。
-2. 从开始菜单打开 DiskDelta，或双击解压目录中的 diskdelta-gui.exe。
-   请将它与同版本的 diskdelta.exe 放在同一目录。
-3. 在“计划与诊断”检查依赖，在“硬盘总览”点击“立即检查”。
-   读取硬盘可能需要管理员权限。安装程序不会开始采集或注册任务。
+1. 从开始菜单打开 DiskDelta，或完整解压 ZIP 后双击 diskdelta-gui.exe。
+   安装包和 ZIP 均自带 smartctl 7.5，无需另外安装 smartmontools。
+   请保留 diskdelta.exe、diskdelta-gui.exe、smartctl.exe 和 smartmontools 子目录。
+2. 窗口会显示本机磁盘及可读的 SMART 数据。更换设备后点“重新检测”。
+   本机检测不保存历史。点击“立即检查”可保存检查记录。
+3. SMART 权限不足时，可在确认来源可信后以管理员身份运行。
+   检测不到设备时，请在“计划与诊断”检查依赖或使用 diskdelta.exe devices。
+   安装程序不会注册系统计划。
 
 自动检查（可选）
 

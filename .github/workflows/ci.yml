@@ -24,7 +24,27 @@ permissions:
   contents: read
 
 jobs:
+  smartctl:
+    name: Build smartctl for Windows x64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends g++-mingw-w64-x86-64 make curl
+          sh scripts/build-smartctl.sh windows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smartctl-windows
+          path: target/smartctl/windows/
+          if-no-files-found: error
+          retention-days: 1
+
   verify:
+    needs: smartctl
     name: Rust stable / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -78,11 +98,30 @@ jobs:
         run: |
           sh scripts/package-linux.sh
           apt-get -s install ./dist/DiskDelta-*-linux-x86_64.deb
-      - name: Build and inspect the universal macOS installer
+      - name: Build universal smartctl
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin
-          sh scripts/package-macos.sh --universal
+          sh scripts/build-smartctl.sh macos
+      - name: Inspect the universal macOS installer
+        if: runner.os == 'macOS' && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+        run: sh scripts/package-macos.sh --universal
+      - name: Package macOS release with configured signing identities
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        env:
+          MACOS_CERTIFICATES_P12_BASE64: ${{ secrets.MACOS_CERTIFICATES_P12_BASE64 }}
+          MACOS_CERTIFICATES_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+          MACOS_APPLICATION_IDENTITY: ${{ secrets.MACOS_APPLICATION_IDENTITY }}
+          MACOS_INSTALLER_IDENTITY: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: sh scripts/package-macos-ci.sh
+      - uses: actions/download-artifact@v8
+        if: runner.os == 'Windows'
+        with:
+          name: smartctl-windows
+          path: target/smartctl/windows
       - name: Build and inspect the Windows x64 installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -92,8 +131,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup' }
           }
           ./scripts/package-windows.ps1
+          # Test real resolution from an unrelated working directory.
+          $unpacked = Join-Path $env:RUNNER_TEMP 'DiskDelta portable'
+          Expand-Archive -Path 'dist/DiskDelta-*-windows-x86_64.zip' -DestinationPath $unpacked
+          $diagnostics = & (Join-Path $unpacked 'diskdelta.exe') --data-dir $unpacked doctor
+          $tool = Join-Path $unpacked 'smartctl.exe'
+          if ($LASTEXITCODE -ne 0 -or !($diagnostics -like "*$tool*smartctl 7.5*")) {
+            throw 'The unpacked CLI could not run its own smartctl 7.5'
+          }
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
           name: packages-${{ runner.os }}
           path: dist/DiskDelta-*

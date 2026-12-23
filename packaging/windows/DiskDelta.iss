@@ -21,6 +21,8 @@ SolidCompression=yes
 [Files]
 Source: "..\..\target\release\diskdelta.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\diskdelta-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\smartctl\windows\smartctl.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\smartctl\windows\smartmontools\*"; DestDir: "{app}\smartmontools"; Flags: ignoreversion recursesubdirs
 Source: "..\..\config.example.toml"; DestDir: "{app}"; Flags: ignoreversion
 Source: "INSTALL.txt"; DestDir: "{app}"; Flags: ignoreversion
 
