@@ -125,8 +125,8 @@ fn physical(
             .is_some_and(|v| v & 0x20 != 0);
     let smart = match (capable, bus) {
         (true, _) => None,
-        (false, "USB") => Some("macOS 未提供 USB 桥接的 SMART 通道".into()),
-        (false, _) => Some("macOS 未提供此设备的 SMART 通道".into()),
+        (false, "USB") => Some("当前 macOS 接口未读到 USB 硬盘的 SMART 数据".into()),
+        (false, _) => Some("当前 macOS 接口未读到此设备的 SMART 数据".into()),
     };
     Some((
         id,

@@ -9,8 +9,10 @@
 | 系统物理盘 | 清单与实测结果 |
 | --- | --- |
 | 内置 Apple SSD，251 GB | 与 smartctl 的 IOService 路径归为一行，读到 SMART 和温度 |
-| Realtek RTL9210CN NVME，2 TB，USB | 可见，读到驱动读写量与错误计数，macOS 未提供 SMART 通道 |
-| NVME USB 3.2，500 GB，USB | 可见，读到驱动读写量与错误计数，macOS 未提供 SMART 通道 |
+| Realtek RTL9210CN NVME，2 TB，USB | 可见，读到驱动读写量与错误计数，当前接口未读到 SMART |
+| NVME USB 3.2，500 GB，USB | 可见，读到驱动读写量与错误计数，当前接口未读到 SMART |
+
+从 I/O Registry 沿整盘节点核对两块设备均使用 Apple UAS 驱动。2 TB 的 USB ID `0bda:9210` 对应 Realtek RTL9210，500 GB 的 `152d:0583` 对应 JMicron JMS583。使用随包 smartctl 7.5，分别指定 `-d sntrealtek` 和 `-d sntjmicron` 做只读识别，都在建立 SCSI 设备对象时失败。该版本 Darwin 后端未实现 `get_scsi_device`，从这些结果无法判断硬盘盒自身是否支持透传。[CrystalDiskInfo](https://github.com/hiyohiyo/CrystalDiskInfo/blob/master/AtaSmart.cpp) 在 Windows 经 SCSI 透传使用对应的桥接指令。
 
 未卸载磁盘或接管 USB。没有将驱动累计值折算成健康指标。macOS 方案参考 [QDisk 的 IOKit 实现](https://github.com/SoraStr/QDisk)和[针对 RTL9210 的独占采集说明](https://github.com/RazeBerry/rtl9210-health-monitor)。Windows 的容量边界见 [Win32_DiskDrive](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-diskdrive)。
 

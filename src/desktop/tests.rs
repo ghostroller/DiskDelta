@@ -557,7 +557,7 @@ fn preview_survives_missing_history_and_is_disabled_for_replay() {
             name: "Test USB Device".into(),
             capacity: 2_000_398_934_016,
             bus: "USB".into(),
-            smart: Some("macOS 未提供 USB 桥接的 SMART 通道".into()),
+            smart: Some("当前 macOS 接口未读到 USB 硬盘的 SMART 数据".into()),
             io: Some(DriverIo {
                 read: 1000,
                 written: 0,
@@ -577,7 +577,7 @@ fn preview_survives_missing_history_and_is_disabled_for_replay() {
         for needle in [
             "Test USB Device",
             "2.00 TB",
-            "未提供 USB",
+            "未读到 USB",
             "读错误 2 次",
             "重新检测",
             "立即检查",
