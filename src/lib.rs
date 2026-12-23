@@ -9,6 +9,7 @@ pub mod db;
 pub mod engine;
 pub mod events;
 pub mod history;
+pub mod inventory;
 pub mod model;
 pub mod notify;
 pub mod process;

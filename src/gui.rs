@@ -27,6 +27,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DiskDelta",
         desktop::options(),
-        Box::new(move |cc| Ok(Box::new(Desktop::new(&cc.egui_ctx, source)))),
+        Box::new(move |cc| {
+            let mut app = Desktop::new(&cc.egui_ctx, source.clone());
+            app.live.start(&cc.egui_ctx, &source);
+            Ok(Box::new(app))
+        }),
     )
 }

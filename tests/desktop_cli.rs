@@ -52,6 +52,14 @@ fn rejects_version_offline_and_unknown_operations_before_any_changes() -> Result
         .arg("--help")
         .output()?;
     assert!(!String::from_utf8(help.stdout)?.contains("desktop"));
+    let offline = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--data-dir")
+        .arg(&dir)
+        .args(["--offline", "devices"])
+        .output()?;
+    assert!(!offline.status.success());
+    assert!(String::from_utf8(offline.stderr)?.contains("离线模式"));
+    assert!(!dir.exists());
     Ok(())
 }
 

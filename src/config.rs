@@ -31,20 +31,55 @@ impl Default for Config {
     }
 }
 
+fn bundled_tool(exe: &Path) -> Option<PathBuf> {
+    let tool = exe.parent()?.join(if cfg!(windows) {
+        "smartctl.exe"
+    } else {
+        "smartctl"
+    });
+    (tool.is_absolute() && tool.is_file()).then_some(tool)
+}
+
 fn find_smartctl() -> PathBuf {
+    if cfg!(any(windows, target_os = "macos"))
+        && let Ok(exe) = env::current_exe()
+        && let Some(tool) = bundled_tool(&exe)
+    {
+        return tool;
+    }
+    // Don't launch an executable from the working directory on Windows.
+    #[cfg(windows)]
+    let paths = [
+        r"C:\Program Files\smartmontools\bin\smartctl.exe",
+        r"C:\Program Files (x86)\smartmontools\bin\smartctl.exe",
+    ];
+    #[cfg(not(windows))]
     let paths = [
         "/opt/homebrew/bin/smartctl",
         "/usr/local/sbin/smartctl",
         "/usr/local/bin/smartctl",
         "/usr/sbin/smartctl",
         "/usr/bin/smartctl",
-        r"C:\Program Files\smartmontools\bin\smartctl.exe",
     ];
     paths
         .iter()
         .map(PathBuf::from)
         .find(|p| p.is_file())
-        .unwrap_or_else(|| "smartctl".into())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                paths[0].into()
+            } else {
+                "smartctl".into()
+            }
+        })
+}
+
+pub(crate) fn tool_hint() -> &'static str {
+    if cfg!(any(windows, target_os = "macos")) {
+        "请完整解压或重装 DiskDelta，确认随附的 smartctl 与程序在同一目录，或检查 config.toml 的 smartctl 路径"
+    } else {
+        "请安装 smartmontools 或检查 config.toml 的 smartctl 路径"
+    }
 }
 
 pub fn default_dir() -> PathBuf {
@@ -147,7 +182,8 @@ fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Resu
             false,
         );
     }
-    let version = crate::process::checked(Command::new(&cfg.smartctl).arg("-V"))?;
+    let version =
+        crate::process::checked(Command::new(&cfg.smartctl).arg("-V")).with_context(tool_hint)?;
     emit(
         format!(
             "{}  {}",
@@ -162,10 +198,32 @@ fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Resu
     }
     emit(
         format!(
-            "扫描发现 {} 个设备路径，读取权限和桥接支持需通过 check 验证",
+            "smartctl 扫描发现 {} 个设备路径，可用 devices 查看系统识别的磁盘和 SMART 读取结果",
             scan.devices.len()
         ),
         false,
+    );
+    Ok(())
+}
+
+#[test]
+fn bundled_tool_uses_executable_directory_and_explicit_config_wins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let exe = dir.path().join("DiskDelta GUI");
+    let tool = dir
+        .path()
+        .join(format!("smartctl{}", env::consts::EXE_SUFFIX));
+    assert_eq!(bundled_tool(&exe), None);
+    fs::write(&tool, "")?;
+    assert_eq!(bundled_tool(&exe), Some(tool));
+    assert!(bundled_tool(Path::new("./diskdelta")).is_none());
+    fs::write(
+        dir.path().join("config.toml"),
+        "smartctl = 'custom smartctl'",
+    )?;
+    assert_eq!(
+        Config::read(dir.path())?.smartctl,
+        Path::new("custom smartctl")
     );
     Ok(())
 }

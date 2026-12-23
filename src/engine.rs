@@ -40,7 +40,7 @@ pub fn check_requested(
         Ok(scan) => {
             let captures = gather(db, cfg, trigger, replay, now, request.into(), scan)?;
             let note = if scan.devices.is_empty() {
-                "未发现设备"
+                "smartctl 未发现可查询的设备，请用 devices 核对系统磁盘清单"
             } else {
                 scan.warning.as_deref().unwrap_or_default()
             };

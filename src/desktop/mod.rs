@@ -3,6 +3,7 @@ mod chart;
 mod data;
 mod evidence;
 mod fonts;
+mod live;
 mod overview;
 mod style;
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub(crate) struct Desktop {
     metrics: bool,
     raw_offset: usize,
     tasks: actions::Actions,
+    pub(crate) live: live::Panel,
 }
 const MENU: [(Tab, &str, Icon); 4] = [
     (Tab::Overview, "硬盘总览", Icon::Drive),
@@ -61,6 +63,7 @@ impl Desktop {
             metrics: false,
             raw_offset: 0,
             tasks: Default::default(),
+            live: Default::default(),
         };
         app.reload(ctx);
         app
@@ -192,7 +195,7 @@ impl Desktop {
             ui.label(heading(title, 25.));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.source.offline && tab == Tab::Overview {
-                    self.tasks.check(ui, &self.source);
+                    ui.add_enabled_ui(!self.live.busy(), |ui| self.tasks.check(ui, &self.source));
                 }
                 if action(ui, "刷新", false).clicked() {
                     if self.filter.pages.is_empty() {
@@ -242,6 +245,12 @@ impl Desktop {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if tab == Tab::Overview && !self.source.offline {
+                    self.live.draw(ui, &self.source, !self.tasks.busy());
+                    if page.as_ref().is_ok_and(|p| p.home.last.is_some()) {
+                        ui.label(heading("已保存的检查", 17.));
+                    }
+                }
                 if tab == Tab::Settings {
                     if let Some(config) = config {
                         self.tasks.settings(
@@ -299,7 +308,7 @@ fn welcome(ui: &mut Ui, source: &Source, message: Option<&str>) {
         if source.offline {
             ui.label("当前为只读回放。请切换到含有 replay.sqlite 的目录。");
         } else if missing {
-            ui.label("请先安装 smartmontools。首次检查将读取本机硬盘的 SMART 信息并建立比较基线。");
+            ui.label("本机检测不会保存记录。点击“立即检查”可为支持 SMART 的硬盘建立比较基线。");
         } else {
             ui.label("请核对目录、读取权限与数据库版本。历史库可用配套 CLI 升级。");
         }
@@ -313,6 +322,7 @@ impl eframe::App for Desktop {
 }
 impl Desktop {
     fn draw(&mut self, ctx: &Context) {
+        self.live.receive();
         if let Some(rx) = &self.reader {
             match rx.try_recv() {
                 Ok(result) => {

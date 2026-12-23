@@ -76,6 +76,8 @@ enum Action {
     Raw { snapshot: i64 },
     /// 检查采集、调度、日志和通知依赖
     Doctor,
+    /// 只读查看本机磁盘与可用的 SMART 信息，不写入历史
+    Devices,
 }
 
 fn data_file(dir: &Path, offline: bool) -> Result<PathBuf> {
@@ -241,9 +243,31 @@ fn main() -> Result<()> {
         ensure!(!cli.offline, "回放模式禁止更改调度");
         return schedule::manage(action, &std::path::absolute(&dir)?);
     }
-    if matches!(cli.action, Action::Doctor) {
+    if matches!(cli.action, Action::Doctor | Action::Devices) {
         ensure!(!cli.offline, "离线模式禁止调用系统采集工具");
-        return config::doctor(&config::Config::read(&dir)?, &dir);
+        let cfg = config::Config::read(&dir)?;
+        if matches!(cli.action, Action::Doctor) {
+            return config::doctor(&cfg, &dir);
+        }
+        let view = diskdelta::inventory::probe(&cfg, |_| {});
+        for notice in &view.notices {
+            eprintln!("{notice}");
+        }
+        ensure!(!view.drives.is_empty(), "未发现可显示的磁盘");
+        let mut stdout = io::stdout().lock();
+        for drive in &view.drives {
+            writeln!(stdout, "{}    {}", drive.physical.name, drive.description())?;
+            writeln!(stdout, "  {}", drive.status())?;
+            if let Some(io) = &drive.physical.io {
+                writeln!(stdout, "  {}", io.summary())?;
+            }
+            if let Some(reading) = &drive.reading {
+                for warning in &reading.warnings {
+                    writeln!(stdout, "  {warning}")?;
+                }
+            }
+        }
+        return Ok(());
     }
     let replay = matches!(
         cli.action,
@@ -328,7 +352,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Action::Doctor | Action::Desktop { .. } => unreachable!(),
+        Action::Doctor | Action::Devices | Action::Desktop { .. } => unreachable!(),
     }
     Ok(())
 }

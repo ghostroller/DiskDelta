@@ -541,3 +541,51 @@ fn history_worker_moves_only_the_current_comparison_between_pages() -> anyhow::R
     assert!(!marked(&mut app));
     Ok(())
 }
+
+#[test]
+fn preview_survives_missing_history_and_is_disabled_for_replay() {
+    use diskdelta::inventory::{Drive, DriverIo, Physical};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = Desktop::new(&ctx, source(&dir));
+    app.live.start(&ctx, &app.source);
+    assert!(!app.live.busy());
+    app.live.view.drives.push(Drive {
+        physical: Physical {
+            path: "/dev/disk4".into(),
+            name: "Test USB Device".into(),
+            capacity: 2_000_398_934_016,
+            bus: "USB".into(),
+            smart: Some("macOS 未提供 USB 桥接的 SMART 通道".into()),
+            io: Some(DriverIo {
+                read: 1000,
+                written: 0,
+                read_errors: 2,
+                write_errors: 0,
+            }),
+        },
+        reading: None,
+    });
+    wait(&mut app, &ctx);
+    assert!(!frame(&mut app, &ctx, 840., vec![]).contains("Test USB Device"));
+    app.source.offline = false;
+    app.reload(&ctx);
+    wait(&mut app, &ctx);
+    for width in [840., 1120.] {
+        let text = frame(&mut app, &ctx, width, vec![]);
+        for needle in [
+            "Test USB Device",
+            "2.00 TB",
+            "未提供 USB",
+            "读错误 2 次",
+            "重新检测",
+            "立即检查",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(!text.contains("自评通过"));
+    }
+    assert!(!app.live.busy());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}

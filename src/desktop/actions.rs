@@ -216,6 +216,12 @@ impl Actions {
                         if reply.outcome == Outcome::Failed && *task != Task::Check {
                             ui.label(muted(permission_hint()));
                         }
+                        if *task == Task::Check && reply.outcome == Outcome::Failed
+                            && reply.run.is_none() && reply.lines.iter().any(|s|
+                                s.contains("无法打开检查锁") || s.contains("无法创建") || s.contains("无法打开数据"))
+                        {
+                            ui.label(muted("本机检测无需写入。要保存检查记录，请使用有写权限的账户，或在左下角切换到可写的本机目录。系统计划仍使用原目录。"));
+                        }
                     });
             });
         if dismiss {

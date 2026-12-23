@@ -98,10 +98,13 @@ pub fn scan(cfg: &Config, replay: Option<&Replay>) -> Result<Scan> {
             warning: None,
         });
     }
-    parse_scan(process::capture(
-        Command::new(&cfg.smartctl).args(["--scan", "-j"]),
-        cfg.timeout_seconds,
-    )?)
+    parse_scan(
+        process::capture(
+            Command::new(&cfg.smartctl).args(["--scan", "-j"]),
+            cfg.timeout_seconds,
+        )
+        .with_context(crate::config::tool_hint)?,
+    )
 }
 
 fn parse_scan(output: Output) -> Result<Scan> {
