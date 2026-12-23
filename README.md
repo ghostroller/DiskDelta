@@ -1,6 +1,6 @@
 # DiskDelta
 
-DiskDelta v0.2.3 追踪本机硬盘的 SMART 变化和系统存储异常。桌面版按需打开，命令行版可独立运行。系统计划唤起 CLI，串行读取到期盘、增量读取日志、保存快照并按需通知，完成后退出。手动检查所有可枚举的盘。正常检查无输出。
+DiskDelta v0.2.4 追踪本机硬盘的 SMART 变化和系统存储异常。桌面版按需打开，命令行版可独立运行。系统计划唤起 CLI，串行读取到期盘、增量读取日志、保存快照并按需通知，完成后退出。手动检查所有 smartctl 可枚举的盘。正常检查无输出。
 
 - [下载最新版](https://github.com/ghostroller/DiskDelta/releases/latest) · [桌面版](#桌面版) · [安装与检查](#安装与检查) · [运行与排查](#运行与排查) · [判断规则](#判断规则) · [离线回放](#离线回放)
 - [需求与验收清单](DiskDelta-Requirements.md) · [开发计划与交付记录](docs/PLAN.md) · [测试结果和实机待验项](docs/VALIDATION.md)
@@ -24,20 +24,22 @@ cargo test --locked --features gui
 
 桌面版启动时优先读取系统界面字体。macOS 使用 Core Text，Windows 使用系统消息字体和 DirectWrite。Linux 优先读取 GNOME 或 KDE 的字体偏好，再通过 Fontconfig 匹配字体。缺少字形时使用本机备用字体。修改系统字体后请重启窗口。原始输出保留等宽排版。
 
-启动和“刷新”仅查询本地记录。无历史时，先检查数据目录和 smartmontools，再点“立即检查”。查看示例可直接使用[离线回放](#离线回放)，无需设备访问权限。命令行参数 `--data-dir` 指定数据目录，窗口左下角可切换同一来源的目录。切换目录不会改写已注册计划。
+打开桌面版就能看到本机磁盘。Windows 和 macOS 先列出系统识别的物理盘，再显示可用的 SMART 数据。Linux 使用 smartctl 枚举。插拔硬盘后点“重新检测”。启动和重新检测都只读一次，不保存历史、不发通知，不会在后台定时扫描。需要建立基线时点“立即检查”，“刷新”只重读已有记录。查看示例可直接使用[离线回放](#离线回放)，无需设备访问权限。命令行参数 `--data-dir` 指定数据目录，窗口左下角可切换同一来源的目录。切换目录不会改写已注册计划。
 
 - **硬盘总览**按盘显示采集结果、有效时间和下次检查时间。选择硬盘后可切换当前指标和最近 120 次采集的趋势。悬停可查看样本，也可按 Tab 聚焦趋势图，再用左右方向键逐条核对同秒样本和失败原因。观察期会分别列出当前 SMART 和 I/O 依据、稳定进度及解除条件。展开最近提醒可查看历史建议。最近一次检查中消失的路径会显示一次，此前的移除记录可从“身份待确认”追溯。
 - **快照对比**默认选择最近两次有效快照，可跨页选起点和终点。选择“身份待确认”可单独追溯记录。原始输出按需打开。翻页和开关原始输出时，仅复用本次浏览中同一组端点和视图的成功对比结果。刷新或切换目录后重新计算。
 - **系统事件**可切换单盘与全机，区分发生和发现时间，查看更正依据、日志缺口与扫描异常。历史和事件每页 25 条，翻页期间保留本次浏览范围。点“刷新”回到首页，纳入新快照和新读到的迟到事件。
 - **计划与诊断**可查看生效配置，查询、安装或卸载计划，检查依赖和补发通知。查询会核对计划中的 CLI 和数据目录，分别提示未安装、目标匹配、不匹配或无法核实。变更后会复核结果。采集和通知投递分别报告。数据库读取失败时会提示原因，待发数量标为未知。修改配置仍用 `config.toml`，改后点“刷新”。可用 Tab 和 Enter 操作，Esc 取消确认。
 
-实机操作由窗口异步调用同目录的同版本 CLI。读历史只需对目录和数据库有读取权限。写入、设备和日志访问另需相应权限。GUI 不提权、不保存凭据。计划变更前会显示 CLI 和数据目录，权限不足时按下文使用管理员命令。关闭窗口后已启动的检查可独立结束，计划保持原状。
+只读预览使用程序随附的采集器或系统默认位置，避免在浏览其他目录时自动运行其中配置的程序。保存检查、诊断和计划管理由窗口异步调用同目录的同版本 CLI，使用所选目录的配置。读历史只需对目录和数据库有读取权限。写入、设备和日志访问另需相应权限。GUI 不提权、不保存凭据。计划变更前会显示 CLI 和数据目录，权限不足时按下文使用管理员命令。关闭窗口后已启动的检查可独立结束，计划保持原状。
 
 卸载前，GUI 会核对已注册的程序和数据目录，确认执行时再检查一次。目标不匹配、注册不完整或无法核实时会阻止卸载。此时请先检查系统调度器和原安装位置，确认目标后可使用管理员 CLI 管理本机 DiskDelta 任务。注册或移除多个任务时，若中途失败，程序会按逆序尝试恢复。若提示恢复未完成，请核对系统任务和 `schedule status`，再决定是否重新安装。
 
 ## 安装与检查
 
-从 [GitHub Releases](https://github.com/ghostroller/DiskDelta/releases/latest) 下载一份对应平台的安装包或便携包，以及 `SHA256SUMS.txt`。二者都含同版本 CLI 和 GUI，解压后请保留两个程序的相对位置。GitHub 列出的 Source code 是源码。
+**版本说明**　以下新安装体验适用于 v0.2.4 构建。v0.2.3 的 Windows 和 macOS 包仍需要另装 smartmontools。测试中的版本可从 [GitHub Actions](https://github.com/ghostroller/DiskDelta/actions/workflows/ci.yml) 的成功构建中下载对应平台的 `packages-*`，需登录 GitHub。
+
+从 [GitHub Releases](https://github.com/ghostroller/DiskDelta/releases/latest) 下载一份对应平台的安装包或便携包，以及 `SHA256SUMS.txt`。安装包和便携包都含同版本 CLI 和 GUI，请完整解压并保留目录结构。GitHub 列出的 Source code 是源码。
 
 | 平台 | 安装包 | 便携包 | 核对 SHA-256 |
 | --- | --- | --- | --- |
@@ -45,9 +47,9 @@ cargo test --locked --features gui
 | [Linux x86_64](#linux) | `linux-x86_64.deb` | `linux-x86_64.tar.gz` | `sha256sum 文件名` |
 | [Windows x64](#windows) | `windows-x86_64-setup.exe` | `windows-x86_64.zip` | `Get-FileHash 文件名 -Algorithm SHA256` |
 
-表内为文件名后缀。安装前请将命令输出与校验清单中该文件的值逐位比对。macOS 应用采用临时签名，安装包未签名或公证，Windows 安装器也未做发行者签名。请确认下载来源可信并遵循设备安全策略。
+表内为文件名后缀。安装前请将命令输出与校验清单中该文件的值逐位比对。未配置 Developer ID 时，macOS 应用采用临时签名，安装包未签名或公证，打开时仍可能提示“Apple 无法验证”。Windows 安装器也未做发行者签名。请确认下载来源可信并遵循设备安全策略。
 
-安装不会自动采集、注册 DiskDelta 计划或覆盖配置。首次使用应先安装支持 JSON 的 [smartmontools](https://www.smartmontools.org/)，建议使用 7.5。打开“计划与诊断”检查依赖，再手动执行一次检查。硬盘和日志访问可能需要管理员权限。仅需查看示例时可直接使用[离线回放](#离线回放)。程序只调用只读查询，不启用 SMART、不启动自检、不修改盘上数据。
+安装不会自动采集、注册 DiskDelta 计划或覆盖配置。Windows 和 macOS 的安装包与便携包均内置 smartctl 7.5、[对应源码和许可](packaging/smartmontools/README.md)。首次打开即可查看磁盘。若配置了 `smartctl` 路径，手动检查和系统计划仍以该配置为准。硬盘和日志访问可能需要管理员权限。仅需查看示例时可直接使用[离线回放](#离线回放)。程序只调用只读查询，不启用 SMART、不启动自检、不修改盘上数据。
 
 **源码构建**可使用 Rust stable（1.89 或以上）和目标平台的 C 编译工具链。SQLite 随程序编译。
 
@@ -58,7 +60,7 @@ cargo test --locked
 
 默认构建只生成 CLI，无需桌面库。打包与 CI 操作见[发行流程](docs/RELEASING.md)。先手动验证，再按需安装计划。下方各平台命令中，`schedule install` 仅在希望自动检查时执行。系统计划以 root 或 SYSTEM 运行。请使用管理员控制的可执行文件、smartctl、配置和数据目录，避免让普通用户可写的副本被系统计划执行。
 
-**从 v0.2.2 升级**时同时替换 CLI 和 GUI，数据库仍为版本 8，无需迁移。新快照使用规则 v6，旧快照和已排队的通知保留原文。
+**从 v0.2.2 或 v0.2.3 升级**时同时替换 CLI 和 GUI，数据库仍为版本 8，无需迁移。新快照使用规则 v6，旧快照和已排队的通知保留原文。
 
 **从 v0.1 至 v0.2.1 各版本升级**时先暂停写入并备份数据库和配置。替换原安装位置的 CLI，同时更新 GUI。确认数据目录无误后，用有写权限的账户执行 `diskdelta --data-dir <目录> status`，由新 CLI 将旧库迁移至版本 8。升级离线库时加上 `--offline`。GUI 浏览不会升级数据库。请勿混用旧版 CLI。用 `schedule status` 复核任务，若程序或数据目录移动，使用新路径重新安装计划。
 
@@ -66,11 +68,12 @@ cargo test --locked
 
 ### macOS
 
-双击 `.pkg` 按提示安装，或将 ZIP 中的 `DiskDelta.app` 放入“应用程序”。两种包同时支持 Apple Silicon 和 Intel。打开应用前安装 smartmontools（例如 `brew install smartmontools`）。仅从源码编译时需要 Xcode 命令行工具。默认数据目录为 `/Library/Application Support/DiskDelta`。程序会查找 Apple Silicon 和 Intel 的常见安装位置。系统任务可在无人登录时采集。
+双击 `.pkg` 按提示安装，或将 ZIP 中的 `DiskDelta.app` 放入“应用程序”。两种包同时支持 Apple Silicon 和 Intel。不需要额外安装 Homebrew 或 smartmontools。若设备策略要求 Apple 公证，请使用已公证版本或自行从可信源码构建，不要关闭系统安全检查。仅从源码编译时需要 Xcode 命令行工具。默认数据目录为 `/Library/Application Support/DiskDelta`。程序优先使用应用包内的 smartctl，源码开发时也能查找 Homebrew 常见安装位置。系统任务可在无人登录时采集。
 
 ```sh
 cli=/Applications/DiskDelta.app/Contents/MacOS/diskdelta
-sudo "$cli" doctor
+"$cli" devices
+"$cli" doctor
 sudo "$cli" check
 sudo "$cli" status
 # 有需要时启用自动检查
@@ -88,7 +91,7 @@ launchd 在 `/Library/LaunchDaemons` 管理 `local.diskdelta.boot` 和 `local.di
 在 Debian / Ubuntu 的下载目录中运行下方第一行，由 apt 解析依赖。安装后从应用菜单打开 DiskDelta。其他 glibc 兼容发行版可解压 tar.gz，参阅[包内说明](packaging/linux/INSTALL.txt)安装 smartmontools、字体和图形运行库并执行 `./diskdelta-gui`。系统计划和日志依赖 systemd 与 journald。桌面通知还使用 loginctl、runuser 及活动用户的 D-Bus。默认数据目录为 `/var/lib/diskdelta`。
 
 ```sh
-sudo apt install ./DiskDelta-0.2.3-linux-x86_64.deb
+sudo apt install ./DiskDelta-0.2.4-linux-x86_64.deb
 sudo /usr/bin/diskdelta doctor
 sudo /usr/bin/diskdelta check
 sudo /usr/bin/diskdelta status
@@ -104,11 +107,12 @@ sudo /usr/bin/diskdelta schedule status
 
 ### Windows
 
-运行 `setup.exe`，按提示以管理员权限安装到 Program Files，从开始菜单启动 DiskDelta。便携版解压后运行 `diskdelta-gui.exe`。仅从源码编译时需要 Rust MSVC 和 Visual Studio C++ Build Tools。另行安装 smartmontools，默认查找 `C:\Program Files\smartmontools\bin\smartctl.exe`。调度和日志使用系统 Windows PowerShell、ScheduledTasks 模块及 System 日志。默认数据目录为 `%ProgramData%\DiskDelta`。以下命令在管理员 PowerShell 中执行。
+运行 `setup.exe`，按提示以管理员权限安装到 Program Files，从开始菜单启动 DiskDelta。便携版解压后运行 `diskdelta-gui.exe`。仅从源码编译时需要 Rust MSVC 和 Visual Studio C++ Build Tools。请把 `smartctl.exe`、`diskdelta.exe` 和 `diskdelta-gui.exe` 保留在同一目录。普通账户可先查看设备清单。若显示“权限不足”，请确认程序来源后尝试以管理员身份运行。调度和日志使用系统 Windows PowerShell、ScheduledTasks 模块及 System 日志。默认数据目录为 `%ProgramData%\DiskDelta`。以下命令在管理员 PowerShell 中执行。
 
 ```powershell
 $dest = Join-Path $env:ProgramFiles 'DiskDelta'
 $exe = Join-Path $dest 'diskdelta.exe'
+& $exe devices
 & $exe doctor
 & $exe check
 & $exe status
@@ -130,6 +134,7 @@ CLI 将限时运行的外部命令放入 Windows 作业对象，超时后一起�
 
 | 目的 | 命令 |
 | --- | --- |
+| 只读检测本机磁盘，不创建数据库或写入历史 | `diskdelta devices` |
 | 查看工具位置、依赖和可枚举路径数 | `diskdelta doctor` |
 | 忽略到期时间并手动检查 | `diskdelta check` |
 | 查询最近运行、盘 ID、采集状态、最近有效快照、下次到期与待投递数量 | `diskdelta status` |
@@ -149,6 +154,9 @@ CLI 将限时运行的外部命令放入 Windows 作业对象，超时后一起�
 注意区分盘 ID、快照 ID 与运行编号。同一次任务中的快照和新发现事件可通过运行编号对照，事件还保留实际发生时间。数据库使用 UTC Unix 秒，终端和通知显示本地时间及偏移。差异按指定顺序计算，禁止跨盘比较。缺失字段或失败快照的值显示未知。反向比较或时间未前进时只显示可比差值，不判断增长或重置。跨越计数器重置、无效样本、字段缺失、单位改变或时间倒退时，首尾差值仅供核对，无法据此确定区间增量。仅异常视图也显示首尾相同的累计错误计数在区间内出现的重置等中断。仅变化视图按首尾筛选。两个筛选参数互斥。
 
 ### 采集与权限
+
+- Windows 通过系统 CIM 获取物理盘清单，macOS 读取 I/O Registry 的整盘记录。macOS USB 硬盘盒可能仅提供型号、容量和驱动统计。读写字节数与错误次数属于当前驱动实例，重新连接或重启后可能重置。它们不能证明磁盘健康，不计入 SMART 快照或历史趋势。应用不卸载卷、不接管 USB、不安装内核驱动。
+- 清单和 SMART 的设备路径仅在本次检测中对应。只有 smartctl 可枚举的路径才参与保存检查和自动计划。无法读到 SMART 时，先确认系统能否提供透传通道，再检查账户权限。
 
 - 数据目录中 `diskdelta.sqlite` 保存历史及原始输出，`diskdelta.lock` 用于进程级互斥，手动检查成功时还会更新锁文件的修改时间，文件在进程退出后可以保留。数据库迁移保留旧快照的规则版本、判断依据及待投递通知。重复安装更新本项目计划，卸载仅移除任务，保留配置、数据库和历史。
 - 扫描失败时保存可得的标准输出、标准错误、退出状态和超时信息。单个输出流最多保留前 8 MiB，超限标记截断，不把截断数据当作完整结果。

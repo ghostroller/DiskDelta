@@ -1,4 +1,22 @@
-# DiskDelta v0.2.3 验证记录
+# DiskDelta 验证记录
+
+## v0.2.4 首次使用
+
+2026-12-23 在 Apple Silicon 的 macOS 15.7.2 上完成本机回归。独立 CLI 203 项、含 GUI 231 项，Rosetta 下含 GUI 231 项通过。两套本机构建和 Windows x64 GNU 交叉目标的含 GUI 构建均通过严格 Clippy。单测包含两块 USB、相同型号、容量冲突、缺失统计、读卡器、虚拟设备、重复路径、Windows CHS 容量取整、无数据库首屏、离线隔离和 macOS 符号链接定位。
+
+本机解包并核对 ZIP 与 PKG，三个程序均为 arm64 和 x86_64 双架构。安装本地构建后，在 PATH 不包含 Homebrew 的条件下通过原有 CLI 符号链接执行 `doctor` 和 `devices`。两个架构均使用应用包内的 smartctl 7.5。空目录未创建，已有数据库的 SHA-256 保持不变。
+
+| 系统物理盘 | 清单与实测结果 |
+| --- | --- |
+| 内置 Apple SSD，251 GB | 与 smartctl 的 IOService 路径归为一行，读到 SMART 和温度 |
+| Realtek RTL9210CN NVME，2 TB，USB | 可见，读到驱动读写量与错误计数，macOS 未提供 SMART 通道 |
+| NVME USB 3.2，500 GB，USB | 可见，读到驱动读写量与错误计数，macOS 未提供 SMART 通道 |
+
+未卸载磁盘或接管 USB。没有将驱动累计值折算成健康指标。macOS 方案参考 [QDisk 的 IOKit 实现](https://github.com/SoraStr/QDisk)和[针对 RTL9210 的独占采集说明](https://github.com/RazeBerry/rtl9210-health-monitor)。Windows 的容量边界见 [Win32_DiskDrive](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-diskdrive)。
+
+还需在 Windows 真机核对无 smartmontools 的新系统、普通账户和管理员的 USB / SATA / NVMe 读取、受限 PowerShell、热插拔与升级卸载。Apple 的真实 Developer ID 签名、公证及浏览器下载后的 Gatekeeper 验证待配置凭据。原生 Intel Mac、其他桥接器和 Linux 桌面硬件仍需实机复核。下列旧版本测试的隔离范围仅针对当时的验证。
+
+## v0.2.3 验证记录
 
 2026-12-23。对照[开发计划](PLAN.md)和[需求与验收清单](../DiskDelta-Requirements.md)，按 P0、P1、P2 复验 S01–S14，并重跑已有回归。基线为 `8980019`，原问题和测量方法见 [v0.2.2 复核记录](REVIEW-v0.2.2.md)，上一版的完整数据见 [v0.2.2 验证记录](VALIDATION-v0.2.2.md)。
 
