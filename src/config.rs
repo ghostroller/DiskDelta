@@ -32,6 +32,15 @@ impl Default for Config {
 }
 
 fn bundled_tool(exe: &Path) -> Option<PathBuf> {
+    // macOS may report the invoking symlink (e.g. ~/.local/bin/diskdelta).
+    // Resolve the target before looking for code beside the executable.
+    let resolved;
+    let exe = if exe.is_symlink() {
+        resolved = exe.canonicalize().ok()?;
+        &resolved
+    } else {
+        exe
+    };
     let tool = exe.parent()?.join(if cfg!(windows) {
         "smartctl.exe"
     } else {
@@ -203,6 +212,24 @@ fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Resu
         ),
         false,
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_cli_uses_the_bundle_not_the_link_directory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bundle = dir.path().join("DiskDelta.app/Contents/MacOS");
+    fs::create_dir_all(&bundle)?;
+    let cli = bundle.join("diskdelta");
+    fs::write(&cli, "")?;
+    fs::write(dir.path().join("smartctl"), "")?;
+    let link = dir.path().join("diskdelta");
+    std::os::unix::fs::symlink(cli, &link)?;
+    assert!(bundled_tool(&link).is_none());
+    let tool = bundle.join("smartctl");
+    fs::write(&tool, "")?;
+    assert_eq!(bundled_tool(&link), Some(tool.canonicalize()?));
     Ok(())
 }
 
