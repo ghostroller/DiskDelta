@@ -54,8 +54,8 @@ jobs:
         include:
           - os: ubuntu-22.04
             toolchain: stable
-          # Use the Intel pool and merge both architectures into the same app.
-          - os: macos-15-intel
+          # Test on Apple Silicon and include the Intel build in the same app.
+          - os: macos-26
             toolchain: stable
           - os: windows-2025
             toolchain: stable-x86_64-pc-windows-msvc
@@ -101,7 +101,7 @@ jobs:
       - name: Build universal smartctl
         if: runner.os == 'macOS'
         run: |
-          rustup target add aarch64-apple-darwin
+          rustup target add x86_64-apple-darwin
           sh scripts/build-smartctl.sh macos
       - name: Inspect the universal macOS installer
         if: runner.os == 'macOS' && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
