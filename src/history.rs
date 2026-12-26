@@ -112,7 +112,19 @@ pub struct Difference {
     pub new: String,
     pub delta: String,
     pub reason: String,
-    abnormal: bool,
+    pub(crate) old_abnormal: bool,
+    pub(crate) new_abnormal: bool,
+    pub(crate) interrupted: bool,
+}
+
+impl Difference {
+    // The abnormal-only filter includes both endpoints and interruptions
+    // of error counters. A gap is not evidence of new errors.
+    fn abnormal(&self) -> bool {
+        self.old_abnormal
+            || self.new_abnormal
+            || (self.interrupted && crate::analysis::cumulative(&self.key))
+    }
 }
 
 impl std::fmt::Display for Difference {
@@ -194,7 +206,11 @@ fn differences(
             new: value(b),
             delta,
             reason,
-            abnormal: abnormal || old_abnormal,
+            old_abnormal,
+            new_abnormal: abnormal,
+            interrupted: chronological
+                && crate::analysis::counter(key)
+                && comparable.is_some_and(|(x, y)| y.value < x.value),
         });
     }
     rows
@@ -248,7 +264,7 @@ fn check_continuity(
                     return true;
                 }
             };
-            row.abnormal |= crate::analysis::cumulative(&row.key);
+            row.interrupted = true;
             row.reason = if gap
                 && a.reading.metrics[&row.key].value < b.reading.metrics[&row.key].value
                 && let Some(note) = crate::analysis::interrupted_growth(&row.key, reason)
@@ -295,7 +311,7 @@ pub fn compare(
         );
         check_continuity(tx, &a, &b, &mut rows)?;
         if abnormal_only {
-            rows.retain(|row| row.abnormal);
+            rows.retain(Difference::abnormal);
         }
         Ok(Comparison {
             show_warnings: !changed_only || a.reading.warnings != b.reading.warnings,
@@ -378,6 +394,33 @@ mod tests {
     }
 
     #[test]
+    fn comparison_keeps_recovery_counter_growth_and_resets_distinct() {
+        let compare = |key: &str, old, new| {
+            let sample = |value| {
+                Metrics::from([(
+                    key.to_owned(),
+                    Metric {
+                        value,
+                        unit: "count".into(),
+                    },
+                )])
+            };
+            differences(&sample(old), &sample(new), false, true)
+                .pop()
+                .unwrap()
+        };
+        let recovered = compare("health_passed", 0, 1);
+        assert!(recovered.old_abnormal && !recovered.new_abnormal && recovered.abnormal());
+        let growth = compare("media_errors", 1, 4);
+        assert!(growth.new_abnormal && !growth.interrupted && growth.abnormal());
+        let reset = compare("media_errors", 8, 4);
+        assert!(reset.interrupted && reset.abnormal());
+        let background = compare("power_on_hours", 8, 4);
+        assert!(background.interrupted && !background.abnormal());
+        assert!(!compare("power_on_hours", 1, 4).abnormal());
+    }
+
+    #[test]
     fn fields_are_joined_without_filling_gaps_or_mixing_units() {
         let metric = |value, unit: &str| Metric {
             value,
@@ -408,7 +451,7 @@ mod tests {
         assert!(changed[3].to_string().contains("25\t未知\t未知"));
         let abnormal: Vec<_> = differences(&old, &new, false, true)
             .into_iter()
-            .filter(|r| r.abnormal)
+            .filter(Difference::abnormal)
             .collect();
         assert!(
             abnormal

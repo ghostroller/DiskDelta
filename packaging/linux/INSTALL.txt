@@ -8,8 +8,8 @@ DiskDelta Linux 安装说明
 配置样例位于 /usr/share/doc/diskdelta/config.example.toml。
 
 使用 tar.gz 时请保留两个程序在同一目录。解压后可直接执行 ./diskdelta-gui。
-其他发行版需提供兼容的 glibc、smartmontools、Fontconfig、中文字体、
-OpenGL/EGL 及 X11 或 Wayland 运行库。桌面通知需 notify-send 及活动会话。
+其他发行版需提供兼容的 glibc 和 smartmontools。桌面版需要 GTK 4.14 或更高版本、
+中文字体以及 X11 或 Wayland 会话。桌面通知需 notify-send 及活动会话。
 若要长期使用，可在解压后的目录下执行以下命令安装到管理员控制的目录。
 
     sudo install -d -m 755 /usr/local/bin

@@ -29,6 +29,38 @@ pub fn report(action: Action, dir: &Path) -> Result<Vec<String>> {
     execute(action, dir, false)
 }
 
+/// A status query alone cannot establish a successful change. All three
+/// registrations must match after installation or be absent after removal.
+#[cfg(windows)]
+pub fn windows_desktop_status(
+    dir: &Path,
+    change: Option<crate::control::windows::ScheduleChange>,
+) -> Result<(Vec<String>, bool)> {
+    use crate::control::windows::ScheduleChange;
+    let expected = change.map(|change| match change {
+        ScheduleChange::Install => Target::Matching,
+        ScheduleChange::UninstallVerified => Target::Absent,
+    });
+    let exe = env::current_exe()?;
+    let dir = std::path::absolute(dir)?;
+    let (lines, uniform) = Scheduler {
+        exe: path_text(&exe)?,
+        dir: path_text(&dir)?,
+        verify: false,
+        run: &|cmd| process::run(cmd, 30),
+    }
+    .windows_report(Action::Status)
+    .context("无法核实系统计划，请检查调度器及管理员权限")?;
+    if change.is_none() && uniform == Some(Target::Absent) && !is_windows_admin().unwrap_or(false) {
+        // Get-ScheduledTask may omit SYSTEM jobs for a limited caller.
+        return Ok((vec!["当前权限下未发现任务，无法确认是否已安装。请在管理员 PowerShell 中运行配套 CLI 的 schedule status 核实。".into()], false));
+    }
+    Ok((
+        lines,
+        uniform.is_some() && expected.is_none_or(|e| uniform == Some(e)),
+    ))
+}
+
 /// Repeat the same registration checks when the user confirms removal.
 pub fn desktop_uninstall(dir: &Path, preview: bool) -> Result<Vec<String>> {
     execute(
@@ -42,6 +74,46 @@ pub fn desktop_uninstall(dir: &Path, preview: bool) -> Result<Vec<String>> {
     )
 }
 
+/// Check the effective token. Membership in Administrators can be disabled
+/// on a UAC-filtered token even when the account belongs to that group.
+#[cfg(windows)]
+pub fn is_windows_admin() -> Result<bool> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE,
+        WinBuiltinAdministratorsSid,
+    };
+
+    // A SID contains DWORD sub-authorities and needs DWORD alignment.
+    let mut buffer = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
+    let sid = buffer.as_mut_ptr().cast();
+    let mut bytes = SECURITY_MAX_SID_SIZE;
+    let mut member = 0;
+    // SAFETY: the aligned buffer holds at least `bytes` bytes, stays alive
+    // for both calls and is read only after successful initialization.
+    unsafe {
+        if CreateWellKnownSid(WinBuiltinAdministratorsSid, null_mut(), sid, &mut bytes) == 0 {
+            return Err(std::io::Error::last_os_error()).context("无法获取 Windows 管理员组标识");
+        }
+        // A null token handle selects the caller's effective token.
+        if CheckTokenMembership(null_mut(), sid, &mut member) == 0 {
+            return Err(std::io::Error::last_os_error()).context("无法核实 Windows 管理员权限");
+        }
+    }
+    Ok(member != 0)
+}
+
+#[cfg(any(windows, test))]
+fn check_windows_permission(action: Action, is_admin: impl FnOnce() -> Result<bool>) -> Result<()> {
+    if !matches!(action, Action::Status) {
+        ensure!(
+            is_admin()?,
+            "更改 Windows 系统计划需要管理员权限，未改动计划。请在管理员 PowerShell 中运行配套的 diskdelta.exe schedule 命令"
+        );
+    }
+    Ok(())
+}
+
 fn execute(action: Action, dir: &Path, verify: bool) -> Result<Vec<String>> {
     let exe = env::current_exe()?;
     if matches!(action, Action::Install) {
@@ -50,6 +122,8 @@ fn execute(action: Action, dir: &Path, verify: bool) -> Result<Vec<String>> {
             "安装计划需要使用配套的 diskdelta 命令行程序"
         );
     }
+    #[cfg(windows)]
+    check_windows_permission(action, is_windows_admin)?;
     let dir = std::path::absolute(dir)?;
     let scheduler = Scheduler {
         exe: path_text(&exe)?,
@@ -65,6 +139,8 @@ fn execute(action: Action, dir: &Path, verify: bool) -> Result<Vec<String>> {
     }
     .context(if matches!(action, Action::Status) {
         "无法核实系统计划，请检查调度器及管理员权限"
+    } else if cfg!(windows) {
+        "Windows 系统计划变更失败"
     } else {
         "操作系统计划失败，请检查调度器及管理员权限"
     })?;
@@ -618,6 +694,10 @@ impl Scheduler<'_> {
     }
 
     fn windows(&self, action: Action) -> Result<Vec<String>> {
+        self.windows_report(action).map(|(lines, _)| lines)
+    }
+
+    fn windows_report(&self, action: Action) -> Result<(Vec<String>, Option<Target>)> {
         const INSPECT: &str = r#"
 if ($task) {
     $target = if (@($task.Actions).Count -ne 1 -or !$task.Actions[0].Execute) { 'unknown' }
@@ -698,6 +778,22 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
                         },
                     ),
             )
+            .map_err(|err| {
+                // Keep the job name and recovery result added by change_all
+                // without echoing PowerShell's multi-line invocation trace.
+                let message = err.to_string();
+                if matches!(body, INSTALL | RESTORE | REMOVE)
+                    && (message.contains("Register-ScheduledTask") || message.contains("Unregister-ScheduledTask"))
+                    && (message.contains("0x80070005") || message.contains("0X80070005"))
+                {
+                    let operation = if body == REMOVE { "Unregister-ScheduledTask" } else { "Register-ScheduledTask" };
+                    anyhow::anyhow!(
+                        "{operation} 拒绝访问（0x80070005）。请检查 Windows 组策略和任务计划程序中的任务权限"
+                    )
+                } else {
+                    err
+                }
+            })
         };
         let inspect = |name: &str, args: &str, post: bool| -> Result<_> {
             let out = call(name, args, INSPECT, "", false, post).with_context(|| {
@@ -720,6 +816,8 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
         };
         let mut lines = Vec::new();
         let mut jobs = Vec::new();
+        let mut all_matching = true;
+        let mut all_absent = true;
         for (name, tail) in [
             ("DiskDelta-Boot", "check --trigger boot"),
             ("DiskDelta-Timer", "check --trigger timer"),
@@ -727,6 +825,8 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
         ] {
             let args = format!(r#"--data-dir "{dir}" {tail}"#);
             let (target, state, xml) = inspect(name, &args, false)?;
+            all_matching &= target == Target::Matching;
+            all_absent &= target == Target::Absent;
             let exists = target != Target::Absent;
             ensure!(!self.verify || target == Target::Matching, MISMATCH);
             lines.push(format!("{name} {state}    {}", target.label()));
@@ -763,7 +863,14 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
                     .context(*name)
             },
         )?;
-        Ok(lines)
+        let uniform = if all_matching {
+            Some(Target::Matching)
+        } else if all_absent {
+            Some(Target::Absent)
+        } else {
+            None
+        };
+        Ok((lines, uniform))
     }
 }
 
@@ -774,6 +881,96 @@ mod tests {
         cell::{Cell, RefCell},
         collections::HashMap,
     };
+
+    #[test]
+    fn windows_status_requires_every_task_to_reach_the_requested_state() -> Result<()> {
+        for (baseline, timer, installed, removed) in [
+            ("Ready\tmatch", "Ready\tmatch", true, false),
+            ("Ready\tmatch", "Not installed", false, false),
+            ("Not installed", "Not installed", false, true),
+            ("Not installed", "Ready\tmatch", false, false),
+            ("Not installed", "Ready\tmismatch", false, false),
+            ("Not installed", "Ready\tunknown", false, false),
+        ] {
+            let scheduler = Scheduler {
+                exe: r"C:\DiskDelta\diskdelta.exe",
+                dir: r"C:\Data",
+                verify: false,
+                run: &|cmd| {
+                    let is_timer = cmd
+                        .get_envs()
+                        .any(|(k, v)| k == "DD_NAME" && v == Some("DiskDelta-Timer".as_ref()));
+                    Ok(process::Output {
+                        stdout: if is_timer { timer } else { baseline }.into(),
+                        ..Default::default()
+                    })
+                },
+            };
+            let (lines, uniform) = scheduler.windows_report(Action::Status)?;
+            assert_eq!(lines.len(), 3);
+            assert_eq!(uniform == Some(Target::Matching), installed);
+            assert_eq!(uniform == Some(Target::Absent), removed);
+            assert_eq!(uniform.is_some(), installed || removed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_permission_check_fails_closed_but_does_not_gate_status() -> Result<()> {
+        check_windows_permission(Action::Status, || panic!("unexpected privilege check"))?;
+        for action in [Action::Install, Action::Uninstall] {
+            check_windows_permission(action, || Ok(true))?;
+            let denied = check_windows_permission(action, || Ok(false)).unwrap_err();
+            assert!(denied.to_string().contains("未改动计划"));
+            let unknown = check_windows_permission(action, || bail!("token error")).unwrap_err();
+            assert_eq!(unknown.to_string(), "token error");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_registration_denial_keeps_job_and_rollback_diagnostics() {
+        for rollback_fails in [false, true] {
+            let undo = Cell::new(false);
+            let scheduler = Scheduler {
+                exe: r"C:\DiskDelta\diskdelta.exe",
+                dir: r"C:\Data",
+                verify: false,
+                run: &|cmd| {
+                    let mut out = process::Output::default();
+                    let script = cmd.get_args().nth(3).unwrap().to_str().unwrap();
+                    if script.contains("$task.State") {
+                        out.stdout = "Not installed".into();
+                    } else if script.contains("Register-ScheduledTask") {
+                        out.exit = 1;
+                        out.stderr = concat!(
+                            "Register-ScheduledTask : 拒绝访问。\r\n+ invocation trace\r\n",
+                            "FullyQualifiedErrorId : HRESULT 0x80070005,Register-ScheduledTask"
+                        )
+                        .into();
+                    } else {
+                        assert!(script.contains("Unregister-ScheduledTask"));
+                        undo.set(true);
+                        if rollback_fails {
+                            bail!("restore failed");
+                        }
+                    }
+                    Ok(out)
+                },
+            };
+            let message = scheduler.windows(Action::Install).unwrap_err().to_string();
+            assert!(undo.get());
+            for text in ["DiskDelta-Boot", "0x80070005", "组策略", "任务权限"] {
+                assert!(message.contains(text), "{message}");
+            }
+            assert!(!message.contains("invocation trace"));
+            if rollback_fails {
+                assert!(message.contains("恢复未完成") && message.contains("restore failed"));
+            } else {
+                assert!(message.contains("已恢复原计划配置"));
+            }
+        }
+    }
 
     #[test]
     fn authorization_failure_is_never_reported_as_a_success() -> Result<()> {

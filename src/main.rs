@@ -28,6 +28,9 @@ enum Action {
     Desktop {
         version: Option<String>,
         op: Option<String>,
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        schedule_reply: Option<u128>,
     },
     /// 立即执行一次检查，正常时静默
     Check {
@@ -158,7 +161,7 @@ fn lock(file: &Path, boot: bool) -> Result<Option<(fs::File, bool)>> {
     Ok(Some((lock, manual_committed)))
 }
 
-fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> {
+fn desktop_dir<'a>(cli: &'a Cli, version: Option<&str>) -> Result<&'a Path> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     ensure!(
         version == Some(VERSION),
@@ -166,11 +169,18 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
         version.unwrap_or("未知")
     );
     ensure!(!cli.offline, "离线回放禁止执行实机操作");
-    let dir = cli
-        .data_dir
+    cli.data_dir
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty())
-        .context("桌面请求必须明确指定 --data-dir")?;
+        .context("桌面请求必须明确指定 --data-dir")
+}
+
+fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> {
+    let dir = desktop_dir(cli, version)?;
+    #[cfg(windows)]
+    if let Some(change) = control::windows::ScheduleChange::from_command(op) {
+        return windows_schedule_change(dir, change);
+    }
     let lines = match op {
         Some("check" | "flush") => {
             let file = data_file(dir, false)?;
@@ -196,13 +206,58 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
             );
         }
         Some("doctor") => config::diagnostics(&config::Config::read(dir)?, dir)?,
+        #[cfg(windows)]
+        Some("status") => return windows_schedule_status(dir, None),
+        #[cfg(not(windows))]
         Some("status") => schedule::report(schedule::Action::Status, dir)?,
+        #[cfg(not(windows))]
         Some("install") => schedule::report(schedule::Action::Install, dir)?,
         Some("preview-uninstall") => schedule::desktop_uninstall(dir, true)?,
+        #[cfg(not(windows))]
         Some("uninstall-verified") => schedule::desktop_uninstall(dir, false)?,
         _ => anyhow::bail!("缺少操作名称或操作不受支持"),
     };
     Ok(Reply::new(Outcome::Done, lines))
+}
+
+/// Both elevated and already-administrative desktop calls follow the same
+/// verification and status path. No unverified CLI removal is accepted here.
+#[cfg(windows)]
+fn windows_schedule_change(dir: &Path, change: control::windows::ScheduleChange) -> Result<Reply> {
+    use control::windows::ScheduleChange;
+    ensure!(dir.is_absolute(), "更改计划需要绝对数据目录");
+    ensure!(
+        schedule::is_windows_admin()?,
+        "未获得管理员权限，未更改计划"
+    );
+    let result = match change {
+        ScheduleChange::Install => schedule::report(schedule::Action::Install, dir),
+        // A limited user might not see SYSTEM tasks. Check the complete set
+        // with the authorized token, then recheck each target before removal.
+        ScheduleChange::UninstallVerified => schedule::desktop_uninstall(dir, true)
+            .and_then(|_| schedule::desktop_uninstall(dir, false)),
+    };
+    let status = windows_schedule_status(dir, Some(change));
+    Ok(
+        Reply::from_result(result.map(|lines| Reply::new(Outcome::Done, lines)))
+            .with_status(status),
+    )
+}
+
+#[cfg(windows)]
+fn windows_schedule_status(
+    dir: &Path,
+    change: Option<control::windows::ScheduleChange>,
+) -> Result<Reply> {
+    let (lines, complete) = schedule::windows_desktop_status(dir, change)?;
+    Ok(Reply::new(
+        if complete {
+            Outcome::Done
+        } else {
+            Outcome::Partial
+        },
+        lines,
+    ))
 }
 
 // The check lock spans both queries. Read only this run's committed messages,
@@ -226,9 +281,23 @@ fn diagnostics(db: &rusqlite::Connection, previous: (i64, i64)) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Action::Desktop { version, op } = &cli.action {
-        let reply = desktop(&cli, version.as_deref(), op.as_deref())
-            .unwrap_or_else(|error| Reply::new(Outcome::Failed, vec![format!("{error:#}")]));
+    if let Action::Desktop {
+        version,
+        op,
+        #[cfg(windows)]
+        schedule_reply,
+    } = &cli.action
+    {
+        #[cfg(windows)]
+        if let Some(id) = schedule_reply {
+            return control::windows::reply_to_change(*id, || {
+                let change = control::windows::ScheduleChange::from_command(op.as_deref())
+                    .context("授权请求仅支持安装计划或核验后卸载计划")?;
+                let dir = desktop_dir(&cli, version.as_deref())?;
+                windows_schedule_change(dir, change)
+            });
+        }
+        let reply = Reply::from_result(desktop(&cli, version.as_deref(), op.as_deref()));
         // A window can close while its one-shot request runs. The result has
         // already been committed and there is then no desktop left to notify.
         if let Err(error) = writeln!(io::stdout().lock(), "{}", serde_json::to_string(&reply)?)

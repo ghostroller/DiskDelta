@@ -38,8 +38,8 @@ if command -v desktop-file-validate >/dev/null; then
     desktop-file-validate "$deb/usr/share/applications/diskdelta.desktop"
 fi
 
-# dpkg-shlibdeps sees linked libraries. winit and glutin also open display
-# libraries at runtime, so those and the external tools are declared separately.
+# GTK, Pango and Fontconfig are linked directly. GTK brings the display
+# backends, while smartctl and notify-send are separate executables.
 printf 'Source: diskdelta\n\nPackage: diskdelta\nArchitecture: any\n' >"$work/debian/control"
 linked=$(cd "$work" && dpkg-shlibdeps -O pkg/usr/bin/diskdelta pkg/usr/bin/diskdelta-gui)
 depends=${linked#shlibs:Depends=}
@@ -54,9 +54,7 @@ Architecture: $arch
 Maintainer: DiskDelta contributors <${GITHUB_REPOSITORY_OWNER:-diskdelta}@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: $depends, smartmontools (>= 7.0), fontconfig, libegl1, libgl1,
- libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0,
- libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0
+Depends: $depends, smartmontools (>= 7.0)
 Recommends: libnotify-bin, fonts-noto-cjk
 Description: Track local disk health changes and storage events
  DiskDelta provides a command line tool and an on-demand desktop viewer.

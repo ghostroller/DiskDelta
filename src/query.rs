@@ -620,7 +620,7 @@ pub fn trend(history: &[Snapshot], key: &str) -> Vec<Point> {
     points
 }
 
-#[cfg(feature = "gui")]
+#[cfg(feature = "app")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
     Raw(i64),
@@ -630,7 +630,7 @@ pub enum Evidence {
 /// Write both streams directly into the final UTF-8 buffer. SQLite's
 /// incremental BLOB API also supports TEXT columns. No large intermediate
 /// strings, open handles or additional queries when turning a text page.
-#[cfg(feature = "gui")]
+#[cfg(feature = "app")]
 pub fn evidence_text(db: &Connection, source: Evidence) -> Result<String> {
     consistent(db, |db| {
         let (id, table, err, out, heading) = match source {

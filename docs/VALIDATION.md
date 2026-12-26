@@ -1,5 +1,25 @@
 # DiskDelta 验证记录
 
+## v0.2.4 计划变更和异常提示
+
+2026-12-26，Windows x64 上的 `cargo test --locked --features gui-tests --no-fail-fast` 通过 247 项，单独启用 `app` 的库测试通过 130 项。默认功能和 `gui-tests` 的全目标 Clippy 及格式检查通过。NSH 无头测试覆盖安装和卸载确认、取消操作、无效配置的红色提示及两种窗口宽度下的离线浏览。应用层测试覆盖采集失败后恢复、异常计数、趋势中断、历史异常、日志缺口及扫描失败。
+
+默认功能测试通过 201 项。Release 实窗测试成功加载 3 个快照，退出后回放库逐字节不变。另在 Windows 桌面检查了[异常趋势和最新读数](images/overview-nsh.jpeg)。
+
+Windows 授权通道只接受安装和核验目标后的卸载请求。测试使用模拟调度器及离线 CLI 验证参数、授权取消、回执、目标不匹配和变更后的核验。未在开发机实际授权或修改系统任务。实机验证时，在下方安装测试通过后，分别取消卸载确认、取消 UAC，核实三项计划均保留。再确认卸载并仅授权配套 CLI，核实任务均已移除，主窗口权限、配置与历史不变。
+
+## Windows 计划安装授权
+
+2026-12-23，Windows x64 上 `cargo test --locked --features gui-tests --no-fail-fast` 通过 240 项。模拟调度器覆盖非管理员拒绝、授权后仍返回 `0x80070005`、回滚成功与失败、复核发现缺少任务。NSH 无头测试检查授权说明和取消确认。单测覆盖 Windows 命令行参数、模拟用户取消 UAC 和缺失回执。跨进程测试用实际 CLI 拒绝离线安装、版本不匹配和非安装操作，并从会话内共享内存读回结果。
+
+未在本机请求真实 UAC 或更改系统计划。实机验收请在隔离 Windows 测试机上使用管理员控制的程序与数据目录。以普通权限启动 GUI，先取消安装确认，再取消 Windows 授权，两次均应保持计划不变。最后同意授权，核对 UAC 所示程序为配套 CLI，主窗口权限不变，三个任务均显示目标匹配。在管理员 PowerShell 中使用同一 CLI 和数据目录复核 `schedule status`。
+
+## NSH 桌面版
+
+2026-12-23 在 Windows x64 上使用 Rust 1.100.1 GNU 工具链验证。仅启用 `app` 的库测试通过 117 项。默认 CLI 和 `app` 的依赖树均不含 NSH。启用 `gui-tests` 的全量测试通过 232 项，其中 3 项使用 NSH 无头驱动，覆盖两种窗口宽度、回放导航、图表、原始输出、键盘操作和取消计划安装。
+
+Release 实窗测试加载三份临时回放，核对样本数、增长判断、窗口布局和中文文本测量，正常退出后逐字节核对回放库。另在 Windows 桌面查看[硬盘总览](images/overview-nsh.jpeg)、快照对比、系统事件和计划与诊断，试用指标菜单、原始输出弹窗和系统目录选择器。未操作实际硬盘和系统任务。本次未在 macOS 或 Linux 上运行新版窗口，以下历史结果对应迁移前的界面。
+
 ## v0.2.4 首次使用
 
 2026-12-23 在 Apple Silicon 的 macOS 15.7.2 上完成本机回归。独立 CLI 203 项、含 GUI 231 项，Rosetta 下含 GUI 231 项通过。两套本机构建和 Windows x64 GNU 交叉目标的含 GUI 构建均通过严格 Clippy。单测包含两块 USB、相同型号、容量冲突、缺失统计、读卡器、虚拟设备、重复路径、Windows CHS 容量取整、无数据库首屏、离线隔离和 macOS 符号链接定位。
@@ -65,7 +85,7 @@
 
 ## 长区间对比资源
 
-macOS Apple Silicon 上以 Release 优化编译临时入口，调用[桌面后台加载](../src/desktop/data.rs)。从第一份示例扩增同盘有效快照，间隔 1,800 秒，原始输出保持示例大小。选第 1 至第 N 条，预热首页后加载第二页 5 次取中位数。全量列强制重新计算，复用列沿用相同选择，原始输出列交替打开与关闭。每个规模单独运行，用 `wait4` 读取该进程包含全部测量的峰值 RSS。
+macOS Apple Silicon 上以 Release 优化编译临时入口，调用[桌面后台加载](../src/app/data.rs)。从第一份示例扩增同盘有效快照，间隔 1,800 秒，原始输出保持示例大小。选第 1 至第 N 条，预热首页后加载第二页 5 次取中位数。全量列强制重新计算，复用列沿用相同选择，原始输出列交替打开与关闭。每个规模单独运行，用 `wait4` 读取该进程包含全部测量的峰值 RSS。
 
 | 快照数 | 重新计算 | 复用翻页 | 开关原始输出 | 峰值 RSS | 加载后写锁最长耗时 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -91,7 +111,7 @@ macOS Apple Silicon 上以 Release 优化编译临时入口，调用[桌面后�
 | Windows | MSVC 原生构建、测试和运行，系统字体、混合 DPI、中文路径、键盘与辅助技术，SYSTEM 开机、登录补发、System 日志、WTS、任务 XML 备份恢复和超时进程清理。 |
 | macOS | 原生 Intel 设备、跨屏缩放、辅助技术、未登录 LaunchDaemon、睡眠补跑、长时间 Unified Log 追赶、通知权限及 launchctl 实际注册输出和失败恢复。 |
 | Linux | 实体 X11 与 Wayland、完整 GNOME/KDE 会话与 KDE 6 字体、硬件渲染和输入法、真实 systemd 定时和恢复、journald 轮转及权限、NVMe 多命名空间与桌面投递。 |
-| 共通 | 专用验证机上的 SATA HDD、SATA SSD、NVMe、USB 桥接、SCT 能力和温度限制、待机与不唤醒行为。实机升级后的原任务路径与权限、计划并发、低精度时间戳文件系统上的手动与开机重叠、关窗时检查完成、离线补发和卸载保留历史。远程 CI 未在本轮触发。 |
+| 共通 | 专用验证机上的 SATA HDD、SATA SSD、NVMe、USB 桥接、SCT 能力和温度限制、待机与不唤醒行为。实机升级后的原任务路径与权限、计划并发、低精度时间戳文件系统上的手动与开机重叠、关窗时检查完成、离线补发和卸载保留历史。 |
 
 ### 专用验证机操作顺序
 
@@ -107,18 +127,19 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
-cargo clippy --locked --all-targets --features gui -- -D warnings
-cargo test --locked --features gui
+cargo test --locked --features app --lib
+cargo clippy --locked --all-targets --features gui-tests -- -D warnings
+cargo test --locked --features gui-tests
 cargo build --locked --release --features gui --bins
-cargo test --locked --release --features gui --bin diskdelta-gui
+cargo test --locked --release --features gui-tests --bin diskdelta-gui
 cargo test --locked --release --test query -- --nocapture --test-threads=1
 cargo test --locked --target x86_64-apple-darwin
-cargo test --locked --features gui --target x86_64-apple-darwin
+cargo test --locked --features gui-tests --target x86_64-apple-darwin
 cargo test --locked --no-run --target x86_64-pc-windows-gnu
 cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 cargo build --locked --release --target x86_64-pc-windows-gnu
-cargo test --locked --features gui --no-run --target x86_64-pc-windows-gnu
-cargo clippy --locked --features gui --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+cargo test --locked --features gui-tests --no-run --target x86_64-pc-windows-gnu
+cargo clippy --locked --features gui-tests --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 cargo build --locked --features gui --release --bins --example desktop-smoke --target x86_64-apple-darwin --target x86_64-pc-windows-gnu
 sh scripts/package-macos.sh
 ```

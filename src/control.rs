@@ -8,6 +8,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+pub mod windows;
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
 pub enum Outcome {
     Done,
@@ -24,6 +27,30 @@ pub struct Reply {
 }
 
 impl Reply {
+    pub fn from_result(result: Result<Self>) -> Self {
+        result.unwrap_or_else(|e| Self::new(Outcome::Failed, vec![format!("{e:#}")]))
+    }
+
+    /// Recheck with the same privileges as the change. A successful status
+    /// query must never turn a failed registration into a success.
+    pub fn with_status(mut self, status: Result<Self>) -> Self {
+        match status {
+            Ok(status) => {
+                if status.outcome != Outcome::Done && self.outcome == Outcome::Done {
+                    self.outcome = Outcome::Partial;
+                }
+                self.lines.extend(status.lines);
+            }
+            Err(e) => {
+                if self.outcome == Outcome::Done {
+                    self.outcome = Outcome::Partial;
+                }
+                self.lines.push(format!("无法复核计划状态。{e:#}"));
+            }
+        }
+        self
+    }
+
     pub fn new(outcome: Outcome, lines: Vec<String>) -> Self {
         Self {
             outcome,

@@ -19,11 +19,13 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-export XDG_RUNTIME_DIR="$runtime" LIBGL_ALWAYS_SOFTWARE=1
+export XDG_RUNTIME_DIR="$runtime" GSK_RENDERER=cairo
+export XDG_DATA_HOME="$runtime/data" XDG_CACHE_HOME="$runtime/cache" XDG_CONFIG_HOME="$runtime/config"
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
 
 echo "Testing X11 under Xvfb"
-XDG_SESSION_TYPE=x11 timeout 45s xvfb-run -a -s '-screen 0 1440x1000x24 -nolisten tcp' "$binary"
+GDK_BACKEND=x11 XDG_SESSION_TYPE=x11 timeout 45s xvfb-run -a \
+    -s '-screen 0 1440x1000x24 -nolisten tcp' dbus-run-session -- "$binary"
 
 echo "Testing Wayland under Weston"
 export WAYLAND_DISPLAY=wayland-diskdelta XDG_SESSION_TYPE=wayland
@@ -32,7 +34,7 @@ weston --backend=headless-backend.so --no-config --socket="$WAYLAND_DISPLAY" \
 server=$!
 for i in $(seq 1 100); do
     if [ -S "$runtime/$WAYLAND_DISPLAY" ]; then
-        timeout 45s "$binary"
+        GDK_BACKEND=wayland timeout 45s dbus-run-session -- "$binary"
         exit 0
     fi
     kill -0 "$server" 2>/dev/null || break

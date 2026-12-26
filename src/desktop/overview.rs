@@ -1,357 +1,352 @@
-use super::{chart, data::*, style::*};
-use diskdelta::{
-    model::{State, local},
-    query::DiskView,
+use super::{Ui, picker::picker, plot::plot, style::*};
+use diskdelta::app::{
+    Command, Level, Overview, Tab, metric,
+    overview::{Details, DiskRow, DriveRow, Live, MetricRow},
+    trend::Trend,
 };
-use eframe::egui::*;
+use nsh_core::prelude::*;
 
-fn status(ui: &mut Ui, d: &DiskView) {
-    let latest = &d.latest;
-    let name = d.disk.identity.model.as_deref().unwrap_or(&latest.path);
-    let width = ui.available_width();
-    let narrow = width < 700.;
-    let time = |at: Option<i64>| {
-        let full = at.map(local).unwrap_or_else(|| "暂无".into());
-        let compact = if narrow {
-            full.get(5..16)
-        } else {
-            full.get(..16)
-        };
-        (compact.unwrap_or(&full).to_owned(), full)
-    };
-    let valid = time(d.valid.as_ref().map(|s| s.at));
-    let due = time(d.present.then_some(d.disk.due));
-    let state = if d.present {
-        latest.reading.state.label()
-    } else {
-        "未发现"
-    };
-    let path = format!(
-        "盘 {}    {}    {}",
-        d.disk.id,
-        latest.path,
-        d.disk.identity.serial.as_deref().unwrap_or("")
-    );
-    let columns = [
-        (
-            width * 0.32,
-            heading(name, 16.),
-            d.disk.identity.label(),
-            muted(&path),
-            path,
-        ),
-        (
-            width * 0.15,
-            RichText::new(state).color(if d.present && latest.reading.state == State::Read {
-                INK
-            } else {
-                WARN
-            }),
-            state.into(),
-            if d.disk.watch {
-                RichText::new("观察期").color(WARN)
-            } else {
-                RichText::new("常规").color(ACCENT)
-            },
-            d.disk.identity.label(),
-        ),
-        (
-            width * 0.2,
-            muted("最近有效"),
-            valid.1.clone(),
-            valid.0.into(),
-            valid.1,
-        ),
-        (
-            width * 0.2,
-            muted(if !latest.valid {
-                "下次重试"
-            } else {
-                "下次到期"
-            }),
-            due.1.clone(),
-            due.0.into(),
-            due.1,
-        ),
-    ];
-    for (width, first, hint, second, detail) in columns {
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 3.;
-            for (text, tooltip) in [(first, hint), (second, detail)] {
-                ui.allocate_ui_with_layout(
-                    vec2(width, 20.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.add(Label::new(text).selectable(false).truncate())
-                            .on_hover_text(tooltip);
-                    },
-                );
-            }
-        });
-    }
+pub(super) fn preview(ui: Ui, live: Live, enabled: bool) -> View {
+    card()
+        .child(
+            line()
+                .child(title(live.title))
+                .child(tag("只读预览", Level::Neutral))
+                .child(live.at.map(muted))
+                .child(spacer())
+                .child(ui.action("重新检测", Command::Preview, enabled)),
+        )
+        .children(live.notices.into_iter().map(warn))
+        .children(live.drives.into_iter().map(|drive| drive_row(ui, drive)))
 }
 
-fn observation(ui: &mut Ui, d: &DiskView, target: Option<u32>) {
-    let cause = match (d.watch_smart, d.watch_io) {
-        (true, true) => "SMART 异常（介质指标增长或健康警告）、同盘重复 I/O",
-        (true, false) => "SMART 异常（介质指标增长或健康警告）",
-        (false, true) => "同盘重复 I/O",
-        (false, false) => "旧记录的观察依据不完整，请核对快照和系统事件",
-    };
-    let target = target.map_or_else(|| "未知".into(), |n| n.to_string());
-    ui.colored_label(
-        WARN,
-        format!(
-            "当前观察依据    {cause}    已连续稳定 {} / {target} 次",
-            d.disk.stable
-        ),
-    );
-    ui.label(muted(recovery_conditions(
-        d.watch_smart,
-        d.watch_io,
-        &d.watch_fields,
-    )));
+fn drive_row(ui: Ui, d: DriveRow) -> View {
+    col()
+        .child(divider())
+        .child(
+            row()
+                .pt(px(4.))
+                .gap(px(14.))
+                .child(
+                    view()
+                        .size(px(42.))
+                        .rounded(px(10.))
+                        .bg(tint(d.level))
+                        .justify_center()
+                        .items_center()
+                        .child(symbol(Tab::Overview, tone(d.level))),
+                )
+                .child(
+                    col()
+                        .gap(px(4.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(body(d.name).font_weight(FontWeight::SEMIBOLD))
+                        .child(muted(d.description)),
+                )
+                .child(
+                    body(d.status)
+                        .text_size(px(13.))
+                        .text_color(if d.warnings.is_empty() {
+                            tone(d.level)
+                        } else {
+                            INK
+                        })
+                        .tabular_nums()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .when(d.expandable, |v| {
+                    v.child(ui.action(
+                        if d.expanded { "收起" } else { "详情" },
+                        Command::Expand(d.index),
+                        true,
+                    ))
+                }),
+        )
+        .children(d.warnings.into_iter().map(|s| danger(s).selectable(true)))
+        .child(d.io.map(muted))
+        .when(!d.detail.is_empty(), |v| {
+            v.child(body(d.detail).selectable(true))
+        })
+        .when(!d.metrics.is_empty(), |v| v.child(metrics(d.metrics)))
 }
 
-fn recovery_conditions(
-    smart: bool,
-    io: bool,
-    required: &std::collections::BTreeMap<String, String>,
-) -> String {
-    let mut conditions = String::from("解除条件    连续完整读取，无新增异常且警告已解除");
-    if io {
-        conditions.push_str("，I/O 日志覆盖完整");
-    }
-    if !required.is_empty() {
-        let fields = required.keys().map(|k| metric(k)).collect::<Vec<_>>();
-        conditions.push_str(&format!("。需复核{}，单位须一致", fields.join("、")));
-    } else if smart || !io {
-        conditions.push_str("。旧记录未注明复核字段，若比上次缺少指标或单位变化，本次不计稳定");
-    }
-    conditions
-}
-
-#[test]
-fn only_an_unknown_legacy_cause_shows_missing_review_fields() {
-    let mut fields = std::collections::BTreeMap::new();
-    let io = recovery_conditions(false, true, &fields);
-    assert!(io.contains("I/O 日志覆盖完整") && !io.contains("旧记录"));
-    assert!(recovery_conditions(true, true, &fields).contains("旧记录"));
-    assert!(recovery_conditions(false, false, &fields).contains("旧记录"));
-    fields.insert("media_errors".into(), "count".into());
-    let smart = recovery_conditions(true, false, &fields);
-    assert!(smart.contains("需复核介质错误") && !smart.contains("温度") && !smart.contains("I/O"));
-}
-
-pub fn draw(
-    ui: &mut Ui,
-    d: &Page,
-    f: &mut Filter,
-    key: &mut String,
-    metrics: &mut bool,
-    target: Option<u32>,
-) {
-    if let Some(r) = &d.home.last {
-        for text in [&r.problem, &r.log_gap] {
-            if !text.is_empty() {
-                ui.colored_label(WARN, text);
-            }
-        }
-    }
-    if d.home.disks.is_empty() && d.home.slots.is_empty() {
-        ui.label("暂无硬盘记录，请查看本次扫描结果和设备访问权限。");
-    }
-    if !d.home.disks.is_empty() {
-        Frame::new()
-            .fill(WHITE)
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .corner_radius(13)
-            .inner_margin(7)
-            .show(ui, |ui| {
-                // Only render the visible drives, even on a machine with many slots.
-                ScrollArea::vertical()
-                    .id_salt("drives")
-                    .max_height(215.)
-                    .show_rows(ui, 63., d.home.disks.len(), |ui, range| {
-                        for i in range {
-                            let disk = &d.home.disks[i];
-                            let selected = d.selected == Some(disk.disk.id);
-                            let (r, response) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 63.),
-                                Sense::click(),
-                            );
-                            let label = disk.disk.identity.label();
-                            response.widget_info(|| {
-                                WidgetInfo::selected(
-                                    WidgetType::SelectableLabel,
-                                    true,
-                                    selected,
-                                    &label,
-                                )
-                            });
-                            if response.hovered() || selected || response.has_focus() {
-                                ui.painter().rect_filled(
-                                    r,
-                                    8.,
-                                    if selected { WASH } else { CANVAS },
-                                );
-                            }
-                            if response.has_focus() {
-                                ui.painter().rect_stroke(
-                                    r,
-                                    8.,
-                                    Stroke::new(1.0_f32, ACCENT),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            let area = r.shrink2(vec2(14., 10.));
-                            ui.scope_builder(
-                                UiBuilder::new()
-                                    .max_rect(area)
-                                    .layout(Layout::left_to_right(Align::Center)),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing = vec2(10., 5.);
-                                    status(ui, disk);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.colored_label(
-                                            ACCENT,
-                                            if selected { "" } else { "查看" },
-                                        );
-                                    });
-                                },
-                            );
-                            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                f.show(Tab::Overview, Some(disk.disk.id));
-                                key.clear();
-                            }
-                        }
-                    });
-            });
-    }
-    for slot in d.home.slots.iter().filter(|s| s.snapshot.disk.is_none()) {
-        let s = &slot.snapshot;
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(
-                WARN,
-                format!(
-                    "待确认    {}    {}    {}    {}",
-                    s.path,
-                    local(s.at),
-                    s.reading.state.label(),
-                    s.reading.detail
-                ),
-            );
-            if let Some(t) = slot.retry_at {
-                ui.label(muted(format!("复查于 {}", local(t))));
-            }
-            if ui.link("追溯记录").clicked() {
-                f.show(Tab::History, None);
-                f.unconfirmed = true;
-            }
-        });
-        if !s.reason.is_empty() {
-            ui.label(&s.reason);
-        }
-    }
-    let Some(disk) = d
-        .home
-        .disks
-        .iter()
-        .find(|disk| Some(disk.disk.id) == d.selected)
-    else {
-        return;
-    };
-    let s = &disk.latest;
-    if !s.valid || !disk.present || !s.reading.detail.is_empty() {
-        ui.colored_label(
-            WARN,
-            format!(
-                "最近采集    {}    {}    {}",
-                local(s.at),
-                s.reading.state.label(),
-                s.reading.detail
-            ),
+pub(super) fn saved(ui: Ui, data: Overview, compact: bool) -> View {
+    let saved = data.saved;
+    let mut out = col().gap(px(16.));
+    if !saved.notices.is_empty() {
+        out = out.child(
+            card()
+                .bg(if saved.scan_problem {
+                    DANGER_BG
+                } else {
+                    WARN_BG
+                })
+                .children(saved.notices.into_iter().enumerate().map(|(i, s)| {
+                    if i == 0 && saved.scan_problem {
+                        danger(s).font_weight(FontWeight::SEMIBOLD).selectable(true)
+                    } else {
+                        warn(s).selectable(true)
+                    }
+                })),
         );
     }
-    ui.add_space(4.);
-    card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(heading(
-                format!(
-                    "盘 {}   {}",
-                    disk.disk.id,
-                    if *metrics {
-                        "当前指标"
-                    } else {
-                        "变化趋势"
-                    }
-                ),
-                18.,
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.link("系统事件").clicked() {
-                    f.show(Tab::Events, d.selected);
-                }
-                if ui.link("快照对比").clicked() {
-                    f.show(Tab::History, d.selected);
-                }
-                if ui
-                    .link(if *metrics {
-                        "变化趋势"
-                    } else {
-                        "当前指标"
-                    })
-                    .clicked()
-                {
-                    *metrics = !*metrics;
-                }
-            });
-        });
-        ui.add_space(3.);
-        if *metrics {
-            if let Some(s) = &disk.valid {
-                ui.label(muted(format!("最近有效快照 #{}    {}", s.id, local(s.at))));
-                Grid::new("values")
-                    .min_col_width(115.)
-                    .spacing([22., 11.])
-                    .show(ui, |ui| {
-                        for (name, m) in &s.reading.metrics {
-                            ui.label(metric(name)).on_hover_text(name);
-                            ui.label(m.value.to_string());
-                            ui.label(muted(unit_name(&m.unit))).on_hover_text(&m.unit);
-                            ui.end_row();
-                        }
-                    });
-            } else {
-                ui.label("没有有效指标");
-            }
+    if !saved.disks.is_empty() {
+        let count = saved.disks.len();
+        let rows = col()
+            .gap(px(4.))
+            .children(saved.disks.into_iter().map(|d| disk_row(ui, d, compact)));
+        let list = card().p(px(7.));
+        out = out.child(if count > 3 {
+            list.child(scroll().h(px(225.)).child(rows))
         } else {
-            chart::timeline(ui, &d.history, key);
-            if d.more {
-                ui.label(muted("展示最近 120 次采集，完整历史可在快照对比中查看。"));
-            }
-        }
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(heading("采集时的判断依据", 16.));
-            ui.label(muted(format!(
-                "快照 #{}    {}    {}",
-                s.id,
-                s.rule,
-                local(s.at)
-            )));
+            list.child(rows)
         });
-        for line in s.reason.split(" / ").filter(|s| !s.is_empty()) {
-            ui.label(reason_line(line)).on_hover_text(line);
-        }
-        if disk.disk.watch {
-            observation(ui, disk, target);
-        }
-        if let Some(alert) = &disk.alert {
-            ui.collapsing("最近提醒与建议", |ui| {
-                ui.label(alert);
+    }
+    if !saved.unconfirmed.is_empty() {
+        out = out.child(
+            card()
+                .child(
+                    row()
+                        .child(title("身份待确认"))
+                        .child(spacer())
+                        .child(ui.action("追溯记录", Command::ShowDisk(Tab::History, None), true)),
+                )
+                .children(
+                    saved
+                        .unconfirmed
+                        .into_iter()
+                        .zip(saved.unconfirmed_levels)
+                        .map(|(s, level)| body(s).text_color(tone(level)).selectable(true)),
+                ),
+        );
+    }
+    if let Some(d) = saved.selected {
+        out = out.child(details(ui, d, data.trend, data.metrics, data.truncated));
+    }
+    out
+}
+
+fn disk_row(ui: Ui, d: DiskRow, compact: bool) -> impl IntoElement {
+    let date = |name: &str, at: String| {
+        // Keep the date and time together. The tooltip includes the UTC offset.
+        let short = at
+            .rsplit_once(' ')
+            .filter(|(_, zone)| zone.starts_with(['+', '-']))
+            .map_or(&*at, |(date, _)| date);
+        col()
+            .gap(px(5.))
+            .w(px(if compact { 122. } else { 148. }))
+            .child(muted(name))
+            .child(
+                body(short)
+                    .tabular_nums()
+                    .text_size(px(if compact { 12. } else { 13. }))
+                    .tooltip(hint(at)),
+            )
+    };
+    target()
+        .selected(d.selected)
+        .flex_row()
+        .gap(px(if compact { 10. } else { 18. }))
+        .justify_start()
+        .px(px(12.))
+        .py(px(12.))
+        .bg(if d.selected { WASH } else { rgb(0xffffff) })
+        .hover(|v| v.bg(rgb(0xecf5f6)))
+        .on_press(move || ui.send(Command::ShowDisk(Tab::Overview, Some(d.id))))
+        .child(
+            view()
+                .w(px(3.))
+                .h(px(33.))
+                .rounded(px(2.))
+                .bg(if d.selected { ACCENT } else { LINE }),
+        )
+        .child(
+            col()
+                .gap(px(4.))
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    body(d.name.clone())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .tooltip(hint(d.name)),
+                )
+                .child(muted(d.path.clone()).truncate().tooltip(hint(d.path))),
+        )
+        .child(
+            col()
+                .w(px(if compact { 80. } else { 112. }))
+                .gap(px(5.))
+                .child(
+                    body(d.state)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tone(d.level)),
+                )
+                .child(muted(d.cadence).text_color(if d.watch { WARN } else { ACCENT })),
+        )
+        .child(date("最近有效", d.valid_at))
+        .child(date(&d.due_label, d.due_at))
+}
+
+fn details(ui: Ui, d: Details, trend: Option<Trend>, show_metrics: bool, truncated: bool) -> View {
+    let mut panel = card()
+        .child(
+            line()
+                .child(title(format!("盘 {}", d.id)))
+                .child(ui.choice("变化趋势", Command::ShowMetrics(false), !show_metrics))
+                .child(ui.choice("当前指标", Command::ShowMetrics(true), show_metrics))
+                .child(spacer())
+                .child(ui.action(
+                    "快照对比",
+                    Command::ShowDisk(Tab::History, Some(d.id)),
+                    true,
+                ))
+                .child(ui.action("系统事件", Command::ShowDisk(Tab::Events, Some(d.id)), true)),
+        )
+        .child(d.warning.map(|s| notice(s, d.warning_level)));
+    if show_metrics {
+        panel = panel
+            .child(muted(d.metrics_title))
+            .child(metrics(d.metrics));
+    } else if let Some(t) = trend {
+        let items = t
+            .keys
+            .iter()
+            .map(|k| (k.clone(), metric(k).to_string()))
+            .collect();
+        panel = panel
+            .child(
+                line()
+                    .gap(px(10.))
+                    .child(
+                        title(t.latest.clone())
+                            .tabular_nums()
+                            .text_size(px(30.))
+                            .text_color(if t.latest_issue.is_some() {
+                                DANGER
+                            } else {
+                                INK
+                            })
+                            .font_weight(FontWeight::BOLD),
+                    )
+                    .child(muted(t.unit.clone()))
+                    .child(t.latest_issue.clone().map(|s| tag(s, Level::Error)))
+                    .child(muted(format!("最近有效于 {}", t.at)).tabular_nums())
+                    .child(spacer())
+                    .child(picker("趋势指标", t.key.clone(), items, move |key| {
+                        ui.send(Command::Metric(key))
+                    })),
+            )
+            .child(plot(t))
+            .when(truncated, |v| {
+                v.child(muted("展示最近 120 次采集，完整历史可在快照对比中查看。"))
             });
-        }
-    });
+    } else {
+        panel = panel.child(muted("暂无有效读数，采集失败的记录可在快照中查看。"));
+    }
+    panel = panel
+        .child(divider())
+        .child(
+            line()
+                .child(title("采集时的判断依据"))
+                .child(muted(d.snapshot)),
+        )
+        .children(
+            d.reasons
+                .into_iter()
+                .zip(d.reason_levels)
+                .map(|(s, level)| {
+                    if level >= Level::Warning {
+                        notice(s, level)
+                    } else {
+                        view().child(body(s).tabular_nums().selectable(true))
+                    }
+                }),
+        );
+    if let Some([cause, conditions]) = d.observation {
+        panel = panel.child(
+            col()
+                .bg(WARN_BG)
+                .p(px(12.))
+                .rounded(px(8.))
+                .child(warn(cause))
+                .child(muted(conditions)),
+        );
+    }
+    if let Some(s) = d.alert {
+        let open = signal(false);
+        panel = panel
+            .child(
+                row().child(regular("最近提醒与建议").on_press(move || open.update(|v| *v = !*v))),
+            )
+            .child(dynamic(move || {
+                open.get().then(|| body(s.clone()).selectable(true))
+            }));
+    }
+    panel
+}
+
+fn notice(message: String, level: Level) -> View {
+    view().bg(tint(level)).rounded(px(8.)).p(px(10.)).child(
+        body(message)
+            .tabular_nums()
+            .text_color(tone(level))
+            .selectable(true),
+    )
+}
+
+fn metrics(rows: Vec<MetricRow>) -> View {
+    if rows.is_empty() {
+        return col();
+    }
+    col()
+        .gap(px(0.))
+        .child(
+            row()
+                .px(px(12.))
+                .py(px(7.))
+                .child(muted("SMART 指标").flex_1())
+                .child(muted("读数").flex_1().text_right())
+                .child(muted("单位").w(px(76.)))
+                .child(muted("说明").flex_1()),
+        )
+        .children(rows.into_iter().enumerate().map(|(i, m)| {
+            let ink = if m.level == Level::Neutral {
+                INK
+            } else {
+                tone(m.level)
+            };
+            row()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(5.))
+                .bg(if m.level >= Level::Warning {
+                    tint(m.level)
+                } else if i % 2 == 0 {
+                    BACK
+                } else {
+                    rgb(0xffffff)
+                })
+                .child(body(m.name).tooltip(hint(m.key)).flex_1().min_w(px(0.)))
+                .child(
+                    body(m.value)
+                        .text_color(ink)
+                        .tabular_nums()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_right()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .selectable(true),
+                )
+                .child(muted(m.unit).w(px(76.)))
+                .child(
+                    muted(m.explanation)
+                        .text_color(tone(m.level))
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+        }))
 }

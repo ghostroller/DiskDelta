@@ -12,6 +12,44 @@ use std::{fs, path::Path, process::Command};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(all(windows, feature = "app"))]
+#[test]
+fn windows_schedule_reply_crosses_processes_and_enforces_desktop_guards() -> Result<()> {
+    use diskdelta::control::windows::channel::Channel;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("授权测试 数据");
+    // Use the real CLI and return channel, never runas or a live change.
+    for (version, op, expected) in [
+        (VERSION, "install", "离线回放"),
+        ("old-version", "install", "版本不匹配"),
+        (VERSION, "uninstall-verified", "离线回放"),
+        ("old-version", "uninstall-verified", "版本不匹配"),
+        (VERSION, "uninstall", "仅支持安装计划"),
+        (VERSION, "preview-uninstall", "仅支持安装计划"),
+        (VERSION, "status", "仅支持安装计划"),
+        (VERSION, "check", "仅支持安装计划"),
+    ] {
+        let channel = Channel::create()?;
+        let output = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+            .args(["--offline", "--data-dir"])
+            .arg(&dir)
+            .args(["desktop", version, op, "--schedule-reply"])
+            .arg(channel.id.to_string())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        let reply = channel.receive()?;
+        assert_eq!(reply.outcome, Outcome::Failed);
+        assert!(reply.lines.join("").contains(expected));
+        assert!(!dir.exists());
+    }
+    Ok(())
+}
+
 fn desktop(dir: &Path, args: &[&str]) -> Reply {
     let output = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
         .arg("--data-dir")

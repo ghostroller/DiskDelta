@@ -1,6 +1,8 @@
 //! Shared collection, analysis and storage for the CLI and desktop client.
 pub mod alerts;
 pub mod analysis;
+#[cfg(feature = "app")]
+pub mod app;
 pub mod cadence;
 pub mod collect;
 pub mod config;

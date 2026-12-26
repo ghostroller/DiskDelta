@@ -1,13 +1,23 @@
 //! Each refresh owns a short-lived read-only connection. No database or OS
-//! handles survive between updates, and there is no timer in the desktop app.
+//! handles survive between updates. Only explicit commands reload the data.
+use crate::query::{self, *};
 use anyhow::Result;
-use diskdelta::query::{self, *};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
     pub dir: PathBuf,
     pub offline: bool,
+}
+
+impl Source {
+    pub fn new(dir: Option<PathBuf>, offline: bool) -> Self {
+        let dir = dir.unwrap_or_else(crate::config::default_dir);
+        Self {
+            dir: std::path::absolute(&dir).unwrap_or(dir),
+            offline,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,7 +29,7 @@ pub enum Tab {
     Settings,
 }
 
-pub use diskdelta::query::Evidence;
+pub use crate::query::Evidence;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -251,7 +261,7 @@ pub fn reason_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use diskdelta::{collect::Replay, db, engine};
+    use crate::{collect::Replay, db, engine};
 
     #[test]
     fn cross_page_comparison_is_stable_until_refresh() -> Result<()> {

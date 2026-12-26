@@ -2,9 +2,9 @@
 mod desktop;
 
 use clap::Parser;
-use desktop::{Desktop, Source};
-use diskdelta::config;
-use std::path::PathBuf;
+use diskdelta::app::{Command, Session, Source};
+use nsh_core::{element::Root, prelude::*};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(version, about = "DiskDelta 桌面版")]
@@ -17,20 +17,29 @@ struct Cli {
     offline: bool,
 }
 
-fn main() -> eframe::Result {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    let dir = cli.data_dir.unwrap_or_else(config::default_dir);
-    let source = Source {
-        dir: std::path::absolute(&dir).unwrap_or(dir),
-        offline: cli.offline,
-    };
-    eframe::run_native(
-        "DiskDelta",
-        desktop::options(),
-        Box::new(move |cc| {
-            let mut app = Desktop::new(&cc.egui_ctx, source.clone());
-            app.live.start(&cc.egui_ctx, &source);
-            Ok(Box::new(app))
-        }),
-    )
+    desktop::run(root(Source::new(cli.data_dir, cli.offline)))
+}
+
+#[cfg(all(test, feature = "gui-tests"))]
+#[path = "desktop/tests.rs"]
+mod tests;
+
+fn root(source: Source) -> Root {
+    Root::new::<Desktop>(move || desktop::Launch(source.clone()))
+}
+
+struct Desktop;
+impl Component for Desktop {
+    type Props = desktop::Launch;
+    type Event = NoEvent;
+
+    fn view(desktop::Launch(source): Self::Props, _: Scope<NoEvent>) -> impl IntoElement {
+        desktop::main_window(move || {
+            let mut session = Session::new(source.clone());
+            session.dispatch(Command::Preview);
+            desktop::mount(session)
+        })
+    }
 }

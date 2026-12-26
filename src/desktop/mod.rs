@@ -1,378 +1,419 @@
-mod actions;
-mod chart;
-mod data;
+//! NSH is a thin adapter around the application session. A signal invalidates
+//! the visible tree on a command or worker update, never on an idle timer.
 mod evidence;
-mod fonts;
-mod live;
 mod overview;
+mod picker;
+mod plot;
+mod settings;
 mod style;
-#[cfg(test)]
-mod tests;
-pub(crate) use data::Source;
-use data::*;
-use diskdelta::{config::Config, model::local};
-use eframe::egui::*;
-use std::sync::mpsc;
+
+use diskdelta::app::{
+    Command, Content, Dialog as AppDialog, Level, Screen, Session, Source, Tab, Task as Operation,
+};
+use nsh_core::{
+    desktop::WindowAttributes,
+    element::{AnyValue, Owner, PropError, PropSpec, Root, TsTypes, desktop},
+    prelude::*,
+};
+#[cfg(target_os = "linux")]
+use nsh_platform_linux as platform;
+#[cfg(target_os = "macos")]
+use nsh_platform_macos as platform;
+#[cfg(windows)]
+use nsh_platform_windows as platform;
+use std::{process::ExitCode, time::Duration};
 use style::*;
 
-pub(crate) fn options() -> eframe::NativeOptions {
-    eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_inner_size([1120., 760.])
-            .with_min_inner_size([840., 570.]),
-        ..Default::default()
+// Rust-only root props preserve the OS path, including non-Unicode directory
+// names. No conversion to JavaScript strings or process-wide state is needed.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Launch(pub Source);
+
+impl Props for Launch {
+    fn spec(_: &mut TsTypes) -> Vec<PropSpec> {
+        vec![]
+    }
+    fn initial() -> Self {
+        Self(Source {
+            dir: Default::default(),
+            offline: true,
+        })
+    }
+    fn set(&mut self, _: &str, _: Option<AnyValue>) -> Result<bool, PropError> {
+        Ok(false)
+    }
+    fn set_slot(&mut self, _: &str, _: Option<Slot>) -> bool {
+        false
+    }
+    fn set_children(&mut self, _: Children) -> bool {
+        false
     }
 }
 
-pub(crate) struct ReadResult {
-    pub(crate) page: Result<Page, String>,
-    config: Option<anyhow::Result<Config>>,
-}
-
-pub(crate) struct Desktop {
-    source: Source,
-    filter: Filter,
-    pub(crate) loaded: Option<ReadResult>,
-    reader: Option<mpsc::Receiver<ReadResult>>,
-    reload_pending: bool,
-    edit_dir: Option<String>,
-    key: String,
-    metrics: bool,
-    raw_offset: usize,
-    tasks: actions::Actions,
-    pub(crate) live: live::Panel,
-}
-const MENU: [(Tab, &str, Icon); 4] = [
-    (Tab::Overview, "硬盘总览", Icon::Drive),
-    (Tab::History, "快照对比", Icon::Compare),
-    (Tab::Events, "系统事件", Icon::Pulse),
-    (Tab::Settings, "计划与诊断", Icon::Sliders),
+const MENU: [(Tab, &str); 4] = [
+    (Tab::Overview, "硬盘总览"),
+    (Tab::History, "快照对比"),
+    (Tab::Events, "系统事件"),
+    (Tab::Settings, "计划与诊断"),
 ];
 
-impl Desktop {
-    pub(crate) fn new(ctx: &Context, source: Source) -> Self {
-        setup(ctx);
-        let mut app = Self {
-            source,
-            filter: Default::default(),
-            loaded: None,
-            reader: None,
-            reload_pending: false,
-            edit_dir: None,
-            key: String::new(),
-            metrics: false,
-            raw_offset: 0,
-            tasks: Default::default(),
-            live: Default::default(),
-        };
-        app.reload(ctx);
-        app
-    }
-    fn reload(&mut self, ctx: &Context) {
-        let previous = self
-            .loaded
-            .take()
-            .and_then(|r| r.page.ok())
-            .and_then(|page| page.reuse(&self.source, &self.filter));
-        // Coalesce clicks and navigation into one read of the latest selection.
-        // Never show a reply from an earlier directory or filter.
-        self.reload_pending = self.reader.is_some();
-        if self.reload_pending {
-            return;
+pub(crate) fn run(root: Root) -> ExitCode {
+    let options = platform::AppOptions {
+        app_id: "local.diskdelta.desktop".into(),
+        title: "DiskDelta".into(),
+        size: (1140, 800),
+        ..Default::default()
+    };
+    let result = platform::run_app(platform::AppSource::Rust(root), options);
+    #[cfg(target_os = "linux")]
+    {
+        if result == platform::gtk4::glib::ExitCode::SUCCESS {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         }
-        let (tx, rx) = mpsc::channel();
-        self.reader = Some(rx);
-        let (source, filter, ctx) = (self.source.clone(), self.filter.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            // Settings stay usable even before the first database exists.
-            // Read outside the SQLite transaction, on the same bounded worker.
-            let page = load(&source, &filter, previous).map_err(|e| format!("{e:#}"));
-            let needs_target = filter.tab == Tab::Overview
-                && page
-                    .as_ref()
-                    .is_ok_and(|p| p.home.disks.iter().any(|d| d.disk.watch));
-            let config =
-                (filter.tab == Tab::Settings || needs_target).then(|| Config::read(&source.dir));
-            let result = ReadResult { page, config };
-            if tx.send(result).is_ok() {
-                ctx.request_repaint();
+    }
+    #[cfg(not(target_os = "linux"))]
+    result
+}
+
+pub(crate) fn main_window<E: IntoElement>(content: impl Fn() -> E + 'static) -> impl IntoElement {
+    let mut attributes = WindowAttributes::default();
+    attributes.min_size = Some(Some(size(px(840.), px(570.))));
+    desktop::window()
+        .id("main")
+        .title("DiskDelta")
+        .default_size(size(px(1140.), px(800.)))
+        .attributes(attributes)
+        .on_open_change(|e| {
+            if !e.open {
+                desktop::quit()
             }
-        });
+        })
+        .content(content)
+}
+
+#[derive(Clone, Copy)]
+struct Ui {
+    owner: Owner,
+    session: Stored<Session>,
+    version: Signal<u64>,
+    picker_error: Signal<Option<String>>,
+}
+
+impl Ui {
+    fn send(self, cmd: Command) {
+        self.session.with(|app| app.dispatch(cmd));
+        self.version.update(|v| *v += 1);
     }
 
-    fn sidebar(&mut self, ctx: &Context) {
-        let compact = ctx.content_rect().width() < 980.;
-        SidePanel::left("side")
-            .exact_width(if compact { 158. } else { 192. })
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(WHITE)
-                    .inner_margin(Margin::symmetric(15, if compact { 18 } else { 29 })),
-            )
-            .show(ctx, |ui| {
-                toolbar(ui, 36., |ui| {
-                    ui.add_space(12.);
-                    ui.label(heading("DiskDelta", 23.));
-                });
-                ui.add_space(20.);
-                for (tab, name, symbol) in MENU {
-                    if nav(ui, name, symbol, self.filter.tab == tab) {
-                        let disk = if tab == Tab::History {
-                            self.loaded
-                                .as_ref()
-                                .and_then(|res| res.page.as_ref().ok())
-                                .and_then(|p| p.selected)
-                        } else {
-                            None
-                        };
-                        self.filter.show(tab, disk);
-                    }
+    fn pick_directory(self) {
+        let dir = self.session.with(|s| s.source().dir.clone());
+        self.picker_error.set(None);
+        // A worker update may redraw the button while the native picker is open.
+        self.owner.run(|| {
+            spawn(async move {
+                match file_dialog()
+                    .title("选择 DiskDelta 数据目录")
+                    .directory(dir)
+                    .open_folder()
+                    .await
+                {
+                    Ok(Some(dir)) => self.send(Command::SwitchDirectory(dir)),
+                    Ok(None) => {}
+                    Err(e) => self
+                        .picker_error
+                        .set(Some(format!("无法打开目录选择器。{e}"))),
                 }
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    if ui
-                        .add_enabled(!self.tasks.busy(), Link::new("切换目录"))
-                        .clicked()
-                    {
-                        self.edit_dir = Some(self.source.dir.display().to_string());
-                    }
-                    ui.add(Label::new(muted(self.source.dir.display().to_string())).truncate())
-                        .on_hover_text(self.source.dir.display().to_string());
-                    ui.label(heading(
-                        if self.source.offline {
-                            "离线回放"
-                        } else {
-                            "本机数据"
-                        },
-                        14.,
-                    ));
-                    ui.add_space(4.);
-                    ui.separator();
-                });
-            });
-    }
-    fn directory(&mut self, ctx: &Context) {
-        let Some(input) = &mut self.edit_dir else {
-            return;
-        };
-        let mut accept = false;
-        let mut cancel = false;
-        Modal::new(Id::new("source")).show(ctx, |ui| {
-            ui.set_width(440.);
-            ui.label(heading("打开本机数据目录", 18.));
-            ui.label(muted(if self.source.offline {
-                "仅打开该目录中的 replay.sqlite"
-            } else {
-                "使用该目录的 diskdelta.sqlite 与 config.toml"
-            }));
-            ui.add(TextEdit::singleline(input).desired_width(f32::INFINITY));
-            ui.horizontal(|ui| {
-                accept = ui
-                    .add_enabled(!input.trim().is_empty(), Button::new("使用此目录"))
-                    .clicked();
-                cancel = ui.button("取消").clicked();
-            });
+            })
         });
-        if accept && let Ok(dir) = std::path::absolute(&input) {
-            self.source.dir = dir;
-            self.tasks = Default::default();
-            self.filter = Default::default();
-            self.key.clear();
-            self.reload(ctx);
-        }
-        if accept || cancel || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.edit_dir = None;
-        }
-    }
-    fn body(&mut self, ui: &mut Ui) {
-        let tab = self.filter.tab;
-        let title = MENU.iter().find(|e| e.0 == tab).unwrap().1;
-        if !ui.fonts_mut(|fonts| fonts.has_glyph(&FontId::proportional(14.), '盘')) {
-            ui.colored_label(WARN, "Chinese font missing. Install Noto Sans CJK (Linux) or Chinese system fonts and restart DiskDelta.");
-        }
-        toolbar(ui, 36., |ui| {
-            ui.label(heading(title, 25.));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !self.source.offline && tab == Tab::Overview {
-                    ui.add_enabled_ui(!self.live.busy(), |ui| self.tasks.check(ui, &self.source));
-                }
-                if action(ui, "刷新", false).clicked() {
-                    if self.filter.pages.is_empty() {
-                        self.reload(ui.ctx());
-                    } else {
-                        // The filter change at the end of this frame schedules a new read.
-                        self.filter.pages.clear();
-                    }
-                }
-            });
-        });
-        self.tasks.feedback(ui);
-        let Some(ReadResult { page, config }) = &self.loaded else {
-            ui.label(muted("正在读取本机记录…"));
-            return;
-        };
-        if let Ok(page) = page
-            && let Some(run) = &page.home.last
-        {
-            ui.horizontal_wrapped(|ui| {
-                let outcome = run
-                    .collection(page.home.slots.iter().map(|s| &s.snapshot))
-                    .label();
-                ui.label(muted(format!(
-                    "最近{}检查   {}    运行 #{}    {outcome}",
-                    trigger(&run.trigger),
-                    local(run.at),
-                    run.id
-                )));
-                if !run.log_gap.is_empty() {
-                    ui.colored_label(WARN, "日志有缺口");
-                }
-                ui.label(muted(format!(
-                    "{}通知 {} 条",
-                    if self.source.offline {
-                        "模拟"
-                    } else {
-                        "待发"
-                    },
-                    page.home.pending
-                )));
-            });
-        }
-        ui.add_space(10.);
-        ScrollArea::vertical()
-            .id_salt((tab as u8, self.filter.pages.len()))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if tab == Tab::Overview && !self.source.offline {
-                    self.live.draw(ui, &self.source, !self.tasks.busy());
-                    if page.as_ref().is_ok_and(|p| p.home.last.is_some()) {
-                        ui.label(heading("已保存的检查", 17.));
-                    }
-                }
-                if tab == Tab::Settings {
-                    if let Some(config) = config {
-                        self.tasks.settings(
-                            ui,
-                            &self.source,
-                            page.as_ref()
-                                .map(|p| p.home.pending)
-                                .map_err(String::as_str),
-                            config,
-                        );
-                    } else if let Err(message) = page {
-                        ui.colored_label(WARN, message);
-                    }
-                    return;
-                }
-                match page {
-                    Err(message) => welcome(ui, &self.source, Some(message)),
-                    Ok(p) if p.home.last.is_none() => welcome(ui, &self.source, None),
-                    Ok(p) => match tab {
-                        Tab::Overview => overview::draw(
-                            ui,
-                            p,
-                            &mut self.filter,
-                            &mut self.key,
-                            &mut self.metrics,
-                            config
-                                .as_ref()
-                                .and_then(|c| c.as_ref().ok())
-                                .map(|c| c.stable_checks),
-                        ),
-                        Tab::History => evidence::history(ui, p, &mut self.filter),
-                        Tab::Events => evidence::events(ui, p, &mut self.filter),
-                        Tab::Settings => unreachable!(),
-                    },
-                }
-            });
     }
 }
 
-fn welcome(ui: &mut Ui, source: &Source, message: Option<&str>) {
-    let missing = message.is_none_or(|s| s.starts_with("暂无数据"));
-    card(ui, |ui| {
-        ui.label(heading(
-            if missing {
-                "暂无检查记录"
-            } else {
-                "暂时无法读取数据"
-            },
-            19.,
-        ));
-        if !missing && let Some(msg) = message {
-            ui.colored_label(WARN, msg);
-        }
-        ui.label(source.dir.display().to_string());
-        if source.offline {
-            ui.label("当前为只读回放。请切换到含有 replay.sqlite 的目录。");
-        } else if missing {
-            ui.label("本机检测不会保存记录。点击“立即检查”可为支持 SMART 的硬盘建立比较基线。");
-        } else {
-            ui.label("请核对目录、读取权限与数据库版本。历史库可用配套 CLI 升级。");
+pub(crate) fn mount(session: Session) -> impl IntoElement {
+    let ui = Ui {
+        owner: Owner::current(),
+        session: stored(session),
+        version: signal(0),
+        picker_error: signal(None),
+    };
+    // A single short-lived task drains the workers. It belongs to the window,
+    // so a refresh of its contents cannot strand a pending command.
+    let busy = signal(true);
+    effect(move || {
+        ui.version.get();
+        busy.set(ui.session.with(|s| s.pending()));
+    });
+    effect(move || {
+        if busy.get() {
+            spawn(async move {
+                loop {
+                    timer(Duration::from_millis(35)).await;
+                    let (changed, pending) = ui.session.with(|s| (s.poll(), s.pending()));
+                    if changed {
+                        ui.version.update(|v| *v += 1);
+                    }
+                    if !pending {
+                        break;
+                    }
+                }
+            });
         }
     });
+    on_key("escape", move |_| ui.send(Command::Cancel));
+    let compact = signal(false);
+    view()
+        .flex_1()
+        .bg(BACK)
+        .on_layout(move |b: &Bounds<Points>| compact.set(b.size.width.0 < 990.))
+        .child(dynamic(move || {
+            ui.version.get();
+            let screen = ui.session.with(|session| session.screen());
+            layout(ui, screen, compact.get())
+        }))
 }
 
-impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.draw(ctx);
+fn layout(ui: Ui, screen: Screen, compact: bool) -> View {
+    let tab = screen.tab;
+    let gap = if compact { 16. } else { 26. };
+    let side = col()
+        .w(px(if compact { 170. } else { 204. }))
+        .flex_none()
+        .bg(white())
+        .border_r_1()
+        .border_color(LINE)
+        .px(px(if compact { 11. } else { 16. }))
+        .py(px(24.))
+        .gap(px(6.))
+        .child(
+            row().pl(px(5.)).mb(px(24.)).child(logo()).child(
+                title("DiskDelta")
+                    .text_size(px(if compact { 19. } else { 22. }))
+                    .font_weight(FontWeight::BOLD),
+            ),
+        )
+        .children(MENU.into_iter().map(move |(id, name)| {
+            let selected = tab == id;
+            let color = if selected { ACCENT } else { MUTED };
+            target()
+                .selected(selected)
+                .h(px(46.))
+                .px(px(12.))
+                .flex_row()
+                .justify_start()
+                .gap(px(12.))
+                .bg(if selected { WASH } else { rgb(0xffffff) })
+                .hover(|v| v.bg(rgb(0xeef5f6)))
+                .test_id(&format!("nav-{id:?}"))
+                .on_press(move || ui.send(Command::Navigate(id)))
+                .child(symbol(id, color))
+                .child(
+                    body(name)
+                        .text_color(if selected { ACCENT } else { INK })
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        }),
+                )
+        }))
+        .child(spacer())
+        .child(divider())
+        .child(
+            col()
+                .p(px(6.))
+                .gap(px(10.))
+                .child(
+                    row()
+                        .child(view().size(px(8.)).rounded(px(4.)).bg(if screen.offline {
+                            rgb(0x6974b5)
+                        } else {
+                            ACCENT
+                        }))
+                        .child(
+                            body(if screen.offline {
+                                "离线回放"
+                            } else {
+                                "本机数据"
+                            })
+                            .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
+                .child(
+                    muted(screen.dir.display().to_string())
+                        .number_of_lines(3)
+                        .tooltip(hint(screen.dir.display().to_string())),
+                )
+                .child(
+                    regular("切换目录")
+                        .disabled(!screen.can_switch)
+                        .on_press(move || ui.pick_directory()),
+                ),
+        );
+    let name = MENU.iter().find(|(t, _)| *t == tab).unwrap().1;
+    let header = row()
+        .flex_none()
+        .h(px(if compact { 68. } else { 82. }))
+        .px(px(gap))
+        .child(title(name).text_size(px(25.)).font_weight(FontWeight::BOLD))
+        .child(spacer())
+        .child(ui.action("刷新", Command::Refresh, true))
+        .when(tab == Tab::Overview && !screen.offline, |v| {
+            v.child(ui.primary("立即检查", Command::Run(Operation::Check), screen.can_check))
+        });
+    let mut page = col()
+        .px(px(gap))
+        .pb(px(32.))
+        .gap(px(16.))
+        .flex_none()
+        .child(ui.picker_error.get().map(danger));
+    if let Some(note) = screen.feedback {
+        let level = note.level;
+        page = page.child(
+            card()
+                .test_id("action-feedback")
+                .border_color(if level == Level::Neutral {
+                    LINE
+                } else {
+                    tone(level)
+                })
+                .when(level >= Level::Warning, |v| v.bg(tint(level)))
+                .child(
+                    row()
+                        .child(title(note.title).text_color(tone(level)).flex_1())
+                        .when(!note.running, |v| {
+                            v.child(ui.action("收起", Command::Dismiss, true))
+                        }),
+                )
+                .when(!note.lines.is_empty(), |v| {
+                    v.child(scroll().max_h(px(182.)).child(col().gap(px(6.)).children(
+                        note.lines.into_iter().enumerate().map(|(i, s)| {
+                            body(s)
+                                .selectable(true)
+                                .when(i == 0 && note.highlight_first, |t| t.text_color(DANGER))
+                        }),
+                    )))
+                }),
+        );
     }
+    if let Some(live) = screen.preview {
+        page = page.child(overview::preview(ui, live, screen.can_check));
+    }
+    if let Some(summary) = screen.summary {
+        page = page.child(
+            line()
+                .when(tab == Tab::Overview && !screen.offline, |v| {
+                    v.child(title("已保存的检查"))
+                })
+                .child(tag(summary.outcome, summary.level).test_id("collection-state"))
+                .child(muted(summary.run).tabular_nums())
+                .when(summary.gap, |v| v.child(tag("日志有缺口", Level::Warning)))
+                .child(spacer())
+                .child(muted(summary.queue).when(summary.pending, |t| t.text_color(WARN))),
+        );
+    }
+    page = match screen.content {
+        Content::Loading => page.child(muted("正在读取本机记录…")),
+        Content::Empty {
+            heading,
+            message,
+            level,
+        } => page.child(
+            card()
+                .p(px(26.))
+                .when(level == Level::Error, |v| {
+                    v.bg(DANGER_BG).border_color(DANGER)
+                })
+                .child(title(heading).when(level == Level::Error, |t| t.text_color(DANGER)))
+                .child(body(message).selectable(true))
+                .child(muted(screen.dir.display().to_string()).selectable(true)),
+        ),
+        Content::Overview(data) => page.child(overview::saved(ui, *data, compact)),
+        Content::Records(data) => page.child(evidence::records(ui, *data)),
+        Content::Settings(data) => {
+            page.child(settings::settings(ui, data, screen.offline, screen.dir))
+        }
+    };
+    view()
+        .flex_row()
+        .flex_1()
+        .child(side)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .child(header)
+                .child(scroll().key(format!("{tab:?}")).flex_1().child(page)),
+        )
+        .child(screen.dialog.map(|d| dialog(ui, d)))
 }
-impl Desktop {
-    fn draw(&mut self, ctx: &Context) {
-        self.live.receive();
-        if let Some(rx) = &self.reader {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.loaded = Some(result);
-                    self.reader = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.loaded = Some(ReadResult {
-                        page: Err("读取线程中断，请刷新".into()),
-                        config: None,
-                    });
-                    self.reader = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if self.tasks.receive() || (self.reader.is_none() && self.reload_pending) {
-            self.reload(ctx);
-        }
-        // Pin the browsing range without keeping a read transaction open.
-        if self.filter.pages.is_empty()
-            && let Some(Ok(p)) = self.loaded.as_ref().map(|r| &r.page)
-            && let Some(first) = p.current
-        {
-            self.filter.pages.push(first);
-            self.filter.disk = p.selected;
-        }
-        let before = self.filter.clone();
-        self.sidebar(ctx);
-        let margin = if ctx.content_rect().width() < 980. {
-            18
-        } else {
-            29
-        };
-        CentralPanel::default()
-            .frame(Frame::new().fill(CANVAS).inner_margin(margin))
-            .show(ctx, |ui| self.body(ui));
-        if let Some(Ok(p)) = self.loaded.as_ref().map(|res| &res.page)
-            && let Some(content) = &p.evidence
-            && evidence::raw(ctx, content, &mut self.raw_offset)
-        {
-            self.filter.evidence = None;
-        }
-        self.tasks.confirmation(ctx, &self.source);
-        self.directory(ctx);
-        if before.evidence != self.filter.evidence {
-            self.raw_offset = 0;
-        }
-        if self.filter != before {
-            self.reload(ctx);
-        }
-    }
+
+fn dialog(ui: Ui, dialog: AppDialog) -> impl IntoElement {
+    let panel = match dialog {
+        AppDialog::Confirm {
+            title: label,
+            lines,
+            removal,
+        } => card()
+            .w(px(562.))
+            .p(px(24.))
+            .child(title(label).when(removal, |t| t.text_color(DANGER)))
+            .child(
+                scroll().max_h(px(300.)).child(
+                    col()
+                        .gap(px(12.))
+                        .children(lines.into_iter().map(|s| body(s).selectable(true))),
+                ),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .child(ui.action("取消", Command::Cancel, true))
+                    .child(if removal {
+                        ui.primary("确认卸载", Command::Confirm, true)
+                            .bg(DANGER)
+                            .hover(|v| v.bg(rgb(0x991b2c)))
+                            .active(|v| v.bg(rgb(0x821829)))
+                    } else {
+                        ui.primary("确认执行", Command::Confirm, true)
+                    }),
+            ),
+        AppDialog::Raw {
+            range,
+            text,
+            previous,
+            next,
+        } => card()
+            .w_full()
+            .flex_1()
+            .child(
+                row()
+                    .child(title("原始输出"))
+                    .child(muted(range.clone()))
+                    .child(spacer())
+                    .child(ui.action("上一段", Command::EarlierBytes, previous))
+                    .child(ui.action("下一段", Command::LaterBytes, next))
+                    .child(ui.action("关闭", Command::Cancel, true)),
+            )
+            .child(
+                scroll().key(range).bg(BACK).flex_1().child(
+                    body(text)
+                        .selectable(true)
+                        .font_family("monospace")
+                        .p(px(14.)),
+                ),
+            ),
+    };
+    nsh_base::dialog()
+        .animation(ModalAnimation::Fade)
+        .on_close(move || ui.send(Command::Cancel))
+        .child(
+            view()
+                .flex_1()
+                .bg(rgba(0x182b3a77))
+                .items_center()
+                .justify_center()
+                .p(px(42.))
+                .child(panel),
+        )
 }

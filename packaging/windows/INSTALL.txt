@@ -14,7 +14,10 @@
 自动检查（可选）
 
 仅在程序、smartctl、数据目录均由管理员控制时启用系统计划。
-使用安装版时，在管理员 PowerShell 中运行以下命令。
+在“计划与诊断”中点击“安装计划”或“卸载计划”，核对程序和数据目录后确认。
+Windows 如需授权会通过 UAC 仅为配套 CLI 请求管理员权限。
+取消授权不会修改计划，主窗口保留原权限。
+使用安装版时，也可在管理员 PowerShell 中运行以下命令。
 
     $exe = Join-Path $env:ProgramFiles 'DiskDelta\diskdelta.exe'
     & $exe doctor
@@ -27,7 +30,9 @@
 默认数据目录为 %ProgramData%\DiskDelta。需要定制时，把 config.example.toml
 复制到该目录并命名为 config.toml。请保留已有配置。
 
-已启用计划的用户，删除或移动程序前请在原目录打开管理员 PowerShell，
-运行 .\diskdelta.exe schedule uninstall。若指定过数据目录，请使用相同的
+已启用计划的用户，删除或移动程序前请先在“计划与诊断”中卸载计划。
+CLI 会在授权后核实三项任务的目标，并在移除后复查。
+也可在原目录用管理员 PowerShell 运行 .\diskdelta.exe schedule uninstall。
+若指定过数据目录，请使用相同的
 --data-dir 参数。然后在 Windows“已安装的应用”中卸载，或删除便携版
 程序文件。卸载程序保留数据和配置。

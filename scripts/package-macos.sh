@@ -83,6 +83,7 @@ cat > "$bundle/Info.plist" <<PLIST
     <key>CFBundleName</key><string>DiskDelta</string>
     <key>CFBundleExecutable</key><string>diskdelta-gui</string>
     <key>CFBundleIdentifier</key><string>local.diskdelta.desktop</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>$version</string>
     <key>CFBundleShortVersionString</key><string>$version</string>

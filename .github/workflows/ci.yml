@@ -52,7 +52,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          # nsh's Linux backend uses GTK 4.14 APIs.
+          - os: ubuntu-24.04
             toolchain: stable
           # Test on Apple Silicon and include the Intel build in the same app.
           - os: macos-26
@@ -71,21 +72,20 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --no-fail-fast
       - run: cargo build --release --locked
-      # Verify the standalone CLI above before installing any desktop libraries.
-      - name: Install X11, Wayland and OpenGL dependencies
+      # The desktop application logic must also work without a GUI toolkit.
+      - run: cargo test --locked --features app --lib
+      - name: Install GTK 4 and isolated X11 and Wayland displays
         if: runner.os == 'Linux'
         run: |
           mkdir -p target/standalone
           cp target/release/diskdelta target/standalone/
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            dpkg-dev desktop-file-utils pkg-config libssl-dev libgl1-mesa-dev libegl1-mesa-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev fontconfig fonts-noto-cjk \
-            xvfb xauth weston libgl1-mesa-dri
-      - run: cargo clippy --locked --all-targets --features gui -- -D warnings
-      - run: cargo test --locked --no-fail-fast --features gui
+            dpkg-dev desktop-file-utils pkg-config libgtk-4-dev fonts-noto-cjk \
+            dbus-daemon xvfb xauth weston
+          pkg-config --print-errors --atleast-version=4.14 gtk4
+      - run: cargo clippy --locked --all-targets --features gui-tests -- -D warnings
+      - run: cargo test --locked --no-fail-fast --features gui-tests
       - name: Build CLI and GUI together
         run: cargo build --release --locked --features gui --bins
       - name: Verify native window on isolated X11 and Wayland displays
