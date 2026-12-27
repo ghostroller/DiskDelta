@@ -6,6 +6,8 @@ use crate::{
     model::{Reading, State},
 };
 
+#[cfg(any(test, target_os = "linux"))]
+mod linux;
 #[cfg(any(test, target_os = "macos"))]
 mod macos;
 #[cfg(any(test, windows))]
@@ -54,17 +56,15 @@ fn same_slot(a: &str, b: &str) -> bool {
     a == b
 }
 
-pub fn physical(timeout: u64) -> anyhow::Result<Vec<Physical>> {
+pub fn physical(_timeout: u64) -> anyhow::Result<Vec<Physical>> {
+    #[cfg(target_os = "linux")]
+    return linux::list(std::path::Path::new("/sys"));
     #[cfg(target_os = "macos")]
-    return macos::list(timeout);
+    return macos::list(_timeout);
     #[cfg(windows)]
-    return windows::list(timeout);
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        // Linux uses the existing smartctl enumeration.
-        let _ = timeout;
-        Ok(Vec::new())
-    }
+    return windows::list(_timeout);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    Ok(Vec::new())
 }
 
 impl Inventory {
@@ -137,13 +137,41 @@ impl Inventory {
 /// Publish the system list before potentially slow device reads. Never run a
 /// history check, persist identities, read the event log or send notifications.
 pub fn probe(cfg: &Config, discovered: impl FnOnce(&Inventory)) -> Inventory {
-    let mut view = Inventory::from_system(physical(cfg.timeout_seconds.min(8)));
+    #[cfg(windows)]
+    if crate::schedule::is_windows_admin().unwrap_or(true)
+        && let Err(error) = crate::protection::program(&cfg.smartctl)
+    {
+        return physical_only(format!("管理员模式已跳过未受保护的采集器。{error:#}"));
+    }
+    probe_with(cfg, physical(cfg.timeout_seconds.min(8)), discovered)
+}
+
+pub fn physical_only(reason: String) -> Inventory {
+    let mut view = Inventory::from_system(physical(8));
+    view.notices.push(reason);
+    view
+}
+
+fn probe_with(
+    cfg: &Config,
+    system: anyhow::Result<Vec<Physical>>,
+    discovered: impl FnOnce(&Inventory),
+) -> Inventory {
+    let mut view = Inventory::from_system(system);
     discovered(&view);
     match collect::scan(cfg, None) {
         Ok(scan) => {
             view.notices.extend(scan.warning);
             for device in scan.devices {
-                view.attach(collect::read(cfg, device, None));
+                #[cfg(target_os = "linux")]
+                if linux::excluded(std::path::Path::new("/sys"), &device.path) {
+                    continue;
+                }
+                let capture = collect::read(cfg, device, None);
+                #[cfg(target_os = "linux")]
+                linux::attach(&mut view, capture, std::path::Path::new("/sys"));
+                #[cfg(not(target_os = "linux"))]
+                view.attach(capture);
             }
         }
         Err(e) => view.notices.push(format!("SMART 枚举失败。{e:#}")),

@@ -1,7 +1,7 @@
-use super::{Ui, picker::picker, plot::plot, style::*};
+use super::{Ui, loading, picker::picker, plot::plot, style::*};
 use diskdelta::app::{
     Command, Level, Overview, Tab, metric,
-    overview::{Details, DiskRow, DriveRow, Live, MetricRow},
+    overview::{DetailNotice, Details, DiskRow, DriveRow, Live, MetricRow},
     trend::Trend,
 };
 use nsh_core::prelude::*;
@@ -97,9 +97,9 @@ pub(super) fn saved(ui: Ui, data: Overview, compact: bool) -> View {
         let rows = col()
             .gap(px(4.))
             .children(saved.disks.into_iter().map(|d| disk_row(ui, d, compact)));
-        let list = card().p(px(7.));
+        let list = card().test_id("saved-disks").p(px(7.));
         out = out.child(if count > 3 {
-            list.child(scroll().h(px(225.)).child(rows))
+            list.child(scroll().key("saved-disks").h(px(225.)).child(rows))
         } else {
             list.child(rows)
         });
@@ -123,12 +123,117 @@ pub(super) fn saved(ui: Ui, data: Overview, compact: bool) -> View {
         );
     }
     if let Some(d) = saved.selected {
-        out = out.child(details(ui, d, data.trend, data.metrics, data.truncated));
+        // Consume the initial model once. Later selections only rebuild the
+        // inside of this card; the saved list stays mounted on completion.
+        let initial = stored(Some((d, data.trend, data.metrics, data.truncated)));
+        out = out.child(
+            view()
+                .flex_col()
+                .flex_none()
+                .test_id("disk-details")
+                .child(dynamic(move || {
+                    let id = ui.displayed.get()?;
+                    let (d, trend, metrics, truncated) = initial
+                        .with(Option::take)
+                        .filter(|(d, ..)| d.id == id)
+                        .or_else(|| {
+                            ui.session.with(|s| {
+                                let diskdelta::app::Content::Overview(data) = s.screen().content
+                                else {
+                                    return None;
+                                };
+                                Some((
+                                    data.saved.selected?,
+                                    data.trend,
+                                    data.metrics,
+                                    data.truncated,
+                                ))
+                            })
+                        })?;
+                    Some(
+                        details(ui, d, trend, metrics, truncated)
+                            .disabled(move || ui.detail.get().is_some())
+                            .pointer_events(move || {
+                                if ui.detail.get().is_some() {
+                                    PointerEvents::None
+                                } else {
+                                    PointerEvents::Auto
+                                }
+                            }),
+                    )
+                }))
+                .child(detail_mask(ui)),
+        );
     }
     out
 }
 
+fn detail_mask(ui: Ui) -> impl IntoElement {
+    let cover = || {
+        view()
+            .absolute()
+            .inset(px(0.))
+            .z_index(2)
+            .rounded(px(14.))
+            .items_center()
+            .flex_col()
+            .pt(px(48.))
+            .bg(rgba(0xffffffbf))
+            .on_press(|| {})
+            .focusable(false)
+    };
+    dynamic(move || {
+        let displayed = ui.displayed.get()?;
+        ui.detail.get().map(|status| match status {
+            DetailNotice::Loading(id) => {
+                loading::loading_mask("detail-loading", &format!("正在读取盘 {id}…"))
+                    .rounded(px(14.))
+            }
+            DetailNotice::Failed(id, message) => cover()
+                .test_id("detail-error")
+                .px(px(24.))
+                .pt(px(18.))
+                .child(
+                    col()
+                        .bg(DANGER_BG)
+                        .border_1()
+                        .border_color(DANGER)
+                        .rounded(px(10.))
+                        .p(px(14.))
+                        .w_full()
+                        .child(
+                            line()
+                                .child(danger(format!(
+                                    "无法读取盘 {id}，下方仍为盘 {displayed} 的数据"
+                                )))
+                                .child(spacer())
+                                .child(ui.action(
+                                    "返回",
+                                    Command::ShowDisk(Tab::Overview, Some(displayed)),
+                                    true,
+                                ))
+                                .child(ui.action(
+                                    "重试",
+                                    Command::ShowDisk(Tab::Overview, Some(id)),
+                                    true,
+                                )),
+                        )
+                        .child(
+                            scroll()
+                                .max_h(px(82.))
+                                .child(body(message).text_color(DANGER).selectable(true)),
+                        ),
+                ),
+        })
+    })
+}
+
 fn disk_row(ui: Ui, d: DiskRow, compact: bool) -> impl IntoElement {
+    let selected = move || {
+        ui.detail
+            .get()
+            .map_or_else(|| ui.displayed.get() == Some(d.id), |n| n.disk() == d.id)
+    };
     let date = |name: &str, at: String| {
         // Keep the date and time together. The tooltip includes the UTC offset.
         let short = at
@@ -147,13 +252,14 @@ fn disk_row(ui: Ui, d: DiskRow, compact: bool) -> impl IntoElement {
             )
     };
     target()
-        .selected(d.selected)
+        .test_id(&format!("saved-disk-{}", d.id))
+        .selected(selected)
         .flex_row()
         .gap(px(if compact { 10. } else { 18. }))
         .justify_start()
         .px(px(12.))
         .py(px(12.))
-        .bg(if d.selected { WASH } else { rgb(0xffffff) })
+        .bg(move || if selected() { WASH } else { rgb(0xffffff) })
         .hover(|v| v.bg(rgb(0xecf5f6)))
         .on_press(move || ui.send(Command::ShowDisk(Tab::Overview, Some(d.id))))
         .child(
@@ -161,7 +267,7 @@ fn disk_row(ui: Ui, d: DiskRow, compact: bool) -> impl IntoElement {
                 .w(px(3.))
                 .h(px(33.))
                 .rounded(px(2.))
-                .bg(if d.selected { ACCENT } else { LINE }),
+                .bg(move || if selected() { ACCENT } else { LINE }),
         )
         .child(
             col()
@@ -233,14 +339,14 @@ fn details(ui: Ui, d: Details, trend: Option<Trend>, show_metrics: bool, truncat
                             .font_weight(FontWeight::BOLD),
                     )
                     .child(muted(t.unit.clone()))
-                    .child(t.latest_issue.clone().map(|s| tag(s, Level::Error)))
                     .child(muted(format!("最近有效于 {}", t.at)).tabular_nums())
                     .child(spacer())
                     .child(picker("趋势指标", t.key.clone(), items, move |key| {
                         ui.send(Command::Metric(key))
                     })),
             )
-            .child(plot(t))
+            .child(t.latest_issue.clone().map(|s| notice(s, Level::Error)))
+            .child(plot(t, ui.plot_width))
             .when(truncated, |v| {
                 v.child(muted("展示最近 120 次采集，完整历史可在快照对比中查看。"))
             });

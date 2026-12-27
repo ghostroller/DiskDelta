@@ -132,8 +132,16 @@ jobs:
           }
           ./scripts/package-windows.ps1
           # Test real resolution from an unrelated working directory.
-          $unpacked = Join-Path $env:RUNNER_TEMP 'DiskDelta portable'
+          # An elevated doctor must run from an administrator-controlled directory.
+          $user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          $elevated = $user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $root = if ($elevated) { $env:ProgramFiles } else { $env:RUNNER_TEMP }
+          $unpacked = Join-Path $root ("DiskDelta portable " + [guid]::NewGuid().ToString('N'))
           Expand-Archive -Path 'dist/DiskDelta-*-windows-x86_64.zip' -DestinationPath $unpacked
+          if ($elevated) {
+            icacls $unpacked /setowner '*S-1-5-32-544' /T /Q
+            if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the isolated package directory' }
+          }
           $diagnostics = & (Join-Path $unpacked 'diskdelta.exe') --data-dir $unpacked doctor
           $tool = Join-Path $unpacked 'smartctl.exe'
           if ($LASTEXITCODE -ne 0 -or !($diagnostics -like "*$tool*smartctl 7.5*")) {

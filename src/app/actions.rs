@@ -1,6 +1,6 @@
 //! Explicit desktop operations run in the paired CLI, including registration.
 //! The GUI can exit while a one-shot check continues to its normal commit.
-use super::Source;
+use super::{Source, Tab};
 use crate::control::{Outcome, Reply};
 use anyhow::{Context as _, Result, ensure};
 use std::{
@@ -24,6 +24,13 @@ pub enum Task {
 }
 
 impl Task {
+    pub(super) fn tab(self) -> Tab {
+        match self {
+            Self::Check => Tab::Overview,
+            _ => Tab::Settings,
+        }
+    }
+
     fn changes_schedule(self) -> bool {
         matches!(self, Self::Install | Self::Uninstall)
     }
@@ -107,6 +114,19 @@ fn execute_request(source: &Source, task: Task) -> Result<Reply> {
     ensure!(!source.offline, "回放模式禁止实机操作");
     let path = paired_cli()?;
     #[cfg(windows)]
+    if matches!(task, Task::Check | Task::Flush) && protected_write(source) {
+        use crate::control::windows::DataWrite;
+        return windows::write_data(
+            &path,
+            &source.dir,
+            if task == Task::Check {
+                DataWrite::Check
+            } else {
+                DataWrite::Flush
+            },
+        );
+    }
+    #[cfg(windows)]
     if let Some(change) =
         crate::control::windows::ScheduleChange::from_command(Some(task.command()))
     {
@@ -118,6 +138,32 @@ fn execute_request(source: &Source, task: Task) -> Result<Reply> {
         return windows::change_schedule(&path, &source.dir, change);
     }
     perform(source, task, |action| invoke(&path, source, action))
+}
+
+#[cfg(windows)]
+fn protected_write(source: &Source) -> bool {
+    !source.offline
+        && crate::protection::is_machine_dir(&source.dir)
+        && !crate::schedule::is_windows_admin().unwrap_or(false)
+}
+
+pub(super) fn save_frequency(
+    source: &Source,
+    previous: crate::config::Frequency,
+    new: crate::config::Frequency,
+) -> Result<()> {
+    ensure!(!source.offline, "回放模式禁止保存设置");
+    #[cfg(windows)]
+    if crate::protection::is_machine_dir(&source.dir) {
+        if protected_write(source) {
+            let op = crate::control::windows::DataWrite::Frequency { previous, new };
+            let reply = windows::write_data(&paired_cli()?, &source.dir, op)?;
+            ensure!(reply.outcome == Outcome::Done, "{}", reply.lines.join(" "));
+            return Ok(());
+        }
+        crate::protection::prepare(&source.dir)?;
+    }
+    new.save(&source.dir, previous)
 }
 
 pub struct Feedback {
@@ -204,6 +250,12 @@ impl Actions {
         self.feedback = None;
     }
 
+    pub(super) fn leave(&mut self, tab: Tab) {
+        if self.feedback().is_some_and(|f| f.task.tab() == tab) {
+            self.dismiss();
+        }
+    }
+
     pub fn confirmation(&self) -> Option<Task> {
         self.confirmation.as_ref().map(|c| c.task)
     }
@@ -220,7 +272,7 @@ impl Actions {
 
     /// A limited account might not see SYSTEM tasks. On Windows, present the
     /// expected targets and let the authorized CLI perform both checks.
-    pub fn request(&mut self, source: &Source, task: Task) {
+    pub fn request(&mut self, source: &Source, task: Task, wake: Option<i64>) {
         if source.offline || self.busy() || self.confirmation.is_some() {
             return;
         }
@@ -230,6 +282,25 @@ impl Actions {
             return;
         }
         match task {
+            #[cfg(windows)]
+            Task::Check | Task::Flush if protected_write(source) => {
+                let description = if task == Task::Check {
+                    "本次将读取硬盘及系统日志，保存检查记录并按需投递通知。"
+                } else {
+                    "本次将补发通知并更新投递记录。"
+                };
+                let mut lines = vec![description.into(),
+                    "系统数据目录受保护。确认后 Windows UAC 仅授权配套 CLI 执行本次操作，主窗口保持普通权限。".into(),
+                    format!("目录    {}", source.dir.display())];
+                if let Ok(path) = paired_cli() {
+                    lines.push(format!("程序    {}", path.display()));
+                }
+                self.confirmation = Some(Confirmation {
+                    task,
+                    source: source.clone(),
+                    lines,
+                });
+            }
             Task::Install | Task::Uninstall => {
                 let mut lines = if task == Task::Install {
                     vec![
@@ -237,13 +308,20 @@ impl Actions {
                             .into(),
                     ]
                 } else {
-                    vec!["将移除开机检查、定时检查和登录补发。配置、历史和待发通知都会保留。".into(),
+                    vec!["将移除系统检查和通知补发计划。配置、历史和待发通知都会保留。".into(),
                          "授权后会逐项核对下方程序和数据目录。任务不完整、目标不匹配或无法核实时，均会阻止卸载。".into()]
                 };
+                if task == Task::Install
+                    && let Some(minutes) = wake
+                {
+                    lines.push(format!("按当前配置，系统每 {minutes} 分钟唤起一次 CLI，仅对到期或新发现的盘读取 SMART。"));
+                }
                 #[cfg(windows)]
                 {
                     if task == Task::Install {
-                        lines.push("开机检查、每半小时检查和登录补发将以 SYSTEM 运行。".into());
+                        lines.push(
+                            "开机检查、定时检查以及登录和解锁时的通知补发将以 SYSTEM 运行。".into(),
+                        );
                     }
                     lines.push("确认后如需授权，Windows UAC 仅为下方 CLI 请求管理员权限，主窗口权限保持不变。".into());
                 }
@@ -328,7 +406,7 @@ impl Actions {
 
 pub fn permission_hint() -> &'static str {
     if cfg!(windows) {
-        "确认安装或卸载后，Windows 会按需请求管理员授权，仅供配套 CLI 执行本次操作。查询结果受当前权限限制。"
+        "更改计划或写入受保护的系统数据时，Windows 按需仅授权配套 CLI。查询结果受当前权限限制。"
     } else if cfg!(target_os = "macos") {
         "系统计划需要管理员权限。可在终端用 sudo 运行配套 CLI 的 schedule 命令，并检查系统通知授权。"
     } else {
@@ -357,6 +435,24 @@ mod tests {
                 rx,
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn notices_belong_to_one_tab_and_leave_does_not_cancel_a_worker() {
+        for (task, tab) in [
+            (Task::Doctor, Tab::Settings),
+            (Task::Status, Tab::Settings),
+            (Task::Check, Tab::Overview),
+        ] {
+            let mut actions = completed(task, Reply::new(Outcome::Done, vec!["检测结果".into()]));
+            actions.leave(tab);
+            assert_eq!(actions.running().unwrap().tab(), tab);
+            actions.receive();
+            actions.leave(Tab::History);
+            assert_eq!(actions.feedback().unwrap().task.tab(), tab);
+            actions.leave(tab);
+            assert!(actions.feedback().is_none());
         }
     }
 
@@ -393,7 +489,7 @@ mod tests {
             Task::Flush,
         ] {
             let mut actions = Actions::default();
-            actions.request(&source, task);
+            actions.request(&source, task, None);
             assert!(!actions.busy() && actions.confirmation().is_none());
             assert!(perform(&source, task, |_| panic!("attempted real operation")).is_err());
         }
@@ -462,7 +558,7 @@ mod tests {
     fn uninstall_confirmation_needs_no_task_visibility_and_rejects_stale_directories() {
         for cancel in [true, false] {
             let mut actions = Actions::default();
-            actions.request(&source(), Task::Uninstall);
+            actions.request(&source(), Task::Uninstall, None);
             assert_eq!(actions.confirmation(), Some(Task::Uninstall));
             assert!(!actions.busy());
             let preview = actions.confirmation_lines().join("\n");
@@ -485,7 +581,8 @@ mod tests {
     #[test]
     fn cancelled_or_stale_confirmation_never_starts_a_command() {
         let mut install = Actions::default();
-        install.request(&source(), Task::Install);
+        install.request(&source(), Task::Install, Some(5));
+        assert!(install.confirmation_lines().join("").contains("每 5 分钟"));
         assert_eq!(install.confirmation(), Some(Task::Install));
         let mut remove = completed(
             Task::PreviewUninstall,
@@ -494,14 +591,14 @@ mod tests {
         remove.receive();
         assert_eq!(remove.confirmation(), Some(Task::Uninstall));
         for mut actions in [install, remove] {
-            actions.request(&source(), Task::Doctor);
+            actions.request(&source(), Task::Doctor, None);
             assert!(!actions.busy());
             actions.cancel();
             actions.confirm(&source());
             assert!(actions.confirmation().is_none() && !actions.busy());
         }
         let mut actions = Actions::default();
-        actions.request(&source(), Task::Install);
+        actions.request(&source(), Task::Install, None);
         actions.confirm(&Source {
             dir: "目录 2".into(),
             offline: false,
@@ -520,7 +617,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        actions.request(&source(), Task::Doctor);
+        actions.request(&source(), Task::Doctor, None);
         assert_eq!(actions.running(), Some(Task::Check));
         assert!(!actions.receive());
         drop(sender);

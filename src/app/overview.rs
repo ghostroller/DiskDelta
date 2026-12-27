@@ -24,11 +24,7 @@ pub struct MetricRow {
 
 /// Reuse the shared SMART rules. Prior readings are never inferred from the
 /// system preview or from an older occupant of the same device path.
-pub(super) fn metric_evidence(
-    key: &str,
-    reading: &Reading,
-    previous: Option<&Metric>,
-) -> (Level, String) {
+fn metric_evidence(key: &str, reading: &Reading, previous: Option<&Metric>) -> (Level, String) {
     let (explanation, abnormal) = analysis::explain(key, previous, &reading.metrics);
     let current = &reading.metrics[key];
     let reset = previous.is_some_and(|old| {
@@ -48,6 +44,74 @@ pub(super) fn metric_evidence(
     (level, explanation)
 }
 
+/// The table and graph must agree even when a counter has just reappeared.
+/// Walk the visible history newest first, stopping at the first actual value.
+/// A difference across a gap is evidence of risk, never a measured interval.
+pub(super) fn saved_metric_evidence(
+    key: &str,
+    snapshot: &Snapshot,
+    older: &[Snapshot],
+) -> (Level, String) {
+    let reading = &snapshot.reading;
+    if !analysis::cumulative(key) {
+        let old = older
+            .first()
+            .filter(|s| {
+                !reading.coverage_gap
+                    && s.valid
+                    && s.reading.valid()
+                    && snapshot.disk.is_some()
+                    && s.disk == snapshot.disk
+                    && s.at < snapshot.at
+                    && s.id < snapshot.id
+            })
+            .and_then(|s| s.reading.metrics.get(key));
+        return metric_evidence(key, reading, old);
+    }
+
+    let current = &reading.metrics[key];
+    let mut gap = reading
+        .coverage_gap
+        .then_some("同路径有待确认超时，采集覆盖缺口");
+    let mut newer = snapshot;
+    for prior in older {
+        if snapshot.disk.is_none() || prior.disk != snapshot.disk {
+            return (Level::Warning, "硬盘身份不同或待确认，中断比较".into());
+        }
+        if prior.id >= newer.id || prior.at >= newer.at {
+            return (Level::Warning, "时间未前进，中断比较".into());
+        }
+        newer = prior;
+        if !prior.valid || !prior.reading.valid() {
+            gap.get_or_insert("采集无效");
+            continue;
+        }
+        let Some(old) = prior.reading.metrics.get(key) else {
+            gap = Some("字段缺失");
+            continue;
+        };
+        if old.unit != current.unit {
+            return (Level::Warning, "单位变化，中断比较".into());
+        }
+        if let Some(cause) = gap {
+            if old.value < current.value
+                && let Some(note) = analysis::interrupted_growth(key, cause)
+            {
+                let diff = current.value.abs_diff(old.value);
+                return (Level::Error, format!("首尾差值 +{diff}，{note}"));
+            }
+            if old.value == current.value {
+                break;
+            }
+        }
+        return metric_evidence(key, reading, Some(old));
+    }
+    match gap {
+        Some(cause) => (Level::Warning, format!("区间内{cause}，无法确定期间增量")),
+        None => metric_evidence(key, reading, None),
+    }
+}
+
 pub(super) fn reading_level(r: &Reading) -> Level {
     if !r.warnings.is_empty()
         || (r.valid()
@@ -61,13 +125,12 @@ pub(super) fn reading_level(r: &Reading) -> Level {
     }
 }
 
-fn metrics(reading: &Reading, previous: Option<&Reading>) -> Vec<MetricRow> {
+fn metrics(reading: &Reading, evidence: impl Fn(&str) -> (Level, String)) -> Vec<MetricRow> {
     reading
         .metrics
         .iter()
         .map(|(key, m)| {
-            let old = previous.and_then(|r| r.metrics.get(key));
-            let (level, explanation) = metric_evidence(key, reading, old);
+            let (level, explanation) = evidence(key);
             MetricRow {
                 key: key.clone(),
                 name: metric(key).into(),
@@ -170,7 +233,9 @@ fn drive_row(drive: &Drive, index: usize, busy: bool, expanded: bool) -> DriveRo
             )
         }),
         detail: details.map(|r| r.detail.clone()).unwrap_or_default(),
-        metrics: details.map(|r| metrics(r, None)).unwrap_or_default(),
+        metrics: details
+            .map(|r| metrics(r, |key| metric_evidence(key, r, None)))
+            .unwrap_or_default(),
     }
 }
 
@@ -182,6 +247,32 @@ pub struct Saved {
     pub unconfirmed: Vec<String>,
     pub unconfirmed_levels: Vec<Level>,
     pub selected: Option<Details>,
+    pub detail_notice: Option<DetailNotice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailNotice {
+    Loading(i64),
+    Failed(i64, String),
+}
+
+impl DetailNotice {
+    pub fn disk(&self) -> i64 {
+        match self {
+            Self::Loading(id) | Self::Failed(id, _) => *id,
+        }
+    }
+}
+
+pub(super) fn detail_notice(page: &Page) -> Option<DetailNotice> {
+    let disk = page.selected?;
+    if page.reading_disk() {
+        Some(DetailNotice::Loading(disk))
+    } else {
+        page.detail_error
+            .as_ref()
+            .map(|e| DetailNotice::Failed(disk, e.clone()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +345,7 @@ pub(super) fn saved(page: &Page, offline: bool, target: Option<u32>) -> Saved {
             )
         })
         .unzip();
+    let displayed = page.displayed_disk();
     Saved {
         notices,
         scan_problem: home.last.as_ref().is_some_and(|r| !r.problem.is_empty()),
@@ -267,8 +359,9 @@ pub(super) fn saved(page: &Page, offline: bool, target: Option<u32>) -> Saved {
         selected: home
             .disks
             .iter()
-            .find(|d| page.selected == Some(d.disk.id))
+            .find(|d| displayed == Some(d.disk.id))
             .map(|d| details(d, target, &page.history)),
+        detail_notice: detail_notice(page),
     }
 }
 
@@ -348,22 +441,15 @@ fn details(d: &DiskView, target: Option<u32>, history: &[Snapshot]) -> Details {
     // The last valid readings can be older than the decision being explained.
     let (metrics_title, metrics) = match &d.valid {
         Some(snapshot) => {
-            let previous = history
-                .windows(2)
-                .find(|p| p[0].id == snapshot.id)
-                .map(|p| &p[1])
-                .filter(|old| {
-                    old.valid
-                        && old.reading.valid()
-                        && snapshot.disk.is_some()
-                        && old.disk == snapshot.disk
-                        && old.at < snapshot.at
-                        && old.id < snapshot.id
-                        && !snapshot.reading.coverage_gap
-                });
+            let older = history
+                .iter()
+                .position(|s| s.id == snapshot.id)
+                .map_or(&[][..], |index| &history[index + 1..]);
             (
                 format!("最近有效快照 #{}    {}", snapshot.id, local(snapshot.at)),
-                metrics(&snapshot.reading, previous.map(|old| &old.reading)),
+                metrics(&snapshot.reading, |key| {
+                    saved_metric_evidence(key, snapshot, older)
+                }),
             )
         }
         None => ("没有有效指标".into(), vec![]),
@@ -637,6 +723,46 @@ mod tests {
             watch_fields: [("media_errors".into(), "count".into())].into(),
             alert: Some("另一条提醒".into()),
         }
+    }
+
+    #[test]
+    fn returning_error_counter_marks_both_the_current_metric_and_saved_reason() {
+        let mut d = disk();
+        let mut current = d.valid.clone().unwrap();
+        current.at = 30;
+        current
+            .reading
+            .metrics
+            .get_mut("media_errors")
+            .unwrap()
+            .value = 27;
+        let mut first = current.clone();
+        first.id = 1;
+        first.at = 10;
+        first.reading.metrics.get_mut("media_errors").unwrap().value = 0;
+        let mut missing = first.clone();
+        missing.id = 2;
+        missing.at = 20;
+        missing.reading.metrics = [("temperature".into(), Metric::default())].into();
+        current.reason = "media_errors 0 → 27 count，首尾差值 +27，区间内字段缺失".into();
+        d.latest = current.clone();
+        d.valid = Some(current.clone());
+        let history = [current, missing, first];
+        let result = details(&d, None, &history);
+        let row = &result.metrics[0];
+        assert_eq!(row.level, Level::Error);
+        assert_eq!(result.reason_levels, [Level::Error]);
+        assert!(row.explanation.contains("首尾差值 +27"));
+        assert!(row.explanation.contains("字段缺失"));
+        assert!(row.explanation.contains("无法确定期间增量"));
+        for phrase in ["历史存量", "新增", "次/小时"] {
+            assert!(!row.explanation.contains(phrase));
+        }
+
+        // The previous value can be outside the bounded overview history.
+        let limited = details(&d, None, &history[..2]);
+        assert_eq!(limited.metrics[0].level, Level::Warning);
+        assert!(limited.metrics[0].explanation.contains("无法确定期间增量"));
     }
 
     #[test]

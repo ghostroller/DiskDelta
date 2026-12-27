@@ -40,6 +40,7 @@ pub struct Screen {
     pub dialog: Option<Dialog>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub run: String,
     pub outcome: &'static str,
@@ -68,7 +69,9 @@ pub struct Overview {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub protection: Option<Result<(), String>>,
     pub cli: Option<String>,
     pub values: Result<Vec<(&'static str, String)>, String>,
     pub collector: Option<(String, String)>,
@@ -77,8 +80,11 @@ pub struct Settings {
     pub queue: Result<i64, String>,
     pub queue_level: Level,
     pub can_flush: bool,
+    pub wake_minutes: Option<i64>,
+    pub saved: Option<(Level, String)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub title: String,
     pub lines: Vec<String>,
@@ -87,7 +93,10 @@ pub struct Notice {
     pub running: bool,
 }
 
+#[derive(Clone, PartialEq)]
 pub enum Dialog {
+    Reading,
+    Frequency(super::FrequencyForm),
     Confirm {
         title: &'static str,
         lines: Vec<String>,
@@ -142,6 +151,7 @@ impl Session {
         let feedback = self
             .tasks
             .running()
+            .filter(|task| task.tab() == tab)
             .map(|task| Notice {
                 title: format!("正在执行{}…", task.label()),
                 lines: Vec::new(),
@@ -150,25 +160,43 @@ impl Session {
                 running: true,
             })
             .or_else(|| {
-                self.tasks.feedback().map(|result| Notice {
-                    title: result.title.clone(),
-                    lines: result.lines.clone(),
-                    level: result.outcome.into(),
-                    // A failed change may be followed by successful status
-                    // lines. Only the first diagnostic describes the failure.
-                    highlight_first: result.outcome == Outcome::Failed
-                        && matches!(
-                            result.task,
-                            Task::Install | Task::Uninstall | Task::PreviewUninstall | Task::Status
-                        ),
+                self.tasks
+                    .feedback()
+                    .filter(|result| result.task.tab() == tab)
+                    .map(|result| Notice {
+                        title: result.title.clone(),
+                        lines: result.lines.clone(),
+                        level: result.outcome.into(),
+                        // A failed change may be followed by successful status
+                        // lines. Only the first diagnostic describes the failure.
+                        highlight_first: result.outcome == Outcome::Failed
+                            && matches!(
+                                result.task,
+                                Task::Install
+                                    | Task::Uninstall
+                                    | Task::PreviewUninstall
+                                    | Task::Status
+                                    | Task::Doctor
+                            ),
+                        running: false,
+                    })
+            })
+            .or_else(|| {
+                self.read_error.as_ref().map(|e| Notice {
+                    title: "读取失败，仍显示上次结果".into(),
+                    lines: vec![e.clone()],
+                    level: Level::Error,
                     running: false,
+                    highlight_first: true,
                 })
             });
         Screen {
             tab,
             dir: self.source.dir.clone(),
             offline,
-            can_switch: !self.tasks.busy() && self.tasks.confirmation().is_none(),
+            can_switch: !self.tasks.busy()
+                && self.tasks.confirmation().is_none()
+                && self.frequency.form.is_none(),
             can_check: self.allowed(Task::Check),
             preview,
             summary,
@@ -179,6 +207,9 @@ impl Session {
     }
 
     fn dialog(&self) -> Option<Dialog> {
+        if let Some(form) = &self.frequency.form {
+            return Some(Dialog::Frequency(form.clone()));
+        }
         if let Some(task) = self.tasks.confirmation() {
             let mut lines = self.tasks.confirmation_lines().to_vec();
             if !cfg!(windows) {
@@ -190,11 +221,9 @@ impl Session {
                 removal: task == Task::Uninstall,
             });
         }
-        self.filter.evidence?;
-        let read = self.loaded.as_ref()?;
-        let raw = match &read.page {
-            Ok(p) => p.evidence.as_deref()?,
-            Err(e) => e.as_str(),
+        let raw = match self.raw.as_ref()? {
+            super::Raw::Reading(_) => return Some(Dialog::Reading),
+            super::Raw::Ready(raw) => raw,
         };
         let start = boundary(raw, self.raw_offset);
         let end = boundary(raw, self.raw_offset + RAW_BYTES);
@@ -229,6 +258,17 @@ impl Session {
                 None => Err("未能读取配置，请刷新".into()),
             };
             return Content::Settings(Settings {
+                protection: read.protection.clone(),
+                wake_minutes: read
+                    .config
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|cfg| crate::config::Frequency::from(cfg).wake_minutes()),
+                saved: if self.loading() == Some(super::Loading::Config) {
+                    None
+                } else {
+                    self.frequency.saved.clone()
+                },
                 cli: actions::paired_cli().ok().map(|p| p.display().to_string()),
                 values,
                 collector: read
@@ -295,7 +335,7 @@ impl Session {
                 truncated: page.more,
             }))
         } else {
-            Content::Records(Box::new(records::records(page, &self.filter)))
+            Content::Records(Box::new(records::records(page, &self.applied)))
         }
     }
 }

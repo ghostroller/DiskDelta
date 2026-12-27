@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use diskdelta::control::{self, Outcome, Reply};
-use diskdelta::{alerts, collect, config, db, engine, events, history, notify, schedule};
+use diskdelta::{collect, config, db, engine, events, history, notify, schedule};
 use std::{
     fs,
     io::{self, Write},
@@ -31,6 +31,19 @@ enum Action {
         #[cfg(windows)]
         #[arg(long, hide = true)]
         schedule_reply: Option<u128>,
+        #[cfg(windows)]
+        #[arg(long, hide = true, conflicts_with = "schedule_reply")]
+        data_reply: Option<u128>,
+        #[cfg(windows)]
+        #[arg(long, hide = true, num_args = 6, requires = "data_reply")]
+        minutes: Vec<i64>,
+    },
+    /// 只读核对系统计划使用的目录、文件和采集器权限
+    #[cfg(windows)]
+    Security {
+        /// 仅在系统默认目录不存在时，以受保护权限创建它
+        #[arg(long)]
+        initialize: bool,
     },
     /// 立即执行一次检查，正常时静默
     Check {
@@ -84,6 +97,16 @@ enum Action {
 }
 
 fn data_file(dir: &Path, offline: bool) -> Result<PathBuf> {
+    #[cfg(windows)]
+    if diskdelta::protection::is_machine_dir(dir) {
+        ensure!(!offline, "离线回放请用 --data-dir 指定独立可写目录");
+        ensure!(
+            schedule::is_windows_admin()?,
+            "写入系统数据目录需要管理员权限"
+        );
+        diskdelta::protection::prepare(dir)?;
+        return Ok(dir.join("diskdelta.sqlite"));
+    }
     fs::create_dir_all(dir)
         .with_context(|| format!("无法创建 {}，请检查权限或使用 --data-dir", dir.display()))?;
     Ok(dir.join(if offline {
@@ -137,7 +160,14 @@ fn mark_manual(lock: &fs::File, file: &Path) {
     }
 }
 
-fn lock(file: &Path, boot: bool) -> Result<Option<(fs::File, bool)>> {
+enum LockMode {
+    SkipIfBusy,
+    Boot,
+    #[cfg(windows)]
+    Delivery,
+}
+
+fn lock(file: &Path, mode: LockMode) -> Result<Option<(fs::File, bool)>> {
     let path = file.with_extension("lock");
     let lock = fs::File::options()
         .read(true)
@@ -146,11 +176,15 @@ fn lock(file: &Path, boot: bool) -> Result<Option<(fs::File, bool)>> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("无法打开检查锁，请确认 {} 的读写权限", path.display()))?;
-    let before = boot.then(|| lock_time(&lock, &path)).flatten();
+    let before = matches!(mode, LockMode::Boot)
+        .then(|| lock_time(&lock, &path))
+        .flatten();
     let began = SystemTime::now();
     let manual_committed = match lock.try_lock() {
         Ok(()) => false,
-        Err(std::fs::TryLockError::WouldBlock) if boot => {
+        // A login/unlock is a one-off opportunity. Wait for an overlapping
+        // check, then reread the queue under the same exclusive writer lock.
+        Err(std::fs::TryLockError::WouldBlock) if !matches!(mode, LockMode::SkipIfBusy) => {
             lock.lock()?;
             matches!((before,lock_time(&lock,&path)), (Some(old),Some(new))
                 if old != new && (began..=SystemTime::now()).contains(&new))
@@ -183,8 +217,10 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
     }
     let lines = match op {
         Some("check" | "flush") => {
+            #[cfg(windows)]
+            guard_custom_write(dir)?;
             let file = data_file(dir, false)?;
-            let Some((guard, _)) = lock(&file, false)? else {
+            let Some((guard, _)) = lock(&file, LockMode::SkipIfBusy)? else {
                 return Ok(Reply::new(
                     Outcome::Skipped,
                     vec!["已有检查或通知补发正在运行，本次已跳过".into()],
@@ -192,20 +228,30 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
             };
             let mut db = open(&file)?;
             if op == Some("flush") {
-                return control::flush(&db, notify::send);
+                return control::flush_with_delivery(&db, |db| notify::flush(db, dir));
             }
-            let cfg = config::Config::read(dir)?;
-            return control::check(
+            let cfg = collection_config(dir)?;
+            return control::check_with_delivery(
                 &mut db,
                 |db| {
                     engine::check(db, &cfg, "manual", None)?;
                     mark_manual(&guard, &file);
                     Ok(())
                 },
-                notify::send,
+                |db| notify::flush(db, dir),
             );
         }
-        Some("doctor") => config::diagnostics(&config::Config::read(dir)?, dir)?,
+        Some("doctor") => {
+            let report = config::diagnostics(&collection_config(dir)?, dir)?;
+            return Ok(Reply::new(
+                if report.warnings {
+                    Outcome::Partial
+                } else {
+                    Outcome::Done
+                },
+                report.lines,
+            ));
+        }
         #[cfg(windows)]
         Some("status") => return windows_schedule_status(dir, None),
         #[cfg(not(windows))]
@@ -218,6 +264,57 @@ fn desktop(cli: &Cli, version: Option<&str>, op: Option<&str>) -> Result<Reply> 
         _ => anyhow::bail!("缺少操作名称或操作不受支持"),
     };
     Ok(Reply::new(Outcome::Done, lines))
+}
+
+#[cfg(windows)]
+fn guard_custom_write(dir: &Path) -> Result<()> {
+    use diskdelta::protection;
+    if schedule::is_windows_admin()? && !protection::is_machine_dir(dir) {
+        protection::prepare(dir)?;
+    }
+    Ok(())
+}
+
+fn collection_config(dir: &Path) -> Result<config::Config> {
+    #[cfg(windows)]
+    if schedule::is_windows_admin()? || diskdelta::protection::is_machine_dir(dir) {
+        return diskdelta::protection::protected_config(dir);
+    }
+    config::Config::read(dir)
+}
+
+#[cfg(windows)]
+fn write_machine_data(mut cli: Cli) -> Result<Reply> {
+    use control::windows::DataWrite;
+    use diskdelta::protection;
+    let Action::Desktop {
+        version,
+        op,
+        minutes,
+        ..
+    } = &cli.action
+    else {
+        unreachable!()
+    };
+    ensure!(
+        version.as_deref() == Some(env!("CARGO_PKG_VERSION")),
+        "桌面与 CLI 版本不匹配"
+    );
+    ensure!(
+        !cli.offline && cli.data_dir.is_none(),
+        "授权写入只支持默认系统目录，不接受离线或自选路径"
+    );
+    let write = DataWrite::decode(op.as_deref(), minutes)?;
+    ensure!(schedule::is_windows_admin()?, "未获得系统目录写入授权");
+    let dir = protection::machine_dir()?;
+    if let DataWrite::Frequency { previous, new } = write {
+        protection::prepare(&dir)?;
+        new.save(&dir, previous)?;
+        protection::storage(&dir)?;
+        return Ok(Reply::new(Outcome::Done, vec!["检查频率已保存".into()]));
+    }
+    cli.data_dir = Some(dir);
+    desktop(&cli, version.as_deref(), op.as_deref())
 }
 
 /// Both elevated and already-administrative desktop calls follow the same
@@ -286,8 +383,15 @@ fn main() -> Result<()> {
         op,
         #[cfg(windows)]
         schedule_reply,
+        #[cfg(windows)]
+        data_reply,
+        ..
     } = &cli.action
     {
+        #[cfg(windows)]
+        if let Some(id) = data_reply {
+            return control::windows::reply_to_change(*id, || write_machine_data(cli));
+        }
         #[cfg(windows)]
         if let Some(id) = schedule_reply {
             return control::windows::reply_to_change(*id, || {
@@ -307,6 +411,24 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    #[cfg(windows)]
+    if let Action::Security { initialize } = cli.action {
+        use diskdelta::protection;
+        ensure!(!cli.offline, "离线回放不检查本机权限");
+        let dir = if initialize {
+            ensure!(cli.data_dir.is_none(), "只允许初始化默认系统目录");
+            protection::program(&std::env::current_exe()?)?;
+            protection::initialize()?
+        } else {
+            cli.data_dir.unwrap_or(protection::machine_dir()?)
+        };
+        protection::storage(&dir)?;
+        println!("数据目录和现有数据文件权限已核实    {}", dir.display());
+        protection::program(&std::env::current_exe()?)?;
+        protection::protected_config(&dir)?;
+        println!("CLI 和 smartctl 的路径及权限已核实");
+        return Ok(());
+    }
     let dir = cli.data_dir.unwrap_or_else(config::default_dir);
     if let Action::Schedule(action) = cli.action {
         ensure!(!cli.offline, "回放模式禁止更改调度");
@@ -314,11 +436,15 @@ fn main() -> Result<()> {
     }
     if matches!(cli.action, Action::Doctor | Action::Devices) {
         ensure!(!cli.offline, "离线模式禁止调用系统采集工具");
-        let cfg = config::Config::read(&dir)?;
         if matches!(cli.action, Action::Doctor) {
-            return config::doctor(&cfg, &dir);
+            return config::doctor(&collection_config(&dir)?, &dir);
         }
-        let view = diskdelta::inventory::probe(&cfg, |_| {});
+        let view = match collection_config(&dir) {
+            Ok(cfg) => diskdelta::inventory::probe(&cfg, |_| {}),
+            Err(error) => diskdelta::inventory::physical_only(format!(
+                "无法使用采集器，仅显示物理盘。{error:#}"
+            )),
+        };
         for notice in &view.notices {
             eprintln!("{notice}");
         }
@@ -353,22 +479,58 @@ fn main() -> Result<()> {
             ),
         "离线检查需指定 --replay"
     );
-    let file = data_file(&dir, cli.offline || replay)?;
+    #[cfg(windows)]
+    if !replay && matches!(cli.action, Action::Check { .. } | Action::Flush) {
+        guard_custom_write(&dir)?;
+    }
+    #[cfg(windows)]
+    let readonly = !cli.offline
+        && !replay
+        && !matches!(cli.action, Action::Check { .. } | Action::Flush)
+        && diskdelta::protection::is_machine_dir(&dir)
+        && !schedule::is_windows_admin()?;
+    #[cfg(not(windows))]
+    let readonly = false;
+    let file = if readonly {
+        dir.join("diskdelta.sqlite")
+    } else {
+        data_file(&dir, cli.offline || replay)?
+    };
     let boot = matches!(&cli.action, Action::Check { trigger, .. } if trigger == "boot");
     let requested_at = (boot && !replay).then(|| chrono::Utc::now().timestamp());
     let guard = if matches!(cli.action, Action::Check { .. } | Action::Flush) {
-        let Some(lock) = lock(&file, boot)? else {
+        let mode = match cli.action {
+            #[cfg(windows)]
+            Action::Flush => LockMode::Delivery,
+            _ if boot => LockMode::Boot,
+            _ => LockMode::SkipIfBusy,
+        };
+        let Some(lock) = lock(&file, mode)? else {
             return Ok(());
         };
         Some(lock)
     } else {
         None
     };
-    let mut db = open(&file)?;
+    let mut db = if readonly {
+        diskdelta::query::open(&dir, false)?
+    } else {
+        open(&file)?
+    };
     match cli.action {
         Action::Check { replay, trigger } => {
-            let cfg = config::Config::read(&dir)?;
+            let cfg = if replay.is_some() {
+                config::Config::read(&dir)?
+            } else {
+                collection_config(&dir)?
+            };
             let input = replay.as_deref().map(collect::Replay::load).transpose()?;
+            if trigger == "timer"
+                && input.is_none()
+                && !diskdelta::cadence::timer_needs_work(&db, chrono::Local::now())?
+            {
+                return Ok(());
+            }
             let previous = db.query_row(
                 "SELECT coalesce((SELECT max(id) FROM runs),0),
                         coalesce((SELECT max(id) FROM notifications),0)",
@@ -390,14 +552,14 @@ fn main() -> Result<()> {
             }
             let messages = diagnostics(&db, previous);
             if input.is_none()
-                && let Err(e) = alerts::flush(&db, notify::send)
+                && let Err(e) = notify::flush(&db, &dir)
             {
                 let _ = writeln!(io::stderr().lock(), "通知暂未投递，下次重试。{e:#}");
             }
             result?;
             messages?;
         }
-        Action::Flush => alerts::flush(&db, notify::send)?,
+        Action::Flush => notify::flush(&db, &dir)?,
         Action::Schedule(_) => unreachable!(),
         Action::Events { disk } => events::list(&db, disk)?,
         Action::History { disk } => history::list(&db, disk)?,
@@ -422,6 +584,8 @@ fn main() -> Result<()> {
             }
         }
         Action::Doctor | Action::Devices | Action::Desktop { .. } => unreachable!(),
+        #[cfg(windows)]
+        Action::Security { .. } => unreachable!(),
     }
     Ok(())
 }

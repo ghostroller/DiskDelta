@@ -881,6 +881,69 @@ fn bare_exit_three_is_standby_only_when_the_query_requested_it() {
 }
 
 #[test]
+fn custom_cadence_rechecks_only_due_drives_after_sleep_and_usb_standby() {
+    let lab = Lab::new();
+    let sata = json!({"path":"bridge","kind":"sat","raw":{
+        "model_name":"SATA via USB","serial_number":"BRIDGED",
+        "user_capacity":{"bytes":1024},"smart_status":{"passed":true},
+        "ata_smart_attributes":{"table":[{"id":5,"name":"Reallocated_Sector_Ct","raw":{"value":0}}]}
+    }});
+    let asleep = json!({"path":"bridge","kind":"sat","exit":3,
+                         "raw":{"power_mode":{"string":"STANDBY"}}});
+    let pair = |errors, external: &Value| vec![drive("a", "A", errors), external.clone()];
+    lab.check(0, pair(0, &sata));
+    std::fs::write(
+        lab.0.path().join("config.toml"),
+        "normal_minutes=45\nwatch_minutes=15\nretry_minutes=10\n",
+    )
+    .unwrap();
+    // Saving alone does not rewrite previously committed deadlines.
+    lab.tick(2700, "timer", pair(0, &sata));
+    assert_eq!(lab.query::<i64>("SELECT count(*) FROM snapshots"), 2);
+
+    lab.check(3600, pair(1, &sata));
+    assert_eq!(
+        lab.query::<i64>("SELECT due FROM disks WHERE watch=1"),
+        4500
+    );
+    assert_eq!(
+        lab.query::<i64>("SELECT due FROM disks WHERE watch=0"),
+        6300
+    );
+    // A single timer after a long pause reads each overdue path just once.
+    lab.tick(18004, "timer", pair(1, &asleep));
+    assert_eq!(lab.query::<i64>("SELECT count(*) FROM snapshots"), 6);
+    assert_eq!(
+        lab.query::<i64>("SELECT due FROM disks WHERE watch=1"),
+        18900
+    );
+    assert_eq!(
+        lab.query::<i64>("SELECT retry_at FROM slots WHERE path='bridge'"),
+        18600
+    );
+    assert!(lab.run(&["status"]).contains("休眠跳过"));
+
+    for at in [18005, 18300, 18599] {
+        lab.tick(at, "timer", pair(1, &sata));
+    }
+    assert_eq!(lab.query::<i64>("SELECT count(*) FROM snapshots"), 6);
+    lab.tick(18600, "timer", pair(1, &sata));
+    lab.tick(18900, "timer", pair(1, &sata));
+    assert_eq!(
+        lab.query::<String>(
+            "SELECT group_concat(path) FROM (SELECT path FROM snapshots WHERE id>6 ORDER BY id)"
+        ),
+        "bridge,a"
+    );
+    assert_eq!(lab.query::<i64>("SELECT count(*) FROM disks"), 2);
+    assert_eq!(
+        lab.query::<i64>("SELECT due FROM disks WHERE watch=0"),
+        21300
+    );
+    assert_eq!(lab.query::<i64>("SELECT count(retry_at) FROM slots"), 0);
+}
+
+#[test]
 fn standby_and_no_identity_retain_history_without_confirming_recovery() {
     let l = Lab::new();
     l.check(0, vec![drive("a", "A", 0)]);

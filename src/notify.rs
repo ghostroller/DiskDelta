@@ -1,10 +1,31 @@
 //! Deliver only to the logged-in local console. The caller retains failed deliveries.
 #[cfg(unix)]
 use crate::process::checked;
-use anyhow::{Result, ensure};
+use anyhow::Result;
+#[cfg(any(unix, test))]
+use anyhow::ensure;
 #[cfg(any(unix, test))]
 use std::process::Command;
 
+#[cfg(windows)]
+mod console;
+#[cfg(windows)]
+pub mod popup;
+
+/// Called only by live checks and explicit delivery, under the CLI's writer lock.
+pub fn flush(db: &rusqlite::Connection, dir: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        crate::alerts::flush_popup(db, |ids| popup::show(dir, ids))
+    }
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        crate::alerts::flush(db, send)
+    }
+}
+
+#[cfg(any(unix, test))]
 fn summary(body: &str) -> String {
     // Keep the device/time and final advice. A long diagnostic must not exceed
     // the platform's argument limit and block the entire notification queue.
@@ -20,42 +41,36 @@ fn summary(body: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
+#[cfg(unix)]
 pub fn send(body: &str) -> Result<()> {
     let text = summary(body);
-    #[cfg(windows)]
-    {
-        windows(&text)
-    }
-    #[cfg(unix)]
-    {
-        let caller: u32 = checked(Command::new("/usr/bin/id").arg("-u"))?
-            .trim()
-            .parse()?;
-        #[cfg(target_os = "macos")]
-        let mut cmd = {
-            use std::os::unix::fs::MetadataExt;
-            mac_command(caller, std::fs::metadata("/dev/console")?.uid(), &text)?
-        };
-        #[cfg(target_os = "linux")]
-        let mut cmd = {
-            let session = checked(Command::new("/usr/bin/loginctl").args([
-                "show-seat",
-                "seat0",
-                "-p",
-                "ActiveSession",
-                "--value",
-            ]))?;
-            let session = session.trim();
-            ensure!(
-                !session.is_empty() && !session.starts_with('-'),
-                "无活动桌面会话"
-            );
-            let info = checked(Command::new("/usr/bin/loginctl").args(["show-session", session]))?;
-            linux_command(caller, &info, &text)?
-        };
-        checked(&mut cmd)?;
-        Ok(())
-    }
+    let caller: u32 = checked(Command::new("/usr/bin/id").arg("-u"))?
+        .trim()
+        .parse()?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        use std::os::unix::fs::MetadataExt;
+        mac_command(caller, std::fs::metadata("/dev/console")?.uid(), &text)?
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let session = checked(Command::new("/usr/bin/loginctl").args([
+            "show-seat",
+            "seat0",
+            "-p",
+            "ActiveSession",
+            "--value",
+        ]))?;
+        let session = session.trim();
+        ensure!(
+            !session.is_empty() && !session.starts_with('-'),
+            "无活动桌面会话"
+        );
+        let info = checked(Command::new("/usr/bin/loginctl").args(["show-session", session]))?;
+        linux_command(caller, &info, &text)?
+    };
+    checked(&mut cmd)?;
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -134,54 +149,6 @@ fn linux_command(caller: u32, info: &str, text: &str) -> Result<Command> {
             .replace('>', "&gt;"),
     );
     Ok(cmd)
-}
-
-#[cfg(windows)]
-fn windows(text: &str) -> Result<()> {
-    use windows_sys::Win32::{
-        System::RemoteDesktop::{
-            WTS_CURRENT_SERVER_HANDLE as LOCAL, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-            WTSQuerySessionInformationW, WTSSendMessageW, WTSUserName,
-        },
-        UI::WindowsAndMessaging::MB_ICONWARNING,
-    };
-    // SAFETY: on success WTS allocates the username buffer. Inspect its first
-    // UTF-16 code unit only inside the reported length, then free it exactly once.
-    unsafe {
-        let session = WTSGetActiveConsoleSessionId();
-        ensure!(session != u32::MAX, "无活动控制台会话");
-        let mut name = std::ptr::null_mut();
-        let mut bytes = 0;
-        if WTSQuerySessionInformationW(LOCAL, session, WTSUserName, &mut name, &mut bytes) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        ensure!(!name.is_null(), "未登录");
-        let logged_in = bytes >= 2 && *name != 0;
-        WTSFreeMemory(name.cast());
-        ensure!(logged_in, "未登录");
-
-        let title: Vec<u16> = "DiskDelta\0".encode_utf16().collect();
-        let message: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        let mut response = 0;
-        // WTS takes byte lengths excluding the terminator. bWait=FALSE exits
-        // as soon as Windows accepts the message, without waiting for input.
-        if WTSSendMessageW(
-            LOCAL,
-            session,
-            title.as_ptr(),
-            (title.len() - 1) as u32 * 2,
-            message.as_ptr(),
-            (message.len() - 1) as u32 * 2,
-            MB_ICONWARNING,
-            60,
-            &mut response,
-            0,
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

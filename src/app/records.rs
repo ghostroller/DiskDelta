@@ -10,7 +10,7 @@ use crate::{
     query::{Event, Snapshot},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Records {
     pub disks: Vec<(Option<i64>, String)>,
     pub selected: Option<i64>,
@@ -18,14 +18,14 @@ pub struct Records {
     pub rows: Rows,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pager {
     pub label: String,
     pub previous: bool,
     pub next: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rows {
     History {
         comparison: Option<Comparison>,
@@ -37,7 +37,7 @@ pub enum Rows {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comparison {
     pub mode: usize,
     pub manual: bool,
@@ -50,7 +50,7 @@ pub struct Comparison {
     pub changes: Vec<Change>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub key: String,
     pub name: String,
@@ -63,7 +63,7 @@ pub struct Change {
     pub level: Level,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRow {
     pub id: i64,
     pub heading: String,
@@ -79,7 +79,7 @@ pub struct SnapshotRow {
     pub endpoints: Option<[bool; 2]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventRow {
     pub heading: String,
     pub level: Level,
@@ -87,6 +87,7 @@ pub struct EventRow {
     pub summary: String,
     pub source: String,
     pub key: String,
+    pub context: Option<(String, Level)>,
     pub warning: Option<String>,
     pub advice: Option<&'static str>,
     pub scan: Option<i64>,
@@ -131,6 +132,7 @@ pub(super) fn records(page: &Page, filter: &Filter) -> Records {
                     },
                     source: String::new(),
                     key: String::new(),
+                    context: None,
                     warning: gaps.then(|| run.log_gap.clone()),
                     advice: None,
                     scan: (!gaps).then_some(run.id),
@@ -283,8 +285,16 @@ fn event(e: &Event) -> EventRow {
         .disk
         .map_or_else(|| "主机或控制器，未归盘".into(), |id| format!("盘 {id}"));
     let discovery = e.discovery();
+    let physical = e
+        .hint
+        .as_deref()
+        .and_then(|path| path.strip_prefix("/dev/pd"))
+        .and_then(|index| index.parse::<u32>().ok())
+        .filter(|_| e.source.starts_with("System/"))
+        .map(|index| format!("Windows 物理盘 {index}（事件发生时）"));
     let source = [
         e.source.as_str(),
+        physical.as_deref().unwrap_or_default(),
         e.hint.as_deref().unwrap_or_default(),
         e.serial.as_deref().unwrap_or_default(),
         &discovery,
@@ -300,6 +310,16 @@ fn event(e: &Event) -> EventRow {
         summary: e.summary.clone(),
         source,
         key: e.key.clone(),
+        context: e.context.as_ref().map(|c| {
+            (
+                c.caption(),
+                if c.warning {
+                    Level::Warning
+                } else {
+                    Level::Neutral
+                },
+            )
+        }),
         warning: (!e.correction.is_empty()).then(|| {
             let original = e
                 .original_disk
@@ -309,8 +329,13 @@ fn event(e: &Event) -> EventRow {
                 .map_or_else(|| "运行编号未知".into(), |run| format!("运行 #{run}"));
             format!("原归属{original}    {corrected} 更正    {}", e.correction)
         }),
-        advice: matches!(e.kind.as_str(), "Timeout" | "Reset")
-            .then_some("建议检查链路、供电和控制器。"),
+        advice: if e.source.eq_ignore_ascii_case("System/UASPStor #129") {
+            Some("USB 存储链路重置。请检查硬盘盒、线材、接口和供电，端口号无法单独确认硬盘身份。")
+        } else if matches!(e.kind.as_str(), "Timeout" | "Reset" | "Io") {
+            Some("建议结合相近时间的 SMART 快照，检查链路、供电和控制器。")
+        } else {
+            None
+        },
         scan: None,
     }
 }
@@ -355,6 +380,25 @@ mod tests {
             });
             assert_eq!(row.level, level);
         }
+    }
+
+    #[test]
+    fn system_disk_index_and_raid_port_do_not_become_diskdelta_ids() {
+        let disk = event(&Event {
+            source: "System/disk #153".into(),
+            hint: Some("/dev/pd2".into()),
+            kind: "Timeout".into(),
+            ..Default::default()
+        });
+        assert!(disk.heading.contains("未归盘"));
+        assert!(disk.source.contains("Windows 物理盘 2") && disk.source.contains("/dev/pd2"));
+        let usb = event(&Event {
+            source: "System/UASPStor #129".into(),
+            kind: "Reset".into(),
+            ..Default::default()
+        });
+        assert!(usb.heading.contains("未归盘") && usb.advice.unwrap().contains("USB"));
+        assert!(!usb.source.contains("物理盘"));
     }
 
     #[test]

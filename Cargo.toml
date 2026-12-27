@@ -1,6 +1,6 @@
 [package]
 name = "diskdelta"
-version = "0.2.4"
+version = "0.2.9"
 edition = "2024"
 rust-version = "1.89"
 
@@ -19,10 +19,7 @@ required-features = ["gui"]
 [features]
 app = [
     "rusqlite/blob",
-    "windows-sys/Win32_Security_Authorization",
-    "windows-sys/Win32_System_Com",
     "windows-sys/Win32_System_Registry",
-    "windows-sys/Win32_UI_Shell",
 ]
 gui = ["app", "dep:nsh-core", "dep:nsh-base", "dep:nsh-platform-windows", "dep:nsh-platform-macos", "dep:nsh-platform-linux"]
 gui-tests = ["gui", "dep:nsh-engine", "dep:nsh-testing"]
@@ -48,15 +45,22 @@ roxmltree = "0.20"
 nsh-platform-windows = { version = "=0.11.0", optional = true, default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ProcessSnapshotting",
+    "Win32_System_Environment",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

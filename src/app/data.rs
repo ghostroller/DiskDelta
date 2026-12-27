@@ -2,7 +2,10 @@
 //! handles survive between updates. Only explicit commands reload the data.
 use crate::query::{self, *};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
@@ -40,7 +43,6 @@ pub struct Filter {
     pub pair: [Option<i64>; 2],
     pub mode: usize,
     pub event_view: usize,
-    pub evidence: Option<Evidence>,
 }
 
 impl Filter {
@@ -53,6 +55,7 @@ impl Filter {
     }
 }
 pub const PAGE: usize = 25;
+const TREND_LIMIT: usize = 120;
 
 // The first seek key freezes the automatic pair as new snapshots arrive.
 // An explicit refresh clears the keys, even if the newest ID is unchanged.
@@ -63,26 +66,123 @@ struct Scope {
     mode: usize,
 }
 
+// A selection belongs to this exact overview. A refresh, tab change or
+// directory change drops its receiver together with the old page.
+struct DiskRead {
+    disk: i64,
+    result: mpsc::Receiver<Result<Vec<Snapshot>>>,
+}
+
+impl DiskRead {
+    fn start(source: &Source, row: &DiskView) -> Self {
+        let source = source.clone();
+        let disk = row.disk.id;
+        let latest = row.latest.id;
+        let (send, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Anchor history to the displayed row. A scheduled check may have
+            // appended snapshots since the overview was last refreshed.
+            let history = query::open(&source.dir, source.offline).and_then(|db| {
+                let history =
+                    query::history(&db, Some(disk), PageStart::through(latest), TREND_LIMIT + 1)?;
+                anyhow::ensure!(
+                    history.first().is_some_and(|s| s.id == latest),
+                    "找不到对应的快照，请刷新总览"
+                );
+                Ok(history)
+            });
+            let _ = send.send(history);
+        });
+        Self { disk, result }
+    }
+}
+
 #[derive(Default)]
 pub struct Page {
     pub home: Overview,
     pub selected: Option<i64>,
     pub history: Vec<Snapshot>,
-    pub comparison: Option<Result<Comparison>>,
+    disk_read: Option<DiskRead>,
+    pub detail_error: Option<String>,
+    pub comparison: Option<Result<Arc<Comparison>>>,
     scope: Option<Scope>,
     pub events: Vec<Event>,
     pub runs: Vec<Run>,
-    pub evidence: Option<String>,
     pub more: bool,
     pub current: Option<PageStart>,
     pub next: Option<PageStart>,
 }
 
 impl Page {
-    // Move only a successful comparison to the next worker. Drop raw output,
-    // the previous history page and the overview before spawning it.
-    pub fn reuse(self, source: &Source, f: &Filter) -> Option<Comparison> {
-        let scope = self.scope?;
+    pub fn reading_disk(&self) -> bool {
+        self.disk_read.is_some()
+    }
+
+    // Selection is an intent. Only a completed read may replace the
+    // snapshot set, its disk label and the truncation flag together.
+    pub fn displayed_disk(&self) -> Option<i64> {
+        if self.reading_disk() || self.detail_error.is_some() {
+            self.history.first().and_then(|s| s.disk)
+        } else {
+            self.selected
+        }
+    }
+
+    pub fn select_disk(&mut self, source: &Source, disk: i64) -> bool {
+        let Some(row) = self.home.disks.iter().find(|d| d.disk.id == disk) else {
+            return false;
+        };
+        if self.selected == Some(disk) && self.detail_error.is_none() {
+            return false;
+        }
+        let already_displayed = self.displayed_disk() == Some(disk);
+        self.selected = Some(disk);
+        self.detail_error = None;
+        if already_displayed {
+            self.disk_read = None;
+            return true;
+        }
+        // Keep at most one detail query running for this page. Further clicks
+        // update the selection immediately; only the last one needs a query.
+        self.disk_read
+            .get_or_insert_with(|| DiskRead::start(source, row));
+        true
+    }
+
+    pub fn poll_disk(&mut self, source: &Source) -> bool {
+        let Some(read) = &self.disk_read else {
+            return false;
+        };
+        let result = match read.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("读取线程中断")),
+        };
+        if self.selected != Some(read.disk) {
+            self.disk_read = self
+                .home
+                .disks
+                .iter()
+                .find(|d| Some(d.disk.id) == self.selected)
+                .map(|row| DiskRead::start(source, row));
+            return false;
+        }
+        self.disk_read = None;
+        match result {
+            Ok(mut history) => {
+                self.more = history.len() > TREND_LIMIT;
+                history.truncate(TREND_LIMIT);
+                self.history = history;
+            }
+            Err(error) => self.detail_error = Some(format!("{error:#}")),
+        }
+        true
+    }
+
+    // The displayed page stays in place while the worker reads the next
+    // page. Share just the matching successful comparison, never a DB handle.
+    pub fn reuse(&self, source: &Source, f: &Filter) -> Option<Arc<Comparison>> {
+        let scope = self.scope.as_ref()?;
         if f.tab == Tab::History
             && !f.unconfirmed
             && self.selected == f.disk
@@ -91,14 +191,14 @@ impl Page {
             && f.pair == scope.pair
             && f.mode == scope.mode
         {
-            self.comparison?.ok()
+            self.comparison.as_ref()?.as_ref().ok().cloned()
         } else {
             None
         }
     }
 }
 
-pub fn load(source: &Source, f: &Filter, previous: Option<Comparison>) -> Result<Page> {
+pub fn load(source: &Source, f: &Filter, previous: Option<Arc<Comparison>>) -> Result<Page> {
     let db = query::open(&source.dir, source.offline)?;
     query::consistent(&db, |db| {
         let mut home = query::overview(db)?;
@@ -115,7 +215,7 @@ pub fn load(source: &Source, f: &Filter, previous: Option<Comparison>) -> Result
             ..Default::default()
         };
         let n = match f.tab {
-            Tab::Overview => 120,
+            Tab::Overview => TREND_LIMIT,
             _ => PAGE,
         };
         let start = match f.pages.last() {
@@ -139,9 +239,11 @@ pub fn load(source: &Source, f: &Filter, previous: Option<Comparison>) -> Result
                             [Some(a), Some(b)] => Ok([a, b]),
                             _ => f.pages.first().unwrap_or(&start).latest_pair(db, id),
                         };
-                        selection.and_then(|[a, b]| {
-                            query::compare(db, id, Some(a), Some(b), f.mode == 1, f.mode == 2)
-                        })
+                        selection
+                            .and_then(|[a, b]| {
+                                query::compare(db, id, Some(a), Some(b), f.mode == 1, f.mode == 2)
+                            })
+                            .map(Arc::new)
                     });
                 }
             }
@@ -185,10 +287,6 @@ pub fn load(source: &Source, f: &Filter, previous: Option<Comparison>) -> Result
                 mode: f.mode,
             });
         }
-        data.evidence = f
-            .evidence
-            .map(|source| query::evidence_text(db, source))
-            .transpose()?;
         Ok(data)
     })
 }

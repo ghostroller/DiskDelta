@@ -50,6 +50,62 @@ fn windows_schedule_reply_crosses_processes_and_enforces_desktop_guards() -> Res
     Ok(())
 }
 
+#[cfg(all(windows, feature = "app"))]
+#[test]
+fn protected_writes_reject_arbitrary_paths_offline_and_malformed_requests() -> Result<()> {
+    use diskdelta::control::windows::{DataWrite, channel::Channel};
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("not-a-system-directory");
+    for (op, offline, values, expected) in [
+        ("check", false, false, "自选路径"),
+        ("flush", true, false, "离线"),
+        ("frequency", false, true, "自选路径"),
+        ("frequency", true, true, "离线"),
+    ] {
+        let channel = Channel::create()?;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskdelta"));
+        if offline {
+            cmd.arg("--offline");
+        } else {
+            cmd.arg("--data-dir").arg(&dir);
+        }
+        cmd.args(["desktop", VERSION, op, "--data-reply"])
+            .arg(channel.id.to_string());
+        if values {
+            cmd.args(["--minutes", "360", "30", "60", "45", "15", "10"]);
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let reply = channel.receive()?;
+        assert_eq!(reply.outcome, Outcome::Failed);
+        assert!(reply.lines.join("").contains(expected));
+        assert!(!dir.exists());
+    }
+    let valid = [360, 30, 60, 45, 15, 10];
+    assert_eq!(
+        DataWrite::decode(Some("frequency"), &valid)?.arguments(),
+        "frequency --minutes 360 30 60 45 15 10"
+    );
+    for op in [
+        "install",
+        "check",
+        "flush",
+        "uninstall",
+        "preview-uninstall",
+        "status",
+    ] {
+        assert!(DataWrite::decode(Some(op), &valid).is_err());
+    }
+    for values in [
+        [360, 30, 60, 45, 100, 10],
+        [0, 30, 60, 45, 15, 10],
+        [360, 30, 60, 45, 15, 10081],
+    ] {
+        assert!(DataWrite::decode(Some("frequency"), &values).is_err());
+    }
+    Ok(())
+}
+
 fn desktop(dir: &Path, args: &[&str]) -> Reply {
     let output = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
         .arg("--data-dir")
@@ -109,6 +165,22 @@ fn contention_skips_both_writers_and_invalid_config_cannot_claim_a_run() -> Resu
     fs::write(dir.join("config.toml"), "watch_minutes = 0")?;
     let lock = fs::File::create(dir.join("diskdelta.lock"))?;
     lock.lock()?;
+    // Elevated Windows runners cannot use an untrusted temp directory for
+    // live writes. The guard must reject the request before touching the lock.
+    #[cfg(windows)]
+    if diskdelta::schedule::is_windows_admin()?
+        && (diskdelta::protection::storage(dir).is_err()
+            || diskdelta::protection::program(Path::new(env!("CARGO_BIN_EXE_diskdelta"))).is_err())
+    {
+        for op in ["check", "flush"] {
+            let reply = desktop(dir, &[VERSION, op]);
+            assert_eq!(reply.outcome, Outcome::Failed);
+            assert!(reply.lines.join("").contains("权限检查"));
+            assert_eq!(reply.run, None);
+        }
+        assert!(!dir.join("diskdelta.sqlite").exists());
+        return Ok(());
+    }
     for op in ["check", "flush"] {
         let r = desktop(dir, &[VERSION, op]);
         assert_eq!(r.outcome, Outcome::Skipped);
@@ -153,8 +225,23 @@ esac
         ),
     )?;
     let ok = desktop(dir, &[VERSION, "doctor"]);
-    assert_eq!(ok.outcome, Outcome::Done);
+    let optional_missing = ok.lines.iter().any(|s| s.starts_with("缺少"));
+    assert_eq!(
+        ok.outcome,
+        if optional_missing {
+            Outcome::Partial
+        } else {
+            Outcome::Done
+        }
+    );
     assert!(ok.lines.join("").contains("扫描发现 1 个设备路径"));
+    fs::write(
+        &tool,
+        "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'synthetic 1'; else echo '{\"devices\":[{\"name\":\"fake\"}]}'; echo 'partial scan' >&2; exit 2; fi\n",
+    )?;
+    let partial = desktop(dir, &[VERSION, "doctor"]);
+    assert_eq!(partial.outcome, Outcome::Partial);
+    assert!(partial.lines.join("").contains("partial scan"));
     fs::write(
         dir.join("config.toml"),
         "smartctl = '/definitely-missing/diskdelta-smartctl-fixture'",
@@ -313,6 +400,32 @@ fn one_batch_does_not_claim_to_have_delivered_the_entire_queue() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn scheduled_flush_waits_for_the_current_writer_then_reopens_the_queue() -> Result<()> {
+    // The protected path check intentionally rejects live writes in a
+    // user-owned temp folder when running as an elevated test runner.
+    if diskdelta::schedule::is_windows_admin()? {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let writer = fs::File::create(dir.join("diskdelta.lock"))?;
+    writer.lock()?;
+    let mut flush = Command::new(env!("CARGO_BIN_EXE_diskdelta"))
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("flush")
+        .spawn()?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(flush.try_wait()?.is_none());
+    assert!(!dir.join("diskdelta.sqlite").exists());
+    drop(writer);
+    assert!(flush.wait()?.success());
+    assert!(dir.join("diskdelta.sqlite").exists());
+    Ok(())
+}
+
 #[test]
 fn closing_the_desktop_reply_pipe_does_not_crash_the_paired_cli() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -332,6 +445,14 @@ fn closing_the_desktop_reply_pipe_does_not_crash_the_paired_cli() -> Result<()> 
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    #[cfg(windows)]
+    if diskdelta::schedule::is_windows_admin()? {
+        // The target does not exist. A privileged caller cannot create an
+        // arbitrary directory through the desktop protocol.
+        assert!(!dir.exists());
+        assert_eq!(desktop(&dir, &[VERSION, "flush"]).outcome, Outcome::Failed);
+        return Ok(());
+    }
     assert!(dir.join("diskdelta.sqlite").is_file());
     assert_eq!(desktop(&dir, &[VERSION, "flush"]).outcome, Outcome::Done);
     Ok(())

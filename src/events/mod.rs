@@ -1,3 +1,4 @@
+mod attachments;
 mod linux;
 mod macos;
 mod paths;
@@ -48,6 +49,11 @@ pub struct Batch {
     events: Vec<Event>,
     cursor: String,
     gaps: Vec<String>,
+    // Private migration progress. Replay data cannot supply a real cursor.
+    #[serde(skip)]
+    windows_uasp: Option<String>,
+    #[serde(skip)]
+    attachments: Vec<attachments::Annotation>,
 }
 
 pub fn read(db: &Connection, now: i64, replay: Option<&Replay>) -> Result<Batch> {
@@ -62,7 +68,14 @@ pub fn read(db: &Connection, now: i64, replay: Option<&Replay>) -> Result<Batch>
         )
         .optional()?;
     let result = match std::env::consts::OS {
-        "windows" => windows::read(cursor.as_deref(), now),
+        "windows" => windows::read(db, cursor.as_deref(), now).map(|mut batch| {
+            // A failure in optional diagnostic channels must never discard
+            // System records or alter coverage for SMART and I/O alerts.
+            if let Err(e) = attachments::collect(db, now, &mut batch) {
+                batch.gaps.push(format!("无法准备 Windows 设备线索。{e:#}"));
+            }
+            batch
+        }),
         "macos" => macos::read(cursor.as_deref(), now),
         _ => linux::read(cursor.as_deref(), now),
     };
@@ -209,11 +222,20 @@ pub fn ingest(
         }
     }
     paths::resolve(db, run, confirmed, lookup, &mut fresh)?;
+    attachments::store(db, batch.attachments)?;
     for id in corrected {
         reconcile_watch(db, id, now, cfg.normal_minutes)?;
     }
-    if !batch.cursor.is_empty() {
-        db.execute("INSERT INTO log_cursor VALUES(?,?) ON CONFLICT(source) DO UPDATE SET token=excluded.token",params![std::env::consts::OS,batch.cursor])?;
+    for (source, token) in [
+        (std::env::consts::OS, Some(batch.cursor)),
+        (windows::UASP_CURSOR, batch.windows_uasp),
+    ] {
+        if let Some(token) = token.filter(|s| !s.is_empty()) {
+            db.execute(
+                "INSERT INTO log_cursor VALUES(?,?) ON CONFLICT(source) DO UPDATE SET token=excluded.token",
+                params![source, token],
+            )?;
+        }
     }
     if !batch.gaps.is_empty() {
         batch.gaps.sort();
@@ -370,6 +392,9 @@ fn list_to(db: &Connection, disk: Option<i64>, out: &mut impl std::io::Write) ->
                 e.discovery(),
                 e.summary
             )?;
+            if let Some(context) = &e.context {
+                writeln!(out, "  {}", context.caption())?;
+            }
             if !e.correction.is_empty() {
                 writeln!(out, "  {}", e.correction)?;
             }

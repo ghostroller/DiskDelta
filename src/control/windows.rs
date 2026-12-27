@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Memory::{
 
 const CAPACITY: usize = 128 * 1024;
 
-/// The entire set of operations that may run through the UAC return channel.
+/// The entire set of operations that may run through the schedule reply channel.
 /// Removal always uses the target-verified desktop command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduleChange {
@@ -34,6 +34,60 @@ impl ScheduleChange {
         [Self::Install, Self::UninstallVerified]
             .into_iter()
             .find(|change| Some(change.command()) == command)
+    }
+}
+
+/// Writes are a separate protocol, scoped to ProgramData. There is no
+/// executable path, output file, arbitrary TOML or shell command in a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataWrite {
+    Check,
+    Flush,
+    Frequency {
+        previous: crate::config::Frequency,
+        new: crate::config::Frequency,
+    },
+}
+
+impl DataWrite {
+    pub fn decode(name: Option<&str>, minutes: &[i64]) -> Result<Self> {
+        let frequency = |v: &[i64]| crate::config::Frequency {
+            normal_minutes: v[0],
+            watch_minutes: v[1],
+            retry_minutes: v[2],
+        };
+        let op = match (name, minutes) {
+            (Some("check"), []) => Self::Check,
+            (Some("flush"), []) => Self::Flush,
+            (Some("frequency"), values) if values.len() == 6 => {
+                let previous = frequency(&values[..3]);
+                let new = frequency(&values[3..]);
+                previous.validate()?;
+                new.validate()?;
+                Self::Frequency { previous, new }
+            }
+            _ => anyhow::bail!("系统数据授权请求无效"),
+        };
+        Ok(op)
+    }
+
+    pub fn arguments(self) -> String {
+        match self {
+            Self::Check => "check".into(),
+            Self::Flush => "flush".into(),
+            Self::Frequency {
+                previous: a,
+                new: b,
+            } => format!(
+                "frequency --minutes {} {} {} {} {} {}",
+                a.normal_minutes,
+                a.watch_minutes,
+                a.retry_minutes,
+                b.normal_minutes,
+                b.watch_minutes,
+                b.retry_minutes
+            ),
+        }
     }
 }
 
@@ -70,7 +124,7 @@ pub fn reply_to_change(id: u128, change: impl FnOnce() -> Result<Reply>) -> Resu
     // SAFETY: the name is NUL terminated and valid for this call.
     let handle = unsafe { OpenFileMappingW(FILE_MAP_WRITE, 0, mapping_name.as_ptr()) };
     if handle.is_null() {
-        return Err(io::Error::last_os_error()).context("无法连接计划窗口，未更改计划");
+        return Err(io::Error::last_os_error()).context("无法连接授权窗口，未执行操作");
     }
     // SAFETY: we own this non-null handle.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -81,7 +135,7 @@ pub fn reply_to_change(id: u128, change: impl FnOnce() -> Result<Reply>) -> Resu
         if reply.outcome == Outcome::Done {
             reply.outcome = Outcome::Partial;
         }
-        reply.lines = vec!["详细结果过长，请用管理员权限重新查询计划状态。".into()];
+        reply.lines = vec!["详细结果过长，请刷新数据并核对操作结果。".into()];
         bytes = serde_json::to_vec(&reply)?;
     }
     ensure!(bytes.len() < CAPACITY, "计划变更结果超出容量");
@@ -185,7 +239,7 @@ pub mod channel {
             };
             let len = bytes.iter().position(|b| *b == 0).unwrap_or(CAPACITY);
             serde_json::from_slice(&bytes[..len])
-                .context("没有收到有效的计划变更结果，请核对配套 CLI 版本并重新查询计划")
+                .context("未收到有效结果，请核对配套 CLI 版本并刷新")
         }
     }
 

@@ -13,13 +13,12 @@ const TOP: f32 = 13.;
 const BOTTOM: f32 = 153.;
 const HEIGHT: f32 = 184.;
 
-pub(super) fn plot(trend: Trend) -> impl IntoElement {
+pub(super) fn plot(trend: Trend, width: Signal<f32>) -> impl IntoElement {
     let base = trend.base;
     let plottable = trend.plottable;
     let breaks = trend.breaks.len();
     let multiple = trend.samples.len() > 1;
     let data = stored(trend);
-    let width = signal(0_f32);
     let selected = signal(None::<i64>);
     let hovered = signal(None::<i64>);
     let pointer_x = stored(None::<f32>);

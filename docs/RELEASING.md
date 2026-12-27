@@ -4,9 +4,9 @@
 
 1. 在 `Cargo.toml`、`Cargo.lock` 中同步版本号，更新 README 中的下载示例，写好 `docs/releases/v<版本号>.md`。确认版本号和标签都未用过。
 2. 将代码合入 `main`。日常推送和合并请求会构建并检查安装包，不创建 Release。推送到 main 时保留三平台的 packages-* 构建产物 3 天，可登录 GitHub 下载试用。
-3. 在 GitHub 的 Actions → CI → Run workflow 选择 `main`，输入不带 v 的版本号。也可执行 `gh workflow run ci.yml --ref main -f version=0.2.4`。只需选择一种方式。
+3. 在 GitHub 的 Actions → CI → Run workflow 选择 `main`，输入不带 v 的版本号。也可执行 `gh workflow run ci.yml --ref main -f version=0.2.9`。只需选择一种方式。
 4. [CI](../.github/workflows/ci.yml) 在三个平台分别测试独立 CLI 与 GUI，构建并检查安装包。只有发布作业有仓库内容写权限。它检查版本和六个文件，生成 `SHA256SUMS.txt`，然后将 Release 标签指向本次受测提交。任一平台失败时不会执行发布作业。仓库为私有时下载需要对应访问权限。
-5. 用 `gh release view v0.2.4` 核对目标提交和附件。在空目录执行 `gh release download v0.2.4 -R ghostroller/DiskDelta`，然后在 Linux 上执行 `sha256sum -c SHA256SUMS.txt`，macOS 可使用 `shasum -a 256 -c SHA256SUMS.txt`。
+5. 用 `gh release view v0.2.9` 核对目标提交和附件。在空目录执行 `gh release download v0.2.9 -R ghostroller/DiskDelta`，然后在 Linux 上执行 `sha256sum -c SHA256SUMS.txt`，macOS 可使用 `shasum -a 256 -c SHA256SUMS.txt`。
 
 若构建失败，修复后重新触发。若上传时断网，先检查标签、草稿和附件。脚本不会覆盖已有标签。Windows 安装器未签名。macOS 的正式发布可配置 [Developer ID 签名与 Apple 公证](MACOS-SIGNING.md)。缺少全部凭据时只做应用临时签名，下载后仍可能触发安全提示。SHA-256 用于核对文件内容，不能替代发行者签名。
 

@@ -3,7 +3,8 @@
 use super::{Batch, Event, Kind};
 use crate::process;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, env, path::PathBuf, process::Command};
 
 const SCRIPT: &str = r#"
@@ -35,9 +36,22 @@ function Page([string]$filter, [bool]$reverse, [int]$limit, [bool]$details = $fa
         }
     } finally { $reader.Dispose() }
 }
+$previous = [long]$env:DD_PREVIOUS
+$end = [long]$env:DD_UASP_END
+if ($end -gt 0) {
+    $anchor = Page ('*[System[EventRecordID={0}]]' -f $end) $false 1
+    $rotated = !$anchor -or $anchor.time -ne [long]$env:DD_FILETIME
+    $rows = @()
+    if (!$rotated) {
+        $range = "EventRecordID > {0} and EventRecordID <= {1} and TimeCreated[@SystemTime >= '{2}']" -f $previous, $end, $env:DD_START
+        $ids = "EventID=129 and Provider[@Name='UASPStor' or @Name='UASPSTOR' or @Name='uaspstor']"
+        $rows = @(Page ('*[System[{0} and {1}]]' -f $range, $ids) $false ([int]$env:DD_LIMIT) $true)
+    }
+    @{record=$end; time=[long]$env:DD_FILETIME; rotated=$rotated; rows=$rows} | ConvertTo-Json -Compress -Depth 6
+    return
+}
 $head = Page '*' $true 1
 if (!$head) { throw 'System log has no records' }
-$previous = [long]$env:DD_PREVIOUS
 $rotated = $false
 if ($previous -gt 0) {
     $anchor = Page ('*[System[EventRecordID={0}]]' -f $previous) $false 1
@@ -57,6 +71,8 @@ $rows = @(Page ('*[System[{0} and ({1})]]' -f $range, $ids) $false ([int]$env:DD
 
 const EPOCH: i64 = 116444736000000000;
 const LIMIT: usize = 512;
+pub(super) const UASP_CURSOR: &str = "windows-uaspstor-129";
+const DONE: &str = "done";
 
 fn anchor(cursor: &str) -> Option<(i64, i64)> {
     let (record, time) = cursor.split_once(':')?;
@@ -65,8 +81,24 @@ fn anchor(cursor: &str) -> Option<(i64, i64)> {
     (id > 0 && filetime >= EPOCH).then_some((id, filetime))
 }
 
-pub(super) fn read(cursor: Option<&str>, now: i64) -> Result<Batch> {
-    read_with(cursor, now, process::checked)
+fn command(previous: i64, filetime: i64, start: i64, end: i64) -> Result<Command> {
+    let start = chrono::DateTime::from_timestamp(start, 0)
+        .context("Windows 日志查询时间越界")?
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let shell = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(shell);
+    cmd.args(["-NonInteractive", "-NoProfile", "-Command", SCRIPT])
+        .env("DD_PREVIOUS", previous.to_string())
+        .env("DD_FILETIME", filetime.to_string())
+        .env("DD_UASP_END", end.to_string())
+        .env("DD_LIMIT", (LIMIT + 1).to_string())
+        .env("DD_START", start);
+    Ok(cmd)
+}
+
+pub(super) fn read(db: &Connection, cursor: Option<&str>, now: i64) -> Result<Batch> {
+    read_both(db, cursor, now, process::checked)
 }
 
 fn read_with(
@@ -76,19 +108,12 @@ fn read_with(
 ) -> Result<Batch> {
     let cursor = cursor.filter(|s| !s.is_empty());
     let (previous, filetime) = cursor.and_then(anchor).unwrap_or_default();
-    let start = chrono::DateTime::from_timestamp(now.saturating_sub(86400), 0)
-        .context("Windows 首次日志查询时间越界")?
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let shell = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let raw = invoke(
-        Command::new(shell)
-            .args(["-NonInteractive", "-NoProfile", "-Command", SCRIPT])
-            .env("DD_PREVIOUS", previous.to_string())
-            .env("DD_FILETIME", filetime.to_string())
-            .env("DD_LIMIT", (LIMIT + 1).to_string())
-            .env("DD_START", start),
-    )
+    let raw = invoke(&mut command(
+        previous,
+        filetime,
+        now.saturating_sub(86400),
+        0,
+    )?)
     .context("Windows System 日志读取失败，请检查 PowerShell 及日志权限")?;
     let mut batch = parse(&raw, (previous, filetime))?;
     if cursor.is_some() && previous == 0 {
@@ -96,6 +121,126 @@ fn read_with(
             .gaps
             .push("System 日志游标无效，仅回查最近 24 小时".into());
     }
+    Ok(batch)
+}
+
+// v0.2.4 passed UASPStor #129 records while advancing the normal cursor. Freeze
+// the old high-water mark so a busy System log can never extend this repair.
+#[derive(Deserialize, Serialize)]
+struct Backfill {
+    start: i64,
+    end: i64,
+    filetime: i64,
+    after: i64,
+    failures: u8,
+}
+
+impl Backfill {
+    fn page(&self, invoke: impl FnOnce(&mut Command) -> Result<String>) -> Result<Option<Batch>> {
+        let raw = invoke(&mut command(
+            self.after,
+            self.filetime,
+            self.start,
+            self.end,
+        )?)?;
+        let page: Page = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+        if page.rotated {
+            return Ok(None);
+        }
+        ensure!(
+            (page.record, page.time) == (self.end, self.filetime),
+            "补读日志的终点已变化"
+        );
+        Ok(Some(parse_page(page, (self.after, 0))?))
+    }
+}
+
+fn read_both(
+    db: &Connection,
+    cursor: Option<&str>,
+    now: i64,
+    mut invoke: impl FnMut(&mut Command) -> Result<String>,
+) -> Result<Batch> {
+    // A second process gives the incremental read its full output and time
+    // budgets. A failed historical query never discards a good current page.
+    let mut batch = read_with(cursor, now, &mut invoke)?;
+    let saved: Option<String> = db
+        .query_row(
+            "SELECT token FROM log_cursor WHERE source=?",
+            [UASP_CURSOR],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if saved.as_deref() == Some(DONE) {
+        return Ok(batch);
+    }
+    batch.windows_uasp = Some(DONE.into());
+    let mut progress = if let Some(token) = saved {
+        let Ok(p) = serde_json::from_str::<Backfill>(&token) else {
+            batch.gaps.push("UASPStor 补读游标无效，已停止回查".into());
+            return Ok(batch);
+        };
+        p
+    } else {
+        let Some((end, filetime)) = cursor.and_then(anchor) else {
+            // Fresh installs already included UASPStor in the first 24 hours.
+            return Ok(batch);
+        };
+        let first: i64 = db
+            .query_row("SELECT at FROM runs ORDER BY id LIMIT 1", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(now);
+        Backfill {
+            start: first
+                .min(now)
+                .saturating_sub(86400)
+                .max(now.saturating_sub(7 * 86400)),
+            end,
+            filetime,
+            after: 0,
+            failures: 0,
+        }
+    };
+    if progress.after < 0 || progress.after >= progress.end || progress.filetime < EPOCH {
+        batch.gaps.push("UASPStor 补读范围无效，已停止回查".into());
+        return Ok(batch);
+    }
+    match progress.page(invoke) {
+        Ok(Some(history)) => {
+            batch.events.extend(history.events);
+            batch.gaps.extend(
+                history
+                    .gaps
+                    .into_iter()
+                    .map(|s| format!("UASPStor 补读　{s}")),
+            );
+            let (last, _) = anchor(&history.cursor).expect("validated page cursor");
+            if last == progress.end {
+                return Ok(batch);
+            }
+            progress.after = last;
+            progress.failures = 0;
+        }
+        Ok(None) => {
+            batch
+                .gaps
+                .push("System 日志轮转或清空，UASPStor 旧记录已无法完整核实".into());
+            return Ok(batch);
+        }
+        Err(e) => {
+            if progress.failures >= 2 {
+                batch.gaps.push(format!(
+                    "UASPStor 补读连续失败三次，已停止回查，请检查日志权限。{e:#}"
+                ));
+                return Ok(batch);
+            }
+            progress.failures += 1;
+            batch.gaps.push(format!(
+                "UASPStor 补读失败，下次重试，请检查日志权限。{e:#}"
+            ));
+        }
+    }
+    batch.windows_uasp = Some(serde_json::to_string(&progress)?);
     Ok(batch)
 }
 
@@ -154,6 +299,9 @@ fn physical_number(f: &Field) -> Option<u32> {
 
 fn classify(provider: &str, id: u32) -> Option<(Kind, &'static str)> {
     let name = provider.to_ascii_lowercase();
+    if id == 129 && name == "uaspstor" {
+        return Some((Kind::Reset, "USB 存储请求超时，控制器或端口被重置"));
+    }
     if id == 129
         && matches!(
             name.as_str(),
@@ -187,8 +335,12 @@ fn classify(provider: &str, id: u32) -> Option<(Kind, &'static str)> {
 }
 
 fn parse(raw: &str, previous: (i64, i64)) -> Result<Batch> {
-    let mut page: Page = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+    let page: Page = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .context("Windows System 日志输出格式无效")?;
+    parse_page(page, previous)
+}
+
+fn parse_page(mut page: Page, previous: (i64, i64)) -> Result<Batch> {
     ensure!(
         page.record > 0 && page.time >= EPOCH,
         "Windows 日志缺少有效游标"
@@ -299,6 +451,202 @@ fn parse(raw: &str, previous: (i64, i64)) -> Result<Batch> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn command_env(cmd: &Command, name: &str) -> String {
+        cmd.get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, v)| v)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    const NOW: i64 = 10 * 86400;
+
+    fn time(id: i64) -> i64 {
+        EPOCH + (NOW - 2000 + id) * 10_000_000
+    }
+
+    fn usb(id: i64) -> serde_json::Value {
+        json!({"id":129, "provider":"UASPStor", "record":id, "time":time(id), "data":[
+            {"name":"", "value":r"\Device\RaidPort3"},
+            {"name":"DiskNumber", "value":"3"},
+            {"name":"SerialNumber", "value":"A"}
+        ]})
+    }
+
+    fn page(end: i64, rows: serde_json::Value) -> String {
+        json!({"record":end,"time":time(end),"rotated":false,"rows":rows}).to_string()
+    }
+
+    fn commit(db: &Connection, batch: Batch) -> Result<()> {
+        db.execute(
+            "INSERT INTO runs(at,trigger,scan,problem) VALUES(?,'manual','','')",
+            [NOW],
+        )?;
+        let evidence = crate::events::ingest(
+            db,
+            db.last_insert_rowid(),
+            NOW,
+            batch,
+            &[],
+            &Default::default(),
+            &Default::default(),
+        )?;
+        assert!(evidence.affected.is_empty() && evidence.repeated.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn new_install_reads_uaspstor_as_host_resets_without_extra_queries() -> Result<()> {
+        let db = crate::db::open(":memory:".as_ref())?;
+        let batch = read_both(&db, None, NOW, |cmd| {
+            assert_eq!(command_env(cmd, "DD_UASP_END"), "0");
+            assert_eq!(command_env(cmd, "DD_START"), "1970-01-10T00:00:00Z");
+            Ok(page(7, json!([usb(7)])))
+        })?;
+        let e = &batch.events[0];
+        assert_eq!(e.source, "System/UASPStor #129");
+        assert_eq!(e.kind, Kind::Reset);
+        assert!(e.summary.contains("USB") && e.summary.contains("RaidPort3"));
+        assert!(e.hint.is_none() && e.serial.is_none());
+        assert!(classify("uaspstor", 129).is_some());
+        assert!(classify("UASPStor", 153).is_none());
+        let cursor = batch.cursor.clone();
+        commit(&db, batch)?;
+        let next = read_both(&db, Some(&cursor), NOW, |cmd| {
+            assert_eq!(command_env(cmd, "DD_UASP_END"), "0");
+            Ok(page(7, json!([])))
+        })?;
+        assert!(next.events.is_empty() && next.gaps.is_empty() && next.windows_uasp.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_pages_the_frozen_history_alongside_normal_reads_and_deduplicates() -> Result<()> {
+        let mut db = crate::db::open(":memory:".as_ref())?;
+        db.execute_batch("INSERT INTO runs(at,trigger,scan,problem) VALUES(1,'manual','','')")?;
+        let old = format!("600:{}", time(600));
+        let first = read_both(&db, Some(&old), NOW, |cmd| {
+            if command_env(cmd, "DD_UASP_END") == "0" {
+                assert_eq!(command_env(cmd, "DD_PREVIOUS"), "600");
+                return Ok(page(601, json!([usb(601)])));
+            }
+            assert_eq!(command_env(cmd, "DD_UASP_END"), "600");
+            assert_eq!(command_env(cmd, "DD_FILETIME"), time(600).to_string());
+            assert_eq!(command_env(cmd, "DD_PREVIOUS"), "0");
+            assert_eq!(command_env(cmd, "DD_START"), "1970-01-04T00:00:00Z");
+            assert_eq!(command_env(cmd, "DD_LIMIT"), "513");
+            Ok(page(600, (1..=513).map(usb).collect()))
+        })?;
+        assert_eq!(first.events.len(), 513);
+        assert_eq!(anchor(&first.cursor), Some((601, time(601))));
+        assert!(
+            first
+                .gaps
+                .iter()
+                .any(|s| s.contains("UASPStor") && s.contains("上限"))
+        );
+        let tx = db.transaction()?;
+        commit(&tx, first.clone())?;
+        tx.rollback()?;
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM log_cursor", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        commit(&db, first.clone())?;
+        let second = read_both(&db, Some(&first.cursor), NOW + 3600, |cmd| {
+            if command_env(cmd, "DD_UASP_END") == "0" {
+                assert_eq!(command_env(cmd, "DD_PREVIOUS"), "601");
+                return Ok(page(602, json!([usb(602)])));
+            }
+            assert_eq!(command_env(cmd, "DD_UASP_END"), "600");
+            assert_eq!(command_env(cmd, "DD_PREVIOUS"), "512");
+            assert_eq!(command_env(cmd, "DD_START"), "1970-01-04T00:00:00Z");
+            Ok(page(600, json!([usb(513)])))
+        })?;
+        assert_eq!(second.events.len(), 2);
+        assert_eq!(second.windows_uasp.as_deref(), Some(DONE));
+        assert!(second.gaps.is_empty());
+        commit(&db, second.clone())?;
+        commit(&db, second)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*),count(disk),count(hint),count(serial) FROM events",
+                [],
+                |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?
+                ))
+            )?,
+            (515, 0, 0, 0)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT token FROM log_cursor WHERE source=?",
+                [std::env::consts::OS],
+                |r| r.get::<_, String>(0)
+            )?,
+            format!("602:{}", time(602))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_history_and_rotation_finish_and_permission_errors_have_bounded_retries() -> Result<()>
+    {
+        for mode in ["empty", "cleared", "denied", "retry"] {
+            let db = crate::db::open(":memory:".as_ref())?;
+            db.execute(
+                "INSERT INTO runs(at,trigger,scan,problem) VALUES(?,'manual','','')",
+                [NOW - 86400],
+            )?;
+            let mut cursor = format!("7:{}", time(7));
+            let mut attempts = 0;
+            for id in 8..=11 {
+                let batch = read_both(&db, Some(&cursor), NOW, |cmd| {
+                    if command_env(cmd, "DD_UASP_END") == "0" {
+                        return Ok(page(id, json!([usb(id)])));
+                    }
+                    assert_eq!(command_env(cmd, "DD_UASP_END"), "7");
+                    assert_eq!(command_env(cmd, "DD_START"), "1970-01-09T00:00:00Z");
+                    attempts += 1;
+                    match mode {
+                        "cleared" => {
+                            Ok(json!({"record":7,"time":time(7),"rotated":true,"rows":[]})
+                                .to_string())
+                        }
+                        "retry" if attempts == 2 => Ok(page(7, json!([usb(5)]))),
+                        "retry" | "denied" => anyhow::bail!("Access denied"),
+                        _ => Ok(page(7, json!([]))),
+                    }
+                })?;
+                assert_eq!(anchor(&batch.cursor), Some((id, time(id))));
+                assert_eq!(
+                    batch.events.len(),
+                    if mode == "retry" && id == 9 { 2 } else { 1 }
+                );
+                if id == 8 {
+                    assert_eq!(batch.gaps.is_empty(), mode == "empty");
+                }
+                cursor = batch.cursor.clone();
+                commit(&db, batch)?;
+            }
+            assert_eq!(
+                attempts,
+                match mode {
+                    "denied" => 3,
+                    "retry" => 2,
+                    _ => 1,
+                }
+            );
+        }
+        Ok(())
+    }
 
     fn fixture(rows: serde_json::Value) -> Result<Batch> {
         parse(
@@ -421,15 +769,6 @@ mod tests {
             })
             .collect();
         rows[511]["time"] = serde_json::Value::Null;
-        let command_env = |cmd: &Command, name: &str| {
-            cmd.get_envs()
-                .find(|(key, _)| *key == name)
-                .and_then(|(_, v)| v)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string()
-        };
         let first = read_with(Some("broken"), 90_000, |cmd| {
             assert_eq!(command_env(cmd, "DD_LIMIT"), "513");
             assert_eq!(command_env(cmd, "DD_PREVIOUS"), "0");

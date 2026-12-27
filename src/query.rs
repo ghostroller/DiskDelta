@@ -176,6 +176,23 @@ pub struct Scan {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct DeviceContext {
+    pub observed: Option<i64>,
+    pub note: String,
+    pub warning: bool,
+}
+
+impl DeviceContext {
+    pub fn caption(&self) -> String {
+        if let Some(at) = self.observed {
+            format!("设备线索 · {}    {}", crate::model::local(at), self.note)
+        } else {
+            format!("设备线索 · {}", self.note)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Event {
     pub id: i64,
     pub at: i64,
@@ -191,6 +208,7 @@ pub struct Event {
     pub original_disk: Option<i64>,
     pub corrected_run: Option<i64>,
     pub correction: String,
+    pub context: Option<DeviceContext>,
 }
 
 impl Event {
@@ -436,36 +454,57 @@ pub fn events(
     let start = start.into();
     page(start.offset, limit)?;
     let mut stmt = db.prepare(&events_sql(disk.is_some()))?;
-    stmt.query_map(
-        params![
-            start.at,
-            start.id,
-            start.ceiling,
-            disk,
-            limit as i64,
-            start.offset as i64
-        ],
-        |r| {
-            Ok(Event {
-                id: r.get(0)?,
-                at: r.get(1)?,
-                run: r.get(2)?,
-                found_at: r.get(3)?,
-                source: r.get(4)?,
-                key: r.get(5)?,
-                kind: r.get(6)?,
-                summary: r.get(7)?,
-                hint: r.get(8)?,
-                serial: r.get(9)?,
-                disk: r.get(10)?,
-                original_disk: r.get(11)?,
-                corrected_run: r.get(12)?,
-                correction: r.get(13)?,
-            })
-        },
-    )?
-    .collect::<rusqlite::Result<_>>()
-    .map_err(read_error)
+    let mut rows: Vec<Event> = stmt
+        .query_map(
+            params![
+                start.at,
+                start.id,
+                start.ceiling,
+                disk,
+                limit as i64,
+                start.offset as i64
+            ],
+            |r| {
+                Ok(Event {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    run: r.get(2)?,
+                    found_at: r.get(3)?,
+                    source: r.get(4)?,
+                    key: r.get(5)?,
+                    kind: r.get(6)?,
+                    summary: r.get(7)?,
+                    hint: r.get(8)?,
+                    serial: r.get(9)?,
+                    disk: r.get(10)?,
+                    original_disk: r.get(11)?,
+                    corrected_run: r.get(12)?,
+                    correction: r.get(13)?,
+                    context: None,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(read_error)?;
+    // A version 8 database can predate the optional Windows evidence cache.
+    // Keep the indexed seek above unchanged and fetch only visible evidence.
+    if !rows.is_empty() && db.table_exists(None, "windows_event_context")? {
+        let mut query =
+            db.prepare("SELECT observed,note,warning FROM windows_event_context WHERE event=?")?;
+        for event in &mut rows {
+            event.context = query
+                .query_row([event.id], |r| {
+                    Ok(DeviceContext {
+                        observed: r.get(0)?,
+                        note: r.get(1)?,
+                        warning: r.get(2)?,
+                    })
+                })
+                .optional()
+                .map_err(read_error)?;
+        }
+    }
+    Ok(rows)
 }
 
 /// Compose reads on one SQLite snapshot. Nested queries join the caller's

@@ -67,9 +67,17 @@ pub fn check(
     collect: impl FnOnce(&mut Connection) -> Result<()>,
     send: impl Fn(&str) -> Result<()>,
 ) -> Result<Reply> {
+    check_with_delivery(db, collect, |db| alerts::flush(db, send))
+}
+
+pub fn check_with_delivery(
+    db: &mut Connection,
+    collect: impl FnOnce(&mut Connection) -> Result<()>,
+    flush: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<Reply> {
     let previous: i64 = db.query_row("SELECT coalesce(max(id),0) FROM runs", [], |r| r.get(0))?;
     let result = collect(db);
-    let delivery = deliver(db, send, "投递通知").unwrap_or_else(|e| {
+    let delivery = deliver(db, flush, "投递通知").unwrap_or_else(|e| {
         Reply::new(
             Outcome::Failed,
             vec![format!("无法核实通知投递状态。{e:#}")],
@@ -162,10 +170,21 @@ pub fn check(
 }
 
 pub fn flush(db: &Connection, send: impl Fn(&str) -> Result<()>) -> Result<Reply> {
-    deliver(db, send, "补发")
+    flush_with_delivery(db, |db| alerts::flush(db, send))
 }
 
-fn deliver(db: &Connection, send: impl Fn(&str) -> Result<()>, action: &str) -> Result<Reply> {
+pub fn flush_with_delivery(
+    db: &Connection,
+    flush: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<Reply> {
+    deliver(db, flush, "补发")
+}
+
+fn deliver(
+    db: &Connection,
+    flush: impl FnOnce(&Connection) -> Result<()>,
+    action: &str,
+) -> Result<Reply> {
     let pending = || {
         db.query_row(
             "SELECT count(*) FROM notifications WHERE delivered_at IS NULL",
@@ -174,11 +193,14 @@ fn deliver(db: &Connection, send: impl Fn(&str) -> Result<()>, action: &str) -> 
         )
     };
     let before = pending()?;
-    let result = alerts::flush(db, send);
+    let result = flush(db);
     let after = pending()?;
     let sent = before - after;
     let mut lines = vec![format!("本次{action} {sent} 条，待投递 {after} 条")];
     let outcome = if let Err(error) = result {
+        #[cfg(windows)]
+        lines.push(format!("提醒窗口尚未确认投递，通知已保留。{error:#}"));
+        #[cfg(not(windows))]
         lines.push(format!(
             "通知投递失败，请登录本机桌面并检查通知权限。{error:#}"
         ));

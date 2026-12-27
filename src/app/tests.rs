@@ -28,6 +28,20 @@ fn fixtures(dir: &TempDir) {
     }
 }
 
+fn two_drives(dir: &TempDir) -> anyhow::Result<Replay> {
+    let mut sample: Replay = serde_json::from_str(include_str!("../../examples/check-1.json"))?;
+    let mut second: Replay = serde_json::from_str(include_str!("../../examples/check-1.json"))?;
+    let mut other = second.devices.remove(0);
+    other.device.path = "/dev/second".into();
+    other.raw["model_name"] = "Second NVMe".into();
+    other.raw["serial_number"] = "DEMO-B".into();
+    sample.devices[0].raw["temperature"] = serde_json::json!({"current": 32});
+    sample.devices.push(other);
+    let mut db = db::open(&dir.path().join("replay.sqlite"))?;
+    engine::check(&mut db, &Default::default(), "manual", Some(&sample))?;
+    Ok(sample)
+}
+
 impl Session {
     fn settle(&mut self) -> Screen {
         let start = Instant::now();
@@ -152,13 +166,285 @@ fn four_screens_read_replay_and_keep_the_new_directory_offline() -> anyhow::Resu
 }
 
 #[test]
+fn frequency_editor_is_scoped_to_live_settings_and_detects_external_edits() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("config.toml");
+    let valid = Command::SaveFrequency(["45".into(), "15".into(), "10".into()]);
+    let mut app = Session::new(source(&dir));
+    app.step(Command::Navigate(Tab::Settings));
+    assert!(app.step(Command::EditFrequency).dialog.is_none());
+    app.step(valid.clone());
+    assert!(!file.exists());
+    let mut app = Session::new(Source::new(Some(dir.path().into()), false));
+    app.step(Command::Navigate(Tab::Settings));
+    app.step(valid.clone());
+    assert!(!file.exists());
+    app.step(Command::EditFrequency);
+    app.step(Command::SwitchDirectory(dir.path().join("other")));
+    assert_eq!(app.source().dir, dir.path());
+    let bad = app.step(Command::SaveFrequency([
+        "0".into(),
+        "30".into(),
+        "abc".into(),
+    ]));
+    assert!(matches!(bad.dialog,Some(Dialog::Frequency(form)) if form.error.is_some()));
+    let draft = ["105".into(), "15".into(), "5".into()];
+    app.dispatch(Command::DraftFrequency(draft.clone()));
+    assert!(
+        matches!(app.screen().dialog,Some(Dialog::Frequency(form)) if form.error.is_none() && form.values == draft)
+    );
+    app.step(Command::Cancel);
+    assert!(!file.exists());
+    app.step(Command::EditFrequency);
+    fs::write(&file, "normal_minutes = 120\n# keep")?;
+    let stale = app.step(valid.clone());
+    assert!(
+        matches!(stale.dialog,Some(Dialog::Frequency(form)) if form.error.as_deref().unwrap().contains("修改"))
+    );
+    assert_eq!(fs::read_to_string(&file)?, "normal_minutes = 120\n# keep");
+    app.step(Command::Cancel);
+    app.step(Command::Refresh);
+    app.step(Command::EditFrequency);
+    let success = app.step(valid);
+    assert!(success.dialog.is_none());
+    let settings = success.settings();
+    assert_eq!(settings.wake_minutes, Some(5));
+    assert_eq!(settings.saved.unwrap().0, Level::Warning);
+    assert!(fs::read_to_string(&file)?.contains("# keep"));
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn disk_selection_only_loads_details_in_the_displayed_overview() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let mut sample = two_drives(&dir)?;
+    let mut app = Session::new(source(&dir));
+    let initial = app.settle();
+    let run = initial.summary.unwrap().run;
+    let Content::Overview(initial) = initial.content else {
+        panic!("expected overview")
+    };
+    let disks = initial.saved.disks;
+    assert_eq!(disks.len(), 2);
+    let (first, second) = (disks[0].id, disks[1].id);
+    assert!(disks[0].selected);
+    app.dispatch(Command::Metric("temperature".into()));
+    app.dispatch(Command::ShowDisk(Tab::Overview, Some(first)));
+    assert!(!app.pending());
+
+    // A new check arrives in the background. Its run and snapshots must
+    // enter together on explicit refresh, never piecemeal when selecting.
+    let mut db = db::open(&dir.path().join("replay.sqlite"))?;
+    sample.at += 60;
+    engine::check(&mut db, &Default::default(), "manual", Some(&sample))?;
+    app.dispatch(Command::ShowDisk(Tab::Overview, Some(second)));
+    assert!(app.pending() && app.reader.is_none());
+    let loading = app.screen();
+    assert_eq!(loading.summary.unwrap().run, run);
+    let Content::Overview(loading) = loading.content else {
+        panic!("lost overview")
+    };
+    assert_eq!(loading.trend.as_ref().unwrap().key, "temperature");
+    assert_eq!(loading.saved.selected.as_ref().unwrap().id, first);
+    // A key event from the covered card must not redirect to the old disk.
+    app.dispatch(Command::ShowDisk(Tab::Events, Some(first)));
+    app.dispatch(Command::ShowMetrics(true));
+    assert_eq!(app.screen().tab, Tab::Overview);
+    assert!(
+        matches!(loading.saved.detail_notice, Some(overview::DetailNotice::Loading(id)) if id == second)
+    );
+    assert_eq!(loading.saved.disks.len(), 2);
+    assert!(!loading.saved.disks[0].selected && loading.saved.disks[1].selected);
+    assert_eq!(loading.saved.disks[1].valid_at, disks[1].valid_at);
+
+    let loaded = app.settle();
+    assert_eq!(loaded.summary.unwrap().run, run);
+    let Content::Overview(loaded) = loaded.content else {
+        panic!("lost overview")
+    };
+    assert_eq!(loaded.saved.selected.unwrap().id, second);
+    let trend = loaded.trend.unwrap();
+    assert_eq!(trend.samples.len(), 1);
+    assert_eq!(trend.key, "media_errors");
+    let back = app.step(Command::ShowDisk(Tab::Overview, Some(first)));
+    let Content::Overview(back) = back.content else {
+        panic!("lost overview")
+    };
+    assert_eq!(back.trend.unwrap().key, "temperature");
+    app.dispatch(Command::Refresh);
+    assert!(app.reading_page());
+    assert_eq!(app.screen().summary.unwrap().run, run);
+    assert_eq!(app.screen().saved().selected.unwrap().id, first);
+    app.dispatch(Command::Refresh);
+    assert!(!app.reload_pending);
+    // A click during the refresh must keep both the user's final selection
+    // and the new check, without blanking the overview.
+    app.dispatch(Command::ShowDisk(Tab::Overview, Some(second)));
+    assert!(app.reading_page());
+    assert_eq!(app.screen().summary.unwrap().run, run);
+    let refreshed = app.settle();
+    assert_ne!(refreshed.summary.unwrap().run, run);
+    let Content::Overview(refreshed) = refreshed.content else {
+        panic!("lost overview")
+    };
+    assert_eq!(refreshed.saved.selected.unwrap().id, second);
+    assert_eq!(refreshed.trend.unwrap().samples.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn disk_details_discard_stale_reads_and_recover_without_losing_the_list() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    two_drives(&dir)?;
+    let mut app = Session::new(source(&dir));
+    let saved = app.settle().saved();
+    let (first, second) = (saved.disks[0].id, saved.disks[1].id);
+    let select = |disk| Command::ShowDisk(Tab::Overview, Some(disk));
+    app.dispatch(Command::ShowMetrics(true));
+    app.dispatch(select(second));
+    app.dispatch(select(first));
+    assert!(!app.pending());
+    let Content::Overview(result) = app.settle().content else {
+        panic!("lost overview")
+    };
+    assert!(result.metrics && result.trend.is_none());
+    assert_eq!(result.saved.selected.unwrap().id, first);
+    assert_eq!(app.page().unwrap().history[0].disk, Some(first));
+
+    let path = dir.path().join("replay.sqlite");
+    let away = dir.path().join("unavailable.sqlite");
+    fs::rename(&path, &away)?;
+    let failed = app.step(select(second));
+    assert!(failed.summary.is_some());
+    let saved = failed.saved();
+    assert_eq!(saved.selected.unwrap().id, first);
+    assert!(saved.disks[1].selected);
+    assert!(
+        matches!(saved.detail_notice, Some(overview::DetailNotice::Failed(id, _)) if id == second)
+    );
+    fs::rename(&away, &path)?;
+    let retry = app.step(select(second)).saved();
+    assert!(retry.detail_notice.is_none());
+    assert_eq!(retry.selected.unwrap().id, second);
+
+    app.dispatch(select(first));
+    let other = tempdir()?;
+    let switched = app.step(Command::SwitchDirectory(other.path().into()));
+    assert!(switched.summary.is_none() && matches!(switched.content, Content::Empty { .. }));
+    Ok(())
+}
+
+#[test]
+fn local_history_and_event_reads_publish_rows_with_their_own_filters() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    two_drives(&dir)?;
+    let mut app = Session::new(source(&dir));
+    let saved = app.settle().saved();
+    let (first, second) = (saved.disks[0].id, saved.disks[1].id);
+    let show = |disk| Command::ShowDisk(Tab::History, Some(disk));
+    app.step(show(first));
+    let original = app.page().unwrap().history[0].id;
+    app.dispatch(show(second));
+    assert_eq!(app.loading(), Some(Loading::History));
+    // The original disk is still visible. Its endpoint must never become
+    // the new disk's start, even if a key event arrives through the mask.
+    app.dispatch(Command::Endpoint(0, original));
+    assert_eq!(app.filter.pair, [None; 2]);
+    app.dispatch(Command::CompareMode(1));
+    let Content::Records(old) = app.screen().content else {
+        panic!("lost history")
+    };
+    assert_eq!(old.selected, Some(first));
+    assert!(matches!(old.rows, Rows::History { comparison: Some(c), .. } if c.mode == 0));
+    let Content::Records(new) = app.settle().content else {
+        panic!("lost history")
+    };
+    assert_eq!(new.selected, Some(second));
+    assert!(matches!(new.rows, Rows::History { comparison: Some(c), .. } if c.mode == 1));
+    app.dispatch(Command::CompareMode(2));
+    assert_eq!(app.loading(), Some(Loading::Comparison));
+    app.dispatch(Command::Navigate(Tab::Events));
+    assert_eq!(app.loading(), Some(Loading::Page));
+    assert!(matches!(app.screen().content, Content::Loading));
+    app.settle();
+    app.dispatch(Command::EventView(1));
+    app.dispatch(Command::EventView(2));
+    assert_eq!(app.loading(), Some(Loading::Events));
+    assert!(matches!(app.screen().rows(), Rows::Events { view: 0, .. }));
+    assert!(matches!(app.settle().rows(), Rows::Events { view: 2, .. }));
+    assert_eq!(app.loading(), None);
+    Ok(())
+}
+
+#[test]
+fn failed_local_read_and_cancelled_raw_preserve_the_displayed_page() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    fixtures(&dir);
+    let mut app = Session::new(source(&dir));
+    app.step(Command::Navigate(Tab::History));
+    let db = dir.path().join("replay.sqlite");
+    let away = dir.path().join("unavailable.sqlite");
+    fs::rename(&db, &away)?;
+    app.dispatch(Command::Inspect(Evidence::Raw(1)));
+    assert_eq!(app.loading(), Some(Loading::Evidence));
+    assert!(matches!(app.screen().dialog, Some(Dialog::Reading)));
+    assert!(!app.reading_page());
+    app.dispatch(Command::Cancel);
+    assert!(!app.pending() && app.screen().dialog.is_none());
+    // Closing the modal requires no DB access, even after a read failure.
+    let failed = app.step(Command::Inspect(Evidence::Raw(1)));
+    assert!(
+        matches!(failed.dialog, Some(Dialog::Raw { text, .. }) if text.contains("无法读取原始输出"))
+    );
+    app.dispatch(Command::Cancel);
+    assert!(!app.pending() && app.screen().dialog.is_none());
+    let failed = app.step(Command::CompareMode(1));
+    assert_eq!(failed.feedback.unwrap().level, Level::Error);
+    assert_eq!(app.filter.mode, 0);
+    assert!(matches!(
+        app.screen().rows(), Rows::History { comparison: Some(c), snapshots } if c.mode == 0 && snapshots.len() == 3
+    ));
+    app.dispatch(Command::Dismiss);
+    assert!(app.screen().feedback.is_none());
+    fs::rename(away, db)?;
+    assert!(matches!(
+        app.step(Command::CompareMode(1)).rows(), Rows::History { comparison: Some(c), .. } if c.mode == 1
+    ));
+    Ok(())
+}
+
+#[test]
+fn settings_refresh_keeps_values_visible_without_using_stale_configuration() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("config.toml");
+    fs::write(&file, "normal_minutes = 180")?;
+    let mut app = Session::new(Source::new(Some(dir.path().into()), false));
+    app.step(Command::Navigate(Tab::Settings));
+    fs::write(file, "normal_minutes = 90")?;
+    app.dispatch(Command::Refresh);
+    assert_eq!(app.loading(), Some(Loading::Refresh));
+    let old = app.screen().settings();
+    assert!(!old.available && !old.can_flush);
+    assert_eq!(old.values.unwrap()[0].1, "每 180 分钟");
+    app.dispatch(Command::EditFrequency);
+    assert!(app.screen().dialog.is_none());
+    app.dispatch(Command::Run(Task::Install));
+    assert!(app.screen().dialog.is_none());
+    let new = app.settle().settings();
+    assert!(new.available);
+    assert_eq!(new.values.unwrap()[0].1, "每 90 分钟");
+    Ok(())
+}
+
+#[test]
 fn raw_is_loaded_only_on_request_and_comparisons_cannot_cross_disks() -> anyhow::Result<()> {
     let dir = tempdir()?;
     fixtures(&dir);
     let mut app = Session::new(source(&dir));
     app.step(Command::Navigate(Tab::History));
     let page = app.page().unwrap();
-    assert!(page.evidence.is_none());
+    assert!(app.raw.is_none());
     assert_eq!(
         page.comparison.as_ref().unwrap().as_ref().unwrap().from.id,
         2
@@ -186,7 +472,7 @@ fn raw_is_loaded_only_on_request_and_comparisons_cannot_cross_disks() -> anyhow:
         .unwrap();
     assert_eq!(comparison.rows[0].delta, "+5");
     app.step(Command::Cancel);
-    assert!(app.page().unwrap().evidence.is_none());
+    assert!(app.raw.is_none());
     app.step(Command::ShowDisk(Tab::History, Some(4)));
     assert_eq!(app.filter.pair, [None; 2]);
     app.filter.pair = [Some(1), Some(3)];
@@ -206,6 +492,7 @@ fn raw_pages_preserve_long_unicode_lines_empty_streams_and_scan_boundaries() -> 
         VALUES(1,1,'a','sat','','',1,'{}',0,'test','');",
     )?;
     let mut app = Session::new(source(&dir));
+    app.settle();
     let head = "快照 #1    退出码 1\nstderr\n";
     let divider = "\nstdout\n";
     let dialog = app.step(Command::Inspect(Evidence::Raw(1))).dialog;
@@ -266,7 +553,7 @@ fn raw_pages_preserve_long_unicode_lines_empty_streams_and_scan_boundaries() -> 
         ));
         app.step(Command::Cancel);
         assert_eq!(app.raw_offset, 0);
-        assert!(app.page().unwrap().evidence.is_none());
+        assert!(app.raw.is_none());
     }
     let error = app.step(Command::Inspect(Evidence::Raw(999)));
     assert!(
@@ -321,7 +608,8 @@ fn rapid_navigation_coalesces_pending_reads_and_drops_stale_data() -> anyhow::Re
         sender
             .send(ReadResult {
                 page: Err("stale".into()),
-                config: None
+                config: None,
+                protection: None,
             })
             .is_ok()
     );
@@ -559,13 +847,8 @@ fn history_worker_moves_only_the_current_comparison_between_pages() -> anyhow::R
         app.loaded.as_mut().unwrap().page.as_mut().unwrap()
     }
     fn marked(app: &mut Session) -> bool {
-        let from = &mut page(app)
-            .comparison
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .from;
+        let comparison = page(app).comparison.as_mut().unwrap().as_mut().unwrap();
+        let from = &mut std::sync::Arc::make_mut(comparison).from;
         // Mark just the in-memory result. Re-running compare reloads the original.
         std::mem::replace(&mut from.reason, "test-marker".into()) == "test-marker"
     }
@@ -573,7 +856,17 @@ fn history_worker_moves_only_the_current_comparison_between_pages() -> anyhow::R
     let mut app = Session::new(source(&dir));
     app.step(Command::ShowDisk(Tab::History, Some(1)));
     app.step(Command::Endpoint(1, 54));
-    app.step(Command::Next);
+    app.dispatch(Command::Next);
+    assert_eq!(app.loading(), Some(Loading::Snapshots));
+    app.dispatch(Command::Next);
+    let Content::Records(old) = app.screen().content else {
+        panic!("lost history")
+    };
+    assert_eq!(old.pager.label, "第 1 页");
+    let Content::Records(new) = app.settle().content else {
+        panic!("lost history")
+    };
+    assert_eq!(new.pager.label, "第 2 页");
     app.step(Command::Next);
     app.step(Command::Endpoint(0, 1));
     assert_eq!(app.filter.pair, [Some(1), Some(54)]);
@@ -582,10 +875,10 @@ fn history_worker_moves_only_the_current_comparison_between_pages() -> anyhow::R
     assert_eq!(page(&mut app).history[0].id, 29);
     assert!(marked(&mut app));
     app.step(Command::Inspect(Evidence::Raw(1)));
-    assert!(page(&mut app).evidence.is_some() && marked(&mut app));
+    assert!(app.raw.is_some() && marked(&mut app));
     app.step(Command::Cancel);
     app.step(Command::Previous);
-    assert!(page(&mut app).evidence.is_none() && marked(&mut app));
+    assert!(app.raw.is_none() && marked(&mut app));
 
     // The cached pair must not keep a database transaction alive.
     let db = db::open(&dir.path().join("replay.sqlite"))?;

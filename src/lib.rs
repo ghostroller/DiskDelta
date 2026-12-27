@@ -15,6 +15,8 @@ pub mod inventory;
 pub mod model;
 pub mod notify;
 pub mod process;
+#[cfg(windows)]
+pub mod protection;
 pub mod query;
 pub mod schedule;
 pub mod smart;

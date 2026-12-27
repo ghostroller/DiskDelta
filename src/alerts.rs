@@ -286,9 +286,46 @@ pub fn record(
     Ok(())
 }
 
+const BATCH: usize = 20;
+
+#[cfg(any(windows, test))]
+pub(crate) enum PopupDelivery {
+    Deferred,
+    Acknowledged,
+}
+
+/// Acknowledgement comes from the rendered window. The reader in that
+/// process must be able to read the committed rows before we mark anything.
+#[cfg(any(windows, test))]
+pub(crate) fn flush_popup(
+    db: &Connection,
+    show: impl FnOnce(&[i64]) -> Result<PopupDelivery>,
+) -> Result<()> {
+    let ids = db
+        .prepare("SELECT id FROM notifications WHERE delivered_at IS NULL ORDER BY id LIMIT ?")?
+        .query_map([BATCH as i64], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ids.is_empty() || matches!(show(&ids)?, PopupDelivery::Deferred) {
+        return Ok(());
+    }
+    // A later enqueue must not be marked as delivered by this popup.
+    let tx = db.unchecked_transaction()?;
+    let at = chrono::Utc::now().timestamp();
+    {
+        let mut mark = tx.prepare(
+            "UPDATE notifications SET delivered_at=? WHERE id=? AND delivered_at IS NULL",
+        )?;
+        for id in ids {
+            mark.execute(params![at, id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 // Deliver only committed records. A failed attempt leaves this and later rows pending.
 pub fn flush(db: &Connection, send: impl Fn(&str) -> Result<()>) -> Result<()> {
-    for _ in 0..20 {
+    for _ in 0..BATCH {
         let pending = db
             .query_row(
                 "SELECT id,body FROM notifications WHERE delivered_at IS NULL ORDER BY id LIMIT 1",
@@ -303,6 +340,57 @@ pub fn flush(db: &Connection, send: impl Fn(&str) -> Result<()>) -> Result<()> {
             params![chrono::Utc::now().timestamp(), id],
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn one_window_acknowledges_only_the_requested_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("diskdelta.sqlite");
+    let db = crate::db::open(&path)?;
+    flush_popup(&db, |_| panic!("empty queue"))?;
+    for id in 1..=22 {
+        enqueue(&db, id, None, None, "test")?;
+    }
+    db.execute("UPDATE notifications SET delivered_at=10 WHERE id=2", [])?;
+    flush_popup(&db, |ids| {
+        assert_eq!(ids, (1..=21).filter(|i| *i != 2).collect::<Vec<_>>());
+        let other = Connection::open(&path)?;
+        other.busy_timeout(std::time::Duration::ZERO)?;
+        // Even a second writer may commit while the popup is being drawn.
+        enqueue(&other, 23, None, None, "later")?;
+        Ok(PopupDelivery::Acknowledged)
+    })?;
+    flush_popup(&db, |ids| {
+        assert_eq!(ids, &[22, 23]);
+        Ok(PopupDelivery::Acknowledged)
+    })?;
+    flush_popup(&db, |_| panic!("already acknowledged"))?;
+    Ok(())
+}
+
+#[test]
+fn locked_or_unacknowledged_popup_preserves_the_whole_batch_until_unlock() -> Result<()> {
+    let db = crate::db::open(std::path::Path::new(":memory:"))?;
+    for text in ["first", "second", "third"] {
+        enqueue(&db, 0, None, None, text)?;
+    }
+    flush_popup(&db, |ids| {
+        assert_eq!(ids, &[1, 2, 3]);
+        Ok(PopupDelivery::Deferred)
+    })?;
+    for failure in ["launch failed", "no acknowledgement", "session changed"] {
+        let result = flush_popup(&db, |ids| {
+            assert_eq!(ids, &[1, 2, 3]);
+            anyhow::bail!(failure)
+        });
+        assert!(result.is_err());
+    }
+    flush_popup(&db, |ids| {
+        assert_eq!(ids, &[1, 2, 3]);
+        Ok(PopupDelivery::Acknowledged)
+    })?;
+    flush_popup(&db, |_| panic!("duplicate delivery on next unlock"))?;
     Ok(())
 }
 

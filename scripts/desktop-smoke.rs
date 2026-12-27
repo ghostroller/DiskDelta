@@ -2,6 +2,8 @@
 //! layout and a clean exit even on platforms whose NSH runner exits the process.
 #[path = "../src/desktop/mod.rs"]
 mod desktop;
+#[path = "desktop-scale.rs"]
+mod scale;
 
 use diskdelta::{
     app::{Content, Session, Source},
@@ -37,26 +39,34 @@ impl Component for Smoke {
             let Content::Overview(data) = session.screen().content else {
                 panic!("missing overview")
             };
-            assert_eq!(data.trend.unwrap().samples.len(), 3);
-            assert!(
-                data.saved
-                    .selected
-                    .unwrap()
-                    .reasons
-                    .iter()
-                    .any(|r| r.contains("增长加快"))
-            );
+            let large = scale::enabled();
+            let count = data.trend.unwrap().samples.len();
+            assert_eq!(count, if large { 120 } else { 3 });
+            if !large {
+                assert!(
+                    data.saved
+                        .selected
+                        .unwrap()
+                        .reasons
+                        .iter()
+                        .any(|r| r.contains("增长加快"))
+                );
+            }
             let measured = signal(false);
             view()
                 .flex_1()
                 .on_layout(move |b: &Bounds<Points>| {
                     if b.size.width.0 > 0. && b.size.height.0 > 0. && !measured.get_untracked() {
                         measured.set(true);
+                        let size = (b.size.width.0, b.size.height.0);
                         spawn(async move {
                             next_frame().await;
                             next_frame().await;
                             assert!(measure_text("16px sans-serif", "磁盘").0 > 0.);
                             println!("DiskDelta layout ready");
+                            if large {
+                                scale::measure_idle(size).await;
+                            }
                             nsh_core::element::desktop::quit();
                         });
                     }
@@ -67,7 +77,8 @@ impl Component for Smoke {
 }
 
 fn main() -> ExitCode {
-    if let Some(path) = std::env::args_os().nth(1) {
+    if let Some(path) = std::env::args_os().skip(1).find(|s| s != "--scale") {
+        scale::START.set(Instant::now()).unwrap();
         let dir = PathBuf::from(path);
         return desktop::run(Root::new::<Smoke>(move || {
             desktop::Launch(Source {
@@ -81,6 +92,7 @@ fn main() -> ExitCode {
     fs::create_dir(&dir).unwrap();
     let path = dir.join("replay.sqlite");
     let mut writer = db::open(&path).unwrap();
+    let large = scale::enabled();
     for data in [
         include_str!("../examples/check-1.json"),
         include_str!("../examples/check-2.json"),
@@ -88,12 +100,20 @@ fn main() -> ExitCode {
     ] {
         let replay: Replay = serde_json::from_str(data).unwrap();
         engine::check(&mut writer, &Default::default(), "manual", Some(&replay)).unwrap();
+        if large {
+            scale::populate(&writer);
+            break;
+        }
     }
     drop(writer);
+    if large {
+        scale::measure_queries(&dir);
+    }
     let before = fs::read(&path).unwrap();
     let output = tmp.path().join("window.log");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .arg(&dir)
+        .args(large.then_some("--scale"))
         .stdout(fs::File::create(&output).unwrap())
         .spawn()
         .unwrap();
@@ -103,21 +123,27 @@ fn main() -> ExitCode {
             assert!(status.success(), "window exited with {status}");
             break;
         }
-        if start.elapsed() > Duration::from_secs(35) {
+        if start.elapsed() > Duration::from_secs(if large { 110 } else { 35 }) {
             let _ = child.kill();
             let _ = child.wait();
             panic!("native window timed out");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    let log = fs::read_to_string(output).unwrap();
+    print!("{log}");
     assert!(
-        fs::read_to_string(output)
-            .unwrap()
-            .contains("DiskDelta layout ready"),
+        log.contains("DiskDelta layout ready"),
         "window never laid out"
     );
+    assert!(!large || log.contains("Idle sample complete"));
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     assert!(before == fs::read(path).unwrap(), "GUI changed replay data");
-    println!("Rendered 3 snapshots with NSH, window exited normally, replay unchanged");
+    let result = if large {
+        "Rendered 120 samples from 10000 snapshots"
+    } else {
+        "Rendered 3 snapshots"
+    };
+    println!("{result} with NSH, window exited normally, replay unchanged");
     ExitCode::SUCCESS
 }

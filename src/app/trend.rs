@@ -2,7 +2,7 @@
 use super::{
     Level,
     data::{metric, unit_name},
-    overview::metric_evidence,
+    overview::saved_metric_evidence,
 };
 use crate::{
     model::local,
@@ -76,9 +76,9 @@ impl Trend {
         let (base, ticks) = axis(low, high);
         let mut breaks = Vec::new();
         let mut samples = Vec::with_capacity(points.len());
-        let mut previous: Option<&Snapshot> = None;
+        let mut previous_plotted = false;
         let mut latest_issue = None;
-        for (point, snapshot) in points.iter().zip(history.iter().rev()) {
+        for (point, (index, snapshot)) in points.iter().zip(history.iter().enumerate().rev()) {
             let x = if start == end {
                 0.5
             } else {
@@ -103,28 +103,25 @@ impl Trend {
                 level = level.max(Level::Warning);
             }
             if y.is_some() {
-                let prior = previous
-                    .filter(|_| point.break_reason.is_none())
-                    .and_then(|s| s.reading.metrics.get(key));
-                let (severity, why) = metric_evidence(key, &snapshot.reading, prior);
+                let (severity, why) = saved_metric_evidence(key, snapshot, &history[index + 1..]);
                 level = level.max(severity);
-                if severity == Level::Error {
-                    tooltip.push_str(&format!("   {why}"));
-                    if point.id == latest.id {
-                        latest_issue = Some(why);
-                    }
+                if severity >= Level::Warning {
+                    tooltip.push_str(&format!("\n{why}"));
+                }
+                if severity == Level::Error && point.id == latest.id {
+                    latest_issue = Some(why);
                 }
             }
             samples.push(Sample {
                 id: point.id,
                 x,
                 y,
-                connect: previous.is_some() && !warning,
+                connect: previous_plotted && !warning,
                 warning,
                 level,
                 tooltip,
             });
-            previous = y.and(Some(snapshot));
+            previous_plotted = y.is_some();
         }
         Some(Self {
             key: key.to_owned(),
@@ -291,7 +288,9 @@ mod tests {
                 }
             );
             assert_eq!(trend.samples[0].level, Level::Good);
-            assert_eq!(trend.samples[2].level, Level::Warning);
+            assert_eq!(trend.samples[2].level, Level::Error);
+            assert!(trend.samples[2].tooltip.contains("首尾差值 +1"));
+            assert!(trend.samples[2].tooltip.contains("无法确定期间增量"));
             assert_eq!(trend.samples[3].level, Level::Error);
             assert!(trend.samples[3].tooltip.contains("新增介质错误"));
             assert_eq!(trend.latest_issue.as_deref(), Some("新增介质错误"));
@@ -299,6 +298,74 @@ mod tests {
             assert_eq!(trend.nearest(0.6).id, 3);
             assert!(!trend.samples[2].connect && trend.samples[3].connect);
             assert!(trend.breaks[0].contains(state.label()));
+        }
+    }
+
+    #[test]
+    fn repeated_missing_fields_and_coverage_gaps_preserve_risk_without_connecting_samples() {
+        let mut history = [
+            sample(4, 40, State::Read, 27),
+            sample(3, 30, State::Read, 0),
+            sample(2, 20, State::Read, 0),
+            sample(1, 10, State::Read, 0),
+        ];
+        for snapshot in &mut history[1..3] {
+            snapshot.reading.metrics.remove("media_errors");
+        }
+        let trend = Trend::new(&history, "media_errors").unwrap();
+        let last = trend.step(None, 0);
+        assert!(!last.connect && last.warning);
+        assert_eq!(last.level, Level::Error);
+        let issue = trend.latest_issue.as_deref().unwrap();
+        assert!(issue.contains("首尾差值 +27") && issue.contains("字段缺失"));
+        assert!(issue.contains("介质错误计数上升") && last.tooltip.contains(issue));
+        assert!(!issue.contains("新增") && !issue.contains("次/小时"));
+
+        let mut history = [history[0].clone(), history[3].clone()];
+        history[0].reading.coverage_gap = true;
+        for snapshot in &mut history {
+            let metrics = &mut snapshot.reading.metrics;
+            let value = metrics.remove("media_errors").unwrap();
+            metrics.insert("crc_errors".into(), value);
+        }
+        let trend = Trend::new(&history, "crc_errors").unwrap();
+        let issue = trend.latest_issue.as_deref().unwrap();
+        assert!(issue.contains("采集覆盖缺口") && issue.contains("链路异常计数上升"));
+        assert!(!trend.step(None, 0).connect);
+    }
+
+    #[test]
+    fn gaps_never_bridge_identity_time_unit_or_reset_boundaries() {
+        let first = sample(1, 10, State::Read, 0);
+        let mut other = first.clone();
+        other.disk = Some(2);
+        let mut rollback = first.clone();
+        rollback.at = 20;
+        let mut incompatible = first.clone();
+        incompatible
+            .reading
+            .metrics
+            .get_mut("media_errors")
+            .unwrap()
+            .unit = "sectors".into();
+        for (previous, reason) in [
+            (other, "硬盘身份"),
+            (rollback, "时间未前进"),
+            (incompatible, "单位变化"),
+            (sample(1, 10, State::Read, 8), "重置"),
+            (sample(1, 10, State::Read, 3), "无法确定期间增量"),
+        ] {
+            let history = [
+                sample(3, 30, State::Read, 3),
+                sample(2, 20, State::Timeout, 0),
+                previous,
+            ];
+            let trend = Trend::new(&history, "media_errors").unwrap();
+            let last = trend.step(None, 0);
+            assert_eq!(trend.latest_issue, None);
+            assert_eq!(last.level, Level::Warning);
+            assert!(last.tooltip.contains(reason) && !last.connect);
+            assert!(!last.tooltip.contains("历史存量"));
         }
     }
 

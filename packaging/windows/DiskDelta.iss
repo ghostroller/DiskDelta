@@ -28,3 +28,18 @@ Source: "INSTALL.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\DiskDelta"; Filename: "{app}\diskdelta-gui.exe"; WorkingDir: "{app}"
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if CurStep = ssPostInstall then begin
+    if (not Exec(ExpandConstant('{app}\diskdelta.exe'), 'security --initialize',
+                 ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code)) or (Code <> 0) then begin
+      Log('DiskDelta security check failed. No existing permissions were relaxed.');
+      SuppressibleMsgBox('系统目录或采集器未通过权限检查。请在“计划与诊断”中查看原因。已有配置和权限保持原样。',
+                         mbError, MB_OK, IDOK);
+    end;
+  end;
+end;

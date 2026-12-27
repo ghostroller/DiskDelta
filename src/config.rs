@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod frequency;
+pub use frequency::Frequency;
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -92,6 +95,10 @@ pub(crate) fn tool_hint() -> &'static str {
 }
 
 pub fn default_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(path) = crate::protection::machine_dir() {
+        return path;
+    }
     match env::consts::OS {
         "windows" => {
             PathBuf::from(env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
@@ -105,16 +112,23 @@ pub fn default_dir() -> PathBuf {
 impl Config {
     pub fn read(dir: &Path) -> Result<Self> {
         let file = dir.join("config.toml");
-        let cfg: Self = match fs::read_to_string(&file) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("配置错误 {}", file.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e.into()),
-        };
+        match fs::read_to_string(&file) {
+            Ok(s) => Self::parse(&s, &file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => {
+                Err(e).with_context(|| format!("无法读取配置 {}，请检查读取权限", file.display()))
+            }
+        }
+    }
+
+    fn parse(source: &str, file: &Path) -> Result<Self> {
+        let cfg: Self =
+            toml::from_str(source).with_context(|| format!("配置错误 {}", file.display()))?;
+        Frequency::from(&cfg)
+            .validate()
+            .context("config.toml 中的检查间隔超出范围")?;
         ensure!(
             (1..=300).contains(&cfg.timeout_seconds)
-                && (1..=10080).contains(&cfg.normal_minutes)
-                && (1..=cfg.normal_minutes).contains(&cfg.watch_minutes)
-                && (1..=10080).contains(&cfg.retry_minutes)
                 && (1..=100).contains(&cfg.stable_checks)
                 && (1..=8760).contains(&cfg.remind_hours),
             "config.toml 中的时间或次数超出范围"
@@ -133,13 +147,22 @@ pub fn doctor(cfg: &Config, dir: &Path) -> Result<()> {
     })
 }
 
-/// Explicit, live dependency check for the desktop. Include completed checks
-/// in the error too, so a missing smartctl does not hide other missing tools.
-pub fn diagnostics(cfg: &Config, dir: &Path) -> Result<Vec<String>> {
+#[derive(Debug)]
+pub struct Diagnostics {
+    pub lines: Vec<String>,
+    pub warnings: bool,
+}
+
+/// Preserve nonfatal problems as well as results from completed checks.
+pub fn diagnostics(cfg: &Config, dir: &Path) -> Result<Diagnostics> {
     let mut lines = Vec::new();
-    inspect(cfg, dir, |line, _| lines.push(line))
-        .map_err(|error| anyhow::anyhow!("{}\n{error:#}", lines.join("\n")))?;
-    Ok(lines)
+    let mut warnings = false;
+    inspect(cfg, dir, |line, warning| {
+        warnings |= warning;
+        lines.push(line);
+    })
+    .map_err(|error| anyhow::anyhow!("{}\n{error:#}", lines.join("\n")))?;
+    Ok(Diagnostics { lines, warnings })
 }
 
 fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Result<()> {
@@ -170,6 +193,22 @@ fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Resu
         format!("SQLite {}  数据目录 {}", rusqlite::version(), dir.display()),
         false,
     );
+    #[cfg(windows)]
+    {
+        let audit = crate::protection::audit(dir, &std::env::current_exe()?, cfg);
+        match audit {
+            Ok(()) => emit(
+                "系统计划权限检查通过，程序、数据和采集器均受保护".into(),
+                false,
+            ),
+            Err(error) => {
+                emit(format!("系统计划权限检查未通过。{error:#}"), true);
+                if crate::schedule::is_windows_admin()? || crate::protection::is_machine_dir(dir) {
+                    anyhow::bail!("为避免运行未受保护的程序，已跳过采集器检查");
+                }
+            }
+        }
+    }
     let mut tools: Vec<PathBuf> = optional.iter().map(PathBuf::from).collect();
     if cfg!(windows) {
         tools.push(
@@ -178,17 +217,18 @@ fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Resu
         );
     }
     for path in tools {
+        let found = path.is_file();
         emit(
             format!(
                 "{}  {}",
-                if path.is_file() {
+                if found {
                     "存在"
                 } else {
                     "缺少，相关功能受限"
                 },
                 path.display()
             ),
-            false,
+            !found,
         );
     }
     let version =
@@ -210,7 +250,7 @@ fn inspect(cfg: &Config, dir: &Path, mut emit: impl FnMut(String, bool)) -> Resu
             "smartctl 扫描发现 {} 个设备路径，可用 devices 查看系统识别的磁盘和 SMART 读取结果",
             scan.devices.len()
         ),
-        false,
+        scan.devices.is_empty(),
     );
     Ok(())
 }
@@ -293,12 +333,27 @@ esac
     let desktop = diagnostics(&cfg, dir.path())?;
     let mut cli = Vec::new();
     inspect(&cfg, dir.path(), |line, warning| {
-        assert_eq!(warning, line.contains("partial scan"));
+        assert_eq!(
+            warning,
+            line.contains("partial scan") || line.starts_with("缺少")
+        );
         cli.push(line);
     })?;
-    assert_eq!(desktop, cli);
-    assert!(desktop.iter().any(|line| line.contains("partial scan")));
-    assert!(desktop.last().unwrap().contains("扫描发现 1 个设备路径"));
+    assert!(desktop.warnings);
+    assert_eq!(desktop.lines, cli);
+    assert!(
+        desktop
+            .lines
+            .iter()
+            .any(|line| line.contains("partial scan"))
+    );
+    assert!(
+        desktop
+            .lines
+            .last()
+            .unwrap()
+            .contains("扫描发现 1 个设备路径")
+    );
     Ok(())
 }
 

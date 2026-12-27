@@ -1,14 +1,19 @@
-//! NSH is a thin adapter around the application session. A signal invalidates
-//! the visible tree on a command or worker update, never on an idle timer.
+//! The NSH adapter publishes changes to independent page regions. Only
+//! navigation, overview updates and layout changes rebuild the page shell.
 mod evidence;
+mod feedback;
+mod loading;
 mod overview;
 mod picker;
 mod plot;
+mod refresh;
+pub(crate) mod reminders;
 mod settings;
 mod style;
 
 use diskdelta::app::{
-    Command, Content, Dialog as AppDialog, Level, Screen, Session, Source, Tab, Task as Operation,
+    Command, Content, Dialog as AppDialog, Level, Loading, Notice, Screen, Session, Settings,
+    Source, Summary, Tab, Task as Operation, Update, records::Records,
 };
 use nsh_core::{
     desktop::WindowAttributes,
@@ -21,7 +26,7 @@ use nsh_platform_linux as platform;
 use nsh_platform_macos as platform;
 #[cfg(windows)]
 use nsh_platform_windows as platform;
-use std::{process::ExitCode, time::Duration};
+use std::{path::PathBuf, process::ExitCode, rc::Rc, time::Duration};
 use style::*;
 
 // Rust-only root props preserve the OS path, including non-Unicode directory
@@ -98,13 +103,92 @@ struct Ui {
     owner: Owner,
     session: Stored<Session>,
     version: Signal<u64>,
+    first_frame: Stored<Option<Screen>>,
+    route: Signal<(Tab, PathBuf)>,
+    loading: Signal<Option<Loading>>,
+    busy: Signal<bool>,
+    records: Signal<Option<Rc<Records>>>,
+    settings: Signal<Option<Rc<Settings>>>,
+    summary: Signal<Option<Summary>>,
+    empty: Signal<Option<(&'static str, String, Level)>>,
+    can_switch: Signal<bool>,
+    feedback: Signal<Option<Notice>>,
+    dialog: Signal<Option<AppDialog>>,
     picker_error: Signal<Option<String>>,
+    plot_width: Signal<f32>,
+    displayed: Signal<Option<i64>>,
+    detail: Signal<Option<diskdelta::app::overview::DetailNotice>>,
+    refresh_pulse: Signal<Option<Tab>>,
 }
 
 impl Ui {
     fn send(self, cmd: Command) {
+        let local = matches!(
+            cmd,
+            Command::ShowDisk(Tab::Overview, Some(_)) | Command::Refresh
+        );
         self.session.with(|app| app.dispatch(cmd));
-        self.version.update(|v| *v += 1);
+        self.sync(!local);
+    }
+
+    // Publish the model and its loading state together. A worker completing
+    // on an existing records/settings page never remounts that page.
+    fn sync(self, full: bool) {
+        batch(|| {
+            self.session.with(|s| {
+                self.busy.set(s.pending());
+                self.loading.set(s.loading());
+                self.displayed.set(s.displayed_disk());
+                self.detail.set(s.detail_notice());
+                if !full {
+                    return;
+                }
+                let mut screen = s.screen();
+                self.route.set((screen.tab, screen.dir.clone()));
+                self.summary.set(screen.summary.take());
+                self.can_switch.set(screen.can_switch);
+                self.dialog.set(screen.dialog.take());
+                self.feedback.set(screen.feedback.take());
+                let (records, settings, empty) =
+                    match std::mem::replace(&mut screen.content, Content::Loading) {
+                        Content::Records(model) => (Some(Rc::from(model)), None, None),
+                        Content::Settings(model) => (None, Some(Rc::new(model)), None),
+                        Content::Empty {
+                            heading,
+                            message,
+                            level,
+                        } => (None, None, Some((heading, message, level))),
+                        content => {
+                            screen.content = content;
+                            (None, None, None)
+                        }
+                    };
+                self.records.set(records);
+                self.settings.set(settings);
+                self.empty.set(empty);
+                if screen.tab == Tab::Overview {
+                    // Hand the already formatted plot to the next render once.
+                    self.first_frame.with(|slot| *slot = Some(screen));
+                    self.version.update(|v| *v += 1);
+                } else {
+                    self.first_frame.with(|slot| *slot = None);
+                }
+            })
+        });
+    }
+
+    fn refresh(self, tab: Tab) {
+        // A local read can finish in one frame. Let the icon make a visible
+        // half-turn without holding back either the result or the page.
+        self.refresh_pulse.set(Some(tab));
+        self.owner.run(|| {
+            set_timeout(Duration::from_millis(500), move || {
+                if self.refresh_pulse.get_untracked() == Some(tab) {
+                    self.refresh_pulse.set(None);
+                }
+            });
+        });
+        self.send(Command::Refresh);
     }
 
     fn pick_directory(self) {
@@ -133,25 +217,36 @@ impl Ui {
 pub(crate) fn mount(session: Session) -> impl IntoElement {
     let ui = Ui {
         owner: Owner::current(),
+        detail: signal(session.detail_notice()),
+        displayed: signal(session.displayed_disk()),
+        route: signal((session.tab(), session.source().dir.clone())),
+        loading: signal(None),
+        busy: signal(false),
+        records: signal(None),
+        settings: signal(None),
+        summary: signal(None),
+        empty: signal(None),
+        can_switch: signal(true),
+        feedback: signal(None),
+        dialog: signal(None),
+        refresh_pulse: signal(None),
         session: stored(session),
+        first_frame: stored(None),
         version: signal(0),
         picker_error: signal(None),
+        plot_width: signal(0.),
     };
     // A single short-lived task drains the workers. It belongs to the window,
     // so a refresh of its contents cannot strand a pending command.
-    let busy = signal(true);
+    ui.sync(true);
     effect(move || {
-        ui.version.get();
-        busy.set(ui.session.with(|s| s.pending()));
-    });
-    effect(move || {
-        if busy.get() {
+        if ui.busy.get() {
             spawn(async move {
                 loop {
                     timer(Duration::from_millis(35)).await;
-                    let (changed, pending) = ui.session.with(|s| (s.poll(), s.pending()));
-                    if changed {
-                        ui.version.update(|v| *v += 1);
+                    let (update, pending) = ui.session.with(|s| (s.poll_update(), s.pending()));
+                    if update != Update::None || !pending {
+                        ui.sync(update == Update::Page);
                     }
                     if !pending {
                         break;
@@ -168,9 +263,27 @@ pub(crate) fn mount(session: Session) -> impl IntoElement {
         .on_layout(move |b: &Bounds<Points>| compact.set(b.size.width.0 < 990.))
         .child(dynamic(move || {
             ui.version.get();
-            let screen = ui.session.with(|session| session.screen());
+            ui.route.get();
+            let screen = ui
+                .first_frame
+                .with(Option::take)
+                .unwrap_or_else(|| ui.session.with(|s| s.screen()));
             layout(ui, screen, compact.get())
         }))
+        .child(dynamic(move || {
+            let note = ui.feedback.get()?;
+            ui.dialog.with(Option::is_none).then(|| {
+                feedback::overlay(note, compact.get(), move || {
+                    ui.session.with(|app| app.dispatch(Command::Dismiss));
+                    ui.feedback.set(None);
+                })
+            })
+        }))
+        // A resize can rebuild the layout, but not the active input fields.
+        .child(when(
+            move || ui.dialog.with(Option::is_some),
+            move || dialog(ui),
+        ))
 }
 
 fn layout(ui: Ui, screen: Screen, compact: bool) -> View {
@@ -246,7 +359,7 @@ fn layout(ui: Ui, screen: Screen, compact: bool) -> View {
                 )
                 .child(
                     regular("切换目录")
-                        .disabled(!screen.can_switch)
+                        .disabled(move || !ui.can_switch.get())
                         .on_press(move || ui.pick_directory()),
                 ),
         );
@@ -257,7 +370,11 @@ fn layout(ui: Ui, screen: Screen, compact: bool) -> View {
         .px(px(gap))
         .child(title(name).text_size(px(25.)).font_weight(FontWeight::BOLD))
         .child(spacer())
-        .child(ui.action("刷新", Command::Refresh, true))
+        .child(dynamic(move || {
+            let busy = matches!(ui.loading.get(), Some(Loading::Page | Loading::Refresh))
+                || ui.refresh_pulse.get() == Some(tab);
+            refresh::refresh(ui, tab, busy)
+        }))
         .when(tab == Tab::Overview && !screen.offline, |v| {
             v.child(ui.primary("立即检查", Command::Run(Operation::Check), screen.can_check))
         });
@@ -267,89 +384,58 @@ fn layout(ui: Ui, screen: Screen, compact: bool) -> View {
         .gap(px(16.))
         .flex_none()
         .child(ui.picker_error.get().map(danger));
-    if let Some(note) = screen.feedback {
-        let level = note.level;
-        page = page.child(
-            card()
-                .test_id("action-feedback")
-                .border_color(if level == Level::Neutral {
-                    LINE
-                } else {
-                    tone(level)
-                })
-                .when(level >= Level::Warning, |v| v.bg(tint(level)))
-                .child(
-                    row()
-                        .child(title(note.title).text_color(tone(level)).flex_1())
-                        .when(!note.running, |v| {
-                            v.child(ui.action("收起", Command::Dismiss, true))
-                        }),
-                )
-                .when(!note.lines.is_empty(), |v| {
-                    v.child(scroll().max_h(px(182.)).child(col().gap(px(6.)).children(
-                        note.lines.into_iter().enumerate().map(|(i, s)| {
-                            body(s)
-                                .selectable(true)
-                                .when(i == 0 && note.highlight_first, |t| t.text_color(DANGER))
-                        }),
-                    )))
-                }),
-        );
-    }
     if let Some(live) = screen.preview {
         page = page.child(overview::preview(ui, live, screen.can_check));
     }
-    if let Some(summary) = screen.summary {
-        page = page.child(
-            line()
-                .when(tab == Tab::Overview && !screen.offline, |v| {
-                    v.child(title("已保存的检查"))
-                })
-                .child(tag(summary.outcome, summary.level).test_id("collection-state"))
-                .child(muted(summary.run).tabular_nums())
-                .when(summary.gap, |v| v.child(tag("日志有缺口", Level::Warning)))
-                .child(spacer())
-                .child(muted(summary.queue).when(summary.pending, |t| t.text_color(WARN))),
-        );
-    }
-    page = match screen.content {
-        Content::Loading => page.child(muted("正在读取本机记录…")),
-        Content::Empty {
-            heading,
-            message,
-            level,
-        } => page.child(
-            card()
-                .p(px(26.))
-                .when(level == Level::Error, |v| {
-                    v.bg(DANGER_BG).border_color(DANGER)
-                })
-                .child(title(heading).when(level == Level::Error, |t| t.text_color(DANGER)))
-                .child(body(message).selectable(true))
-                .child(muted(screen.dir.display().to_string()).selectable(true)),
-        ),
-        Content::Overview(data) => page.child(overview::saved(ui, *data, compact)),
-        Content::Records(data) => page.child(evidence::records(ui, *data)),
-        Content::Settings(data) => {
-            page.child(settings::settings(ui, data, screen.offline, screen.dir))
-        }
+    let offline = screen.offline;
+    let dir = screen.dir.clone();
+    let summary = move |s: Summary| {
+        line()
+            .min_h(px(24.))
+            .when(tab == Tab::Overview && !offline, |v| {
+                v.child(title("已保存的检查"))
+            })
+            .child(tag(s.outcome, s.level).test_id("collection-state"))
+            .child(muted(s.run).tabular_nums())
+            .when(s.gap, |v| v.child(tag("日志有缺口", Level::Warning)))
+            .child(spacer())
+            .child(muted(s.queue).when(s.pending, |t| t.text_color(WARN)))
     };
-    view()
-        .flex_row()
-        .flex_1()
-        .child(side)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .child(header)
-                .child(scroll().key(format!("{tab:?}")).flex_1().child(page)),
-        )
-        .child(screen.dialog.map(|d| dialog(ui, d)))
+    let empty = move |heading: &'static str, message: String, level: Level| {
+        card()
+            .p(px(26.))
+            .when(level == Level::Error, |v| v.bg(DANGER_BG))
+            .child(title(heading).when(level == Level::Error, |t| t.text_color(DANGER)))
+            .child(body(message).selectable(true))
+            .child(muted(dir.display().to_string()).selectable(true))
+    };
+    page = page.child(dynamic(move || ui.summary.get().map(summary)));
+    page = match tab {
+        Tab::Overview => match screen.content {
+            Content::Overview(data) => page.child(overview::saved(ui, *data, compact)),
+            _ => match ui.empty.get() {
+                Some((heading, message, level)) => page.child(empty(heading, message, level)),
+                None => page.child(loading::placeholder(120.)),
+            },
+        },
+        Tab::Settings => page.child(settings::settings(ui, offline, screen.dir)),
+        Tab::History | Tab::Events => page.child(dynamic(move || match ui.empty.get() {
+            Some((heading, message, level)) => empty(heading, message, level),
+            None => evidence::records(ui, tab),
+        })),
+    };
+    view().flex_row().flex_1().child(side).child(
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .child(header)
+            .child(scroll().key(format!("{tab:?}")).flex_1().child(page)),
+    )
 }
 
-fn dialog(ui: Ui, dialog: AppDialog) -> impl IntoElement {
-    let panel = match dialog {
+fn dialog_panel(ui: Ui, dialog: AppDialog) -> View {
+    match dialog {
+        AppDialog::Frequency(form) => settings::editor(ui, form),
         AppDialog::Confirm {
             title: label,
             lines,
@@ -378,12 +464,29 @@ fn dialog(ui: Ui, dialog: AppDialog) -> impl IntoElement {
                         ui.primary("确认执行", Command::Confirm, true)
                     }),
             ),
+        AppDialog::Reading => card()
+            .test_id("raw-loading")
+            .w_full()
+            .flex_1()
+            .child(
+                row()
+                    .child(title("原始输出"))
+                    .child(spacer())
+                    .child(ui.action("关闭", Command::Cancel, true)),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .bg(BACK)
+                    .child(loading::loading_mask("raw-progress", "正在读取原始输出…")),
+            ),
         AppDialog::Raw {
             range,
             text,
             previous,
             next,
         } => card()
+            .test_id("raw-result")
             .w_full()
             .flex_1()
             .child(
@@ -403,17 +506,23 @@ fn dialog(ui: Ui, dialog: AppDialog) -> impl IntoElement {
                         .p(px(14.)),
                 ),
             ),
-    };
+    }
+}
+
+fn dialog(ui: Ui) -> impl IntoElement {
     nsh_base::dialog()
         .animation(ModalAnimation::Fade)
         .on_close(move || ui.send(Command::Cancel))
         .child(
             view()
+                .test_id("dialog-host")
                 .flex_1()
                 .bg(rgba(0x182b3a77))
                 .items_center()
                 .justify_center()
                 .p(px(42.))
-                .child(panel),
+                .child(dynamic(move || {
+                    ui.dialog.get().map(|d| dialog_panel(ui, d))
+                })),
         )
 }

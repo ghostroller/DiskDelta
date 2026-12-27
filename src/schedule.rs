@@ -1,4 +1,7 @@
-use crate::process;
+use crate::{
+    config::{Config, Frequency},
+    process,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs,
@@ -8,7 +11,7 @@ use std::{
 
 #[derive(clap::Subcommand, Clone, Copy)]
 pub enum Action {
-    /// 注册系统级开机检查和半小时定时任务（需要管理员权限）
+    /// 按检查频率注册或更新系统级开机和定时任务（需要管理员权限）
     Install,
     /// 查询系统调度器中的任务
     Status,
@@ -26,7 +29,29 @@ pub fn manage(action: Action, dir: &Path) -> Result<()> {
 /// Called in the CLI process, including when the desktop requests an action.
 /// Captures scheduler output so machine-readable replies never mix with text.
 pub fn report(action: Action, dir: &Path) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    if matches!(action, Action::Status) {
+        return windows_desktop_status(dir, None).map(|(lines, _)| lines);
+    }
     execute(action, dir, false)
+}
+
+// The default also renders the original scheduler files byte-for-byte.
+// Status and removal inspect the installed job even if config.toml is broken.
+fn installation_interval(action: Action, dir: &Path) -> Result<i64> {
+    if matches!(action, Action::Install) {
+        let interval = Frequency::from(&Config::read(dir)?).wake_minutes();
+        ensure!(INTERVALS.contains(&interval), "无法生成系统唤起间隔");
+        Ok(interval)
+    } else {
+        Ok(30)
+    }
+}
+
+const INTERVALS: [i64; 8] = [30, 15, 10, 6, 5, 3, 2, 1];
+
+fn interval_label(interval: Option<i64>) -> String {
+    interval.map_or_else(String::new, |n| format!("    每 {n} 分钟唤起"))
 }
 
 /// A status query alone cannot establish a successful change. All three
@@ -46,15 +71,12 @@ pub fn windows_desktop_status(
     let (lines, uniform) = Scheduler {
         exe: path_text(&exe)?,
         dir: path_text(&dir)?,
+        interval: 30,
         verify: false,
         run: &|cmd| process::run(cmd, 30),
     }
-    .windows_report(Action::Status)
+    .windows_report(Action::Status, !is_windows_admin().unwrap_or(false))
     .context("无法核实系统计划，请检查调度器及管理员权限")?;
-    if change.is_none() && uniform == Some(Target::Absent) && !is_windows_admin().unwrap_or(false) {
-        // Get-ScheduledTask may omit SYSTEM jobs for a limited caller.
-        return Ok((vec!["当前权限下未发现任务，无法确认是否已安装。请在管理员 PowerShell 中运行配套 CLI 的 schedule status 核实。".into()], false));
-    }
     Ok((
         lines,
         uniform.is_some() && expected.is_none_or(|e| uniform == Some(e)),
@@ -125,9 +147,16 @@ fn execute(action: Action, dir: &Path, verify: bool) -> Result<Vec<String>> {
     #[cfg(windows)]
     check_windows_permission(action, is_windows_admin)?;
     let dir = std::path::absolute(dir)?;
+    #[cfg(windows)]
+    if matches!(action, Action::Install) {
+        crate::protection::prepare(&dir)
+            .and_then(|_| crate::protection::protected_config(&dir))
+            .context("系统计划权限核查失败，未修改任务。请安装到受保护目录，并请管理员核对数据目录和采集器")?;
+    }
     let scheduler = Scheduler {
         exe: path_text(&exe)?,
         dir: path_text(&dir)?,
+        interval: installation_interval(action, &dir)?,
         verify,
         run: &|cmd| process::run(cmd, 30),
     };
@@ -148,7 +177,11 @@ fn execute(action: Action, dir: &Path, verify: bool) -> Result<Vec<String>> {
         lines.clear();
     }
     match action {
-        Action::Install => lines.push(format!("已安装系统计划，数据目录 {}", dir.display())),
+        Action::Install => lines.push(format!(
+            "已安装系统计划，每 {} 分钟唤起，数据目录 {}",
+            scheduler.interval,
+            dir.display()
+        )),
         Action::Uninstall => lines.push("已移除 DiskDelta 计划，保留历史".into()),
         Action::Status if verify => {
             lines = vec![
@@ -221,6 +254,7 @@ struct JobFile {
     path: PathBuf,
     old: Option<String>,
     new: String,
+    old_interval: Option<i64>,
 }
 
 impl JobFile {
@@ -229,7 +263,27 @@ impl JobFile {
             old: managed(&path)?,
             path,
             new,
+            old_interval: None,
         })
+    }
+
+    // Only a complete managed template, including the command and data path
+    // where applicable, may match a previously installed interval.
+    fn timer(path: PathBuf, interval: i64, render: impl Fn(i64) -> String) -> Result<Self> {
+        let mut file = Self::new(path, render(interval))?;
+        if let Some(old) = &file.old {
+            file.old_interval = INTERVALS.into_iter().find(|&n| render(n) == *old);
+        }
+        Ok(file)
+    }
+
+    fn recognized(&self, current: &str, post: bool) -> bool {
+        current == self.new
+            || (!post && self.old_interval.is_some() && self.old.as_deref() == Some(current))
+    }
+
+    fn known_target(&self) -> bool {
+        self.matches() || self.old_interval.is_some()
     }
     fn matches(&self) -> bool {
         self.old.as_ref() == Some(&self.new)
@@ -333,8 +387,112 @@ impl Target {
 struct Scheduler<'a> {
     exe: &'a str,
     dir: &'a str,
+    interval: i64,
     verify: bool,
     run: &'a dyn Fn(&mut Command) -> Result<process::Output>,
+}
+
+struct WindowsTask {
+    target: Target,
+    interval: Option<i64>,
+    issue: Option<&'static str>,
+    line: String,
+}
+
+impl WindowsTask {
+    // The first line is a bounded, fixed-field reply. The remaining lines
+    // (on a change only) are the previous task's XML for rollback.
+    fn read(name: &str, text: &str, limited: bool, details: bool) -> Result<Self> {
+        if text == "Not installed" {
+            // Get-ScheduledTask may silently omit SYSTEM jobs on a limited token.
+            let (target, label) = if limited {
+                (
+                    Target::Unknown,
+                    "当前权限下未发现任务，无法核实。请用管理员 PowerShell 查询",
+                )
+            } else {
+                (Target::Absent, "未安装")
+            };
+            return Ok(Self {
+                target,
+                interval: None,
+                issue: None,
+                line: format!("{name}    {label}"),
+            });
+        }
+        let mut fields = text.split('\t');
+        let state = fields.next().unwrap_or_default();
+        ensure!(!state.is_empty(), "无法读取任务 {name}");
+        let target = match fields.next() {
+            Some("match") => Target::Matching,
+            Some("mismatch") => Target::Different,
+            _ => Target::Unknown,
+        };
+        let health = fields.next();
+        let interval = fields
+            .next()
+            .and_then(|n| n.parse::<i64>().ok())
+            .filter(|n| *n > 0);
+        let timer = name == "DiskDelta-Timer";
+        let mut issue = match health {
+            Some("account") => Some("运行账户不是 SYSTEM"),
+            Some("disabled") => Some("任务或触发器未启用"),
+            Some("logon-only") => Some("旧版计划仅在登录时补发，请重新安装计划以启用解锁补发"),
+            Some("trigger") => Some("触发器异常"),
+            Some("ok") if !matches!(state, "Ready" | "Running" | "Queued") => Some("任务状态异常"),
+            Some("ok") if timer && !interval.is_some_and(|n| INTERVALS.contains(&n)) => {
+                Some("定时触发间隔异常")
+            }
+            Some("ok") => None,
+            _ => Some("无法核实运行账户或触发器"),
+        };
+        let mut line = format!(
+            "{name} {state}    {}{}",
+            target.label(),
+            interval_label(interval)
+        );
+        if let Some(message) = issue {
+            line.push_str(&format!("    {message}"));
+        } else if name == "DiskDelta-Logon" {
+            line.push_str("    登录或解锁后补发");
+        }
+        if details {
+            let last = fields.next().filter(|&s| s != "-");
+            let result = fields.next().and_then(|n| n.parse::<i64>().ok());
+            let next = fields.next().filter(|&s| s != "-");
+            match (last, result) {
+                (_, Some(0x41303)) => line.push_str("    尚未运行"),
+                (_, Some(0x41301)) => line.push_str("    正在运行"),
+                (Some(time), Some(0)) => line.push_str(&format!("    上次 {time} 成功")),
+                (time, Some(code)) if code != 0 => {
+                    line.push_str(&format!(
+                        "    上次 {} 结果 0x{:08X}",
+                        time.unwrap_or("时间未知"),
+                        code as u32
+                    ));
+                    issue.get_or_insert("上次运行异常");
+                }
+                _ => {
+                    line.push_str("    无法核实上次运行结果");
+                    issue.get_or_insert("无法核实上次运行结果");
+                }
+            }
+            if timer {
+                if let Some(time) = next {
+                    line.push_str(&format!("    下次 {time}"));
+                } else {
+                    line.push_str("    无法核实下次定时时间");
+                    issue.get_or_insert("无法核实下次定时时间");
+                }
+            }
+        }
+        Ok(Self {
+            target,
+            interval,
+            issue,
+            line,
+        })
+    }
 }
 
 impl Scheduler<'_> {
@@ -384,17 +542,25 @@ impl Scheduler<'_> {
             active: bool,
         }
         let mut jobs = Vec::new();
-        for (kind, when) in [
-            ("boot", "OnBootSec=2min"),
-            ("timer", "OnCalendar=*-*-* *:00,30:00\nPersistent=true"),
-        ] {
+        for kind in ["boot", "timer"] {
             let unit = format!("diskdelta-{kind}.timer");
-            let timer = JobFile::new(
-                root.join(&unit),
+            let render = |when: &str| {
                 format!(
                     "# Managed by DiskDelta\n[Timer]\n{when}\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n"
-                ),
-            )?;
+                )
+            };
+            let timer = if kind == "boot" {
+                JobFile::new(root.join(&unit), render("OnBootSec=2min"))?
+            } else {
+                JobFile::timer(root.join(&unit), self.interval, |n| {
+                    let minutes = (0..60)
+                        .step_by(n as usize)
+                        .map(|m| format!("{m:02}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    render(&format!("OnCalendar=*-*-* *:{minutes}:00\nPersistent=true"))
+                })?
+            };
             let service = JobFile::new(
                 root.join(format!("diskdelta-{kind}.service")),
                 format!(
@@ -430,7 +596,7 @@ impl Scheduler<'_> {
                 );
             }
         }
-        let inspect = |job: &Pair| -> Result<(Target, String)> {
+        let inspect = |job: &Pair, post: bool| -> Result<(Target, String)> {
             let state = ctl(&[
                 "show",
                 &job.unit,
@@ -466,7 +632,7 @@ impl Scheduler<'_> {
                         || !unchanged(&service_state, &job.service.path)
                     {
                         Target::Unknown
-                    } else if timer != job.timer.new || service != job.service.new {
+                    } else if !job.timer.recognized(&timer, post) || service != job.service.new {
                         Target::Different
                     } else {
                         Target::Matching
@@ -478,9 +644,19 @@ impl Scheduler<'_> {
         };
         for job in &mut jobs {
             let service = job.service.old.is_some();
-            let (target, state) = inspect(job)?;
+            let (target, state) = inspect(job, false)?;
             ensure!(!self.verify || target == Target::Matching, MISMATCH);
-            lines.push(format!("{}    {}", job.unit, target.label()));
+            let interval = if target == Target::Matching {
+                job.timer.old_interval
+            } else {
+                None
+            };
+            lines.push(format!(
+                "{}    {}{}",
+                job.unit,
+                target.label(),
+                interval_label(interval)
+            ));
             if target == Target::Absent {
                 continue;
             }
@@ -515,6 +691,9 @@ impl Scheduler<'_> {
             |job| {
                 if !install && job.timer.old.is_some() {
                     ctl(&["disable", "--now", &job.unit])?;
+                } else if install && job.active && !job.timer.matches() {
+                    // enable --now alone does not restart an active timer.
+                    ctl(&["stop", &job.unit])?;
                 }
                 job.service.apply(install)?;
                 job.timer.apply(install)?;
@@ -522,7 +701,7 @@ impl Scheduler<'_> {
                 if install {
                     ctl(&["enable", "--now", &job.unit])?;
                 }
-                let (target, state) = inspect(job)?;
+                let (target, state) = inspect(job, true)?;
                 target.confirm(&job.unit, install)?;
                 ensure!(
                     !install
@@ -535,10 +714,14 @@ impl Scheduler<'_> {
             },
             |job| {
                 // Stop a newly enabled timer while its unit still exists.
-                let stop = if job.timer.old.is_none()
+                let stop = if !job.timer.matches()
                     && managed(&job.timer.path)?.as_ref() == Some(&job.timer.new)
                 {
-                    ctl(&["disable", "--now", &job.unit]).map(|_| ())
+                    if job.timer.old.is_none() {
+                        ctl(&["disable", "--now", &job.unit]).map(|_| ())
+                    } else {
+                        ctl(&["stop", &job.unit]).map(|_| ())
+                    }
                 } else {
                     Ok(())
                 };
@@ -564,7 +747,7 @@ impl Scheduler<'_> {
                 .replace('<', "&lt;")
                 .replace('>', "&gt;")
         };
-        let inspect = |target: &str, file: &JobFile| -> Result<(Target, bool)> {
+        let inspect = |target: &str, file: &JobFile, post: bool| -> Result<(Target, bool)> {
             let info = ctl(&["print", target])?;
             let current = managed(&file.path)?;
             if info.is_empty() {
@@ -586,7 +769,9 @@ impl Scheduler<'_> {
                 Some(a)
                     if a[0] == self.exe
                         && a[2] == self.dir
-                        && current.as_ref() == Some(&file.new) =>
+                        && current
+                            .as_deref()
+                            .is_some_and(|data| file.recognized(data, post)) =>
                 {
                     Target::Matching
                 }
@@ -599,22 +784,9 @@ impl Scheduler<'_> {
         for kind in ["boot", "timer"] {
             let label = format!("local.diskdelta.{kind}");
             let target = format!("system/{label}");
-            let (prefix, when) = if kind == "boot" {
-                // The script is fixed. Neither path is interpreted by the shell.
-                (
-                    r#"<string>/bin/sh</string><string>-c</string><string>/bin/sleep 120; exec "$@"</string><string>sh</string>"#,
-                    "<key>RunAtLoad</key><true/>",
-                )
-            } else {
-                (
-                    "",
-                    "<key>StartCalendarInterval</key><array>
-<dict><key>Minute</key><integer>0</integer></dict>
-<dict><key>Minute</key><integer>30</integer></dict></array>",
-                )
-            };
-            let data = format!(
-                r#"<!-- Managed by DiskDelta -->
+            let render = |prefix: &str, when: &str| {
+                format!(
+                    r#"<!-- Managed by DiskDelta -->
 <plist version="1.0"><dict>
 <key>Label</key><string>{label}</string>
 <key>ProgramArguments</key><array>{prefix}
@@ -623,14 +795,36 @@ impl Scheduler<'_> {
 </array>{when}
 </dict></plist>
 "#,
-                xml(self.exe),
-                xml(self.dir)
-            );
-            let file = JobFile::new(root.join(format!("{label}.plist")), data)?;
-            let (status, loaded) = inspect(&target, &file)?;
+                    xml(self.exe),
+                    xml(self.dir)
+                )
+            };
+            let path = root.join(format!("{label}.plist"));
+            let file = if kind == "boot" {
+                // The script is fixed. Neither path is interpreted by the shell.
+                JobFile::new(
+                    path,
+                    render(
+                        r#"<string>/bin/sh</string><string>-c</string><string>/bin/sleep 120; exec "$@"</string><string>sh</string>"#,
+                        "<key>RunAtLoad</key><true/>",
+                    ),
+                )?
+            } else {
+                JobFile::timer(path, self.interval, |n| {
+                    let entries = (0..60)
+                        .step_by(n as usize)
+                        .map(|m| format!("\n<dict><key>Minute</key><integer>{m}</integer></dict>"))
+                        .collect::<String>();
+                    render(
+                        "",
+                        &format!("<key>StartCalendarInterval</key><array>{entries}</array>"),
+                    )
+                })?
+            };
+            let (status, loaded) = inspect(&target, &file, false)?;
             if self.verify {
                 ensure!(
-                    file.matches() && (!loaded || status == Target::Matching),
+                    file.known_target() && (!loaded || status == Target::Matching),
                     MISMATCH
                 );
             }
@@ -642,15 +836,16 @@ impl Scheduler<'_> {
                 // The on-disk plist cannot restore a different live command.
                 ensure!(
                     !matches!(action, Action::Install)
-                        || !file.matches()
+                        || !file.known_target()
                         || status == Target::Matching,
                     "{label} 已加载的目标与配置不匹配，请核对原计划并卸载后重新安装"
                 );
             }
             lines.push(format!(
-                "{label} 配置={} 已加载={loaded}    {}",
+                "{label} 配置={} 已加载={loaded}    {}{}",
                 file.old.is_some(),
-                status.label()
+                status.label(),
+                interval_label(file.old_interval)
             ));
             match action {
                 Action::Install if !file.matches() || !loaded => {}
@@ -670,7 +865,7 @@ impl Scheduler<'_> {
                 if install {
                     ctl(&["bootstrap", "system", path_text(&file.path)?])?;
                 }
-                inspect(target, file)?.0.confirm(target, install)
+                inspect(target, file, true)?.0.confirm(target, install)
             },
             |(target, file, loaded)| {
                 let state = ctl(&["print", target]);
@@ -694,29 +889,104 @@ impl Scheduler<'_> {
     }
 
     fn windows(&self, action: Action) -> Result<Vec<String>> {
-        self.windows_report(action).map(|(lines, _)| lines)
+        self.windows_report(action, false).map(|(lines, _)| lines)
     }
 
-    fn windows_report(&self, action: Action) -> Result<(Vec<String>, Option<Target>)> {
-        const INSPECT: &str = r#"
+    const INSPECT: &str = r#"
 if ($task) {
     $target = if (@($task.Actions).Count -ne 1 -or !$task.Actions[0].Execute) { 'unknown' }
               elseif ($matchesTarget) { 'match' } else { 'mismatch' }
-    "$($task.State)`t$target"
+    $valid = $false
+    $legacy = $false
+    $interval = 0
+    $triggers = @($task.Triggers)
+    $trigger = $triggers[0]
+    if ($name -eq 'DiskDelta-Logon') {
+        # CIM does not guarantee trigger order. Require exactly one of each,
+        # for any user, and distinguish the previous logon-only registration.
+        $logon = @($triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and !$_.UserId })
+        $unlock = @($triggers | Where-Object {
+            $_.CimClass.CimClassName -eq 'MSFT_TaskSessionStateChangeTrigger' -and
+            $_.StateChange -eq 8 -and !$_.UserId
+        })
+        $legacy = $triggers.Count -eq 1 -and $logon.Count -eq 1
+        $valid = $triggers.Count -eq 2 -and $logon.Count -eq 1 -and $unlock.Count -eq 1 -and
+            [string]$task.Settings.MultipleInstances -in 'Queue','1' -and
+            !($triggers | Where-Object { $_.Delay -ne 'PT3S' -or $_.Repetition.Interval -or $_.StartBoundary })
+    } elseif ($trigger -and $triggers.Count -eq 1) {
+        $kind = $trigger.CimClass.CimClassName
+        try {
+            switch ($name) {
+                'DiskDelta-Boot' {
+                    $valid = $kind -eq 'MSFT_TaskBootTrigger' -and
+                        [Xml.XmlConvert]::ToTimeSpan($trigger.Delay).TotalMinutes -eq 2
+                }
+                'DiskDelta-Timer' {
+                    $minutes = [Xml.XmlConvert]::ToTimeSpan($trigger.Repetition.Interval).TotalMinutes
+                    if ($minutes -gt 0 -and $minutes -eq [Math]::Truncate($minutes)) {
+                        $interval = [int]$minutes
+                    }
+                    # CIM may return local midnight as a UTC timestamp on the preceding day.
+                    $start = [Xml.XmlConvert]::ToDateTime($trigger.StartBoundary, [Xml.XmlDateTimeSerializationMode]::Local)
+                    $valid = $kind -eq 'MSFT_TaskTimeTrigger' -and $interval -gt 0 -and
+                        !$trigger.Repetition.Duration -and $start.TimeOfDay.Ticks -eq 0
+                }
+            }
+        } catch { $valid = $false }
+    }
+    $health = if ($task.Principal.UserId -notin @('SYSTEM','NT AUTHORITY\SYSTEM','S-1-5-18')) { 'account' }
+              elseif (!$task.Settings.Enabled -or ($triggers | Where-Object { !$_.Enabled })) { 'disabled' }
+              elseif ($triggers | Where-Object { $_.EndBoundary }) { 'trigger' }
+              elseif ($legacy) { 'logon-only' }
+              elseif (!$valid) { 'trigger' }
+              else { 'ok' }
+    $last = $result = $next = '-'
+    if ($env:DD_REPORT -eq '1') {
+        try {
+            $info = Get-ScheduledTaskInfo -TaskName $name -TaskPath '\' -ErrorAction Stop
+            if ($info.LastRunTime -and $info.LastRunTime.Year -ge 2000) {
+                $last = $info.LastRunTime.ToString('yyyy-MM-dd HH:mm:ss')
+            }
+            if ($null -ne $info.LastTaskResult) { $result = [long]$info.LastTaskResult }
+            if ($info.NextRunTime -and $info.NextRunTime.Year -ge 2000) {
+                $next = $info.NextRunTime.ToString('yyyy-MM-dd HH:mm:ss')
+            }
+        } catch { }
+    }
+    "$($task.State)`t$target`t$health`t$interval`t$last`t$result`t$next"
     if ($env:DD_SAVE -eq '1') { Export-ScheduledTask -TaskName $name -TaskPath '\' }
 } else { 'Not installed' }
 "#;
+    fn windows_report(
+        &self,
+        action: Action,
+        limited: bool,
+    ) -> Result<(Vec<String>, Option<Target>)> {
         const REMOVE: &str = "if ($task) { $task | Unregister-ScheduledTask -Confirm:$false }";
         const RESTORE: &str = r#"Register-ScheduledTask -TaskName $name -TaskPath '\' -Xml $env:DD_XML -Force | Out-Null"#;
         const INSTALL: &str = r#"
+$instances = 'IgnoreNew'
 switch ($name) {
     'DiskDelta-Boot'  { $trigger = New-ScheduledTaskTrigger -AtStartup
                         $trigger.Delay = 'PT2M' }
-    'DiskDelta-Timer' { $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 30) }
-    'DiskDelta-Logon' { $trigger = New-ScheduledTaskTrigger -AtLogOn }
+    'DiskDelta-Timer' { $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes ([int]$env:DD_INTERVAL)) }
+    'DiskDelta-Logon' {
+        # Give Windows a moment to switch desktops. Queue a second unlock
+        # even if the preceding attempt has not yet returned.
+        $instances = 'Queue'
+        $logon = New-ScheduledTaskTrigger -AtLogOn
+        $logon.Delay = 'PT3S'
+        $class = Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskSessionStateChangeTrigger
+        $unlock = New-CimInstance -CimClass $class -ClientOnly -Property @{
+            StateChange = [uint32]8 # TASK_SESSION_UNLOCK
+            Enabled = $true
+            Delay = 'PT3S'
+        }
+        $trigger = @($logon, $unlock)
+    }
 }
 $action = New-ScheduledTaskAction -Execute $env:DD_EXE -Argument $env:DD_ARGS
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances $instances
 Register-ScheduledTask -TaskName $name -TaskPath '\' -Description $owner -Action $action -Trigger $trigger -Settings $settings -User SYSTEM -RunLevel Highest -Force | Out-Null
 "#;
         let shell =
@@ -766,6 +1036,8 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
                     .env("DD_NAME", name)
                     .env("DD_EXE", self.exe)
                     .env("DD_ARGS", args)
+                    .env("DD_INTERVAL", self.interval.to_string())
+                    .env("DD_REPORT", if inspect_only { "1" } else { "0" })
                     .env("DD_XML", xml)
                     .env("DD_SAVE", if inspect_only || post { "0" } else { "1" })
                     .env("DD_UNDO", if undo { "1" } else { "0" })
@@ -796,7 +1068,7 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
             })
         };
         let inspect = |name: &str, args: &str, post: bool| -> Result<_> {
-            let out = call(name, args, INSPECT, "", false, post).with_context(|| {
+            let out = call(name, args, Self::INSPECT, "", false, post).with_context(|| {
                 if self.verify && !post {
                     MISMATCH.to_owned()
                 } else {
@@ -804,15 +1076,8 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
                 }
             })?;
             let (first, xml) = out.trim().split_once('\n').unwrap_or((out.trim(), ""));
-            let (state, target) = match first.trim().split_once('\t') {
-                Some((state, "match")) => (state, Target::Matching),
-                Some((state, "mismatch")) => (state, Target::Different),
-                Some((state, _)) => (state, Target::Unknown),
-                None if first.trim() == "Not installed" => ("Not installed", Target::Absent),
-                None => (first.trim(), Target::Unknown),
-            };
-            ensure!(!state.is_empty(), "无法读取任务 {name}");
-            Ok((target, state.to_owned(), xml.to_owned()))
+            let task = WindowsTask::read(name, first.trim(), limited, inspect_only)?;
+            Ok((task, xml.to_owned()))
         };
         let mut lines = Vec::new();
         let mut jobs = Vec::new();
@@ -824,12 +1089,13 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
             ("DiskDelta-Logon", "flush"),
         ] {
             let args = format!(r#"--data-dir "{dir}" {tail}"#);
-            let (target, state, xml) = inspect(name, &args, false)?;
-            all_matching &= target == Target::Matching;
+            let (task, xml) = inspect(name, &args, false)?;
+            let target = task.target;
+            all_matching &= target == Target::Matching && task.issue.is_none();
             all_absent &= target == Target::Absent;
             let exists = target != Target::Absent;
             ensure!(!self.verify || target == Target::Matching, MISMATCH);
-            lines.push(format!("{name} {state}    {}", target.label()));
+            lines.push(task.line);
             if inspect_only || (!exists && matches!(action, Action::Uninstall)) {
                 continue;
             }
@@ -852,9 +1118,20 @@ if ($env:DD_UNDO -eq '1' -and $task) {{
             &jobs,
             |(name, args, _)| {
                 call(name, args, body, "", false, false).context(*name)?;
-                inspect(name, args, true)?
-                    .0
-                    .confirm(name, matches!(action, Action::Install))
+                let (task, _) = inspect(name, args, true)?;
+                let install = matches!(action, Action::Install);
+                task.target.confirm(name, install)?;
+                if install {
+                    if let Some(message) = task.issue {
+                        bail!("{name} 变更后复核失败，{message}");
+                    }
+                    ensure!(
+                        *name != "DiskDelta-Timer" || task.interval == Some(self.interval),
+                        "{name} 变更后复核失败，定时间隔应为 {} 分钟",
+                        self.interval
+                    );
+                }
+                Ok(())
             },
             |(name, args, xml)| {
                 let undo = if xml.is_empty() { REMOVE } else { RESTORE };
@@ -882,10 +1159,99 @@ mod tests {
         collections::HashMap,
     };
 
+    #[cfg(windows)]
+    fn inspect_windows_triggers(cases: &str) -> Result<Vec<String>> {
+        // Exercise the actual inspection logic without calling Task Scheduler.
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n$matchesTarget = $true\n{cases}{}\n}}",
+            Scheduler::INSPECT
+        );
+        let shell = PathBuf::from(env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let out = process::run(
+            Command::new(shell)
+                .args(["-NonInteractive", "-NoProfile", "-Command", &script])
+                .env("DD_REPORT", "0")
+                .env("DD_SAVE", "0"),
+            20,
+        )?;
+        assert_eq!(out.exit, 0, "{}", out.stderr);
+        Ok(out
+            .stdout
+            .lines()
+            .map(|s| s.split('\t').nth(2).unwrap_or_default().to_owned())
+            .collect())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_timer_checks_local_midnight_in_both_cim_formats() -> Result<()> {
+        let results = inspect_windows_triggers(
+            r#"
+$name = 'DiskDelta-Timer'
+$trigger = @{Enabled=$true; CimClass=@{CimClassName='MSFT_TaskTimeTrigger'}; Repetition=@{Interval='PT5M'}}
+$task = @{Triggers=@($trigger); Settings=@{Enabled=$true}; Actions=@(@{Execute='sample.exe'}); Principal=@{UserId='SYSTEM'}; State='Ready'}
+$day = (Get-Date).Date
+foreach ($start in $day.ToString('s'), $day.ToUniversalTime().ToString('o'), $day.AddMinutes(2).ToUniversalTime().ToString('o')) {
+    $trigger.StartBoundary = $start
+"#,
+        )?;
+        assert_eq!(results, ["ok", "ok", "trigger"]);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_logon_requires_both_all_user_triggers_in_either_order() -> Result<()> {
+        let results = inspect_windows_triggers(
+            r#"
+$name = 'DiskDelta-Logon'
+foreach ($case in 'normal','reversed','old','lock','user','off','expired','duplicate','extra','queue','delay') {
+    $login = @{Enabled=$true; Delay='PT3S'; CimClass=@{CimClassName='MSFT_TaskLogonTrigger'}}
+    $resume = @{Enabled=$true; Delay='PT3S'; StateChange=8; CimClass=@{CimClassName='MSFT_TaskSessionStateChangeTrigger'}}
+    $task = @{Triggers=@($login,$resume); Settings=@{Enabled=$true;MultipleInstances='Queue'}; Actions=@(@{Execute='sample.exe'}); Principal=@{UserId='SYSTEM'}; State='Ready'}
+    switch ($case) {
+        'reversed' { $task.Triggers=@($resume,$login); $task.Settings.MultipleInstances=1 }
+        'old' { $task.Triggers=@($login); $login.Delay=$null; $task.Settings.MultipleInstances='IgnoreNew' }
+        'lock' { $resume.StateChange=7 }
+        'user' { $resume.UserId='someone' }
+        'off' { $resume.Enabled=$false }
+        'expired' { $resume.EndBoundary='2026-01-01T00:00:00' }
+        'duplicate' { $task.Triggers=@($login,$login) }
+        'extra' { $task.Triggers+=@($resume) }
+        'queue' { $task.Settings.MultipleInstances='IgnoreNew' }
+        'delay' { $resume.Delay='PT2H' }
+    }
+"#,
+        )?;
+        assert_eq!(
+            results,
+            [
+                "ok",
+                "ok",
+                "logon-only",
+                "trigger",
+                "trigger",
+                "disabled",
+                "trigger",
+                "trigger",
+                "trigger",
+                "trigger",
+                "trigger",
+            ]
+        );
+        Ok(())
+    }
+
     #[test]
     fn windows_status_requires_every_task_to_reach_the_requested_state() -> Result<()> {
         for (baseline, timer, installed, removed) in [
-            ("Ready\tmatch", "Ready\tmatch", true, false),
+            (
+                "Ready\tmatch\tok\t0\t-\t267011\t-",
+                "Ready\tmatch\tok\t30\t-\t267011\t2026-12-26 18:30:00",
+                true,
+                false,
+            ),
             ("Ready\tmatch", "Not installed", false, false),
             ("Not installed", "Not installed", false, true),
             ("Not installed", "Ready\tmatch", false, false),
@@ -895,6 +1261,7 @@ mod tests {
             let scheduler = Scheduler {
                 exe: r"C:\DiskDelta\diskdelta.exe",
                 dir: r"C:\Data",
+                interval: 30,
                 verify: false,
                 run: &|cmd| {
                     let is_timer = cmd
@@ -906,7 +1273,7 @@ mod tests {
                     })
                 },
             };
-            let (lines, uniform) = scheduler.windows_report(Action::Status)?;
+            let (lines, uniform) = scheduler.windows_report(Action::Status, false)?;
             assert_eq!(lines.len(), 3);
             assert_eq!(uniform == Some(Target::Matching), installed);
             assert_eq!(uniform == Some(Target::Absent), removed);
@@ -929,12 +1296,71 @@ mod tests {
     }
 
     #[test]
+    fn status_and_removal_ignore_invalid_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(installation_interval(Action::Install, dir.path())?, 30);
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "normal_minutes=45\nwatch_minutes=10")?;
+        assert_eq!(installation_interval(Action::Install, dir.path())?, 5);
+        fs::write(&path, "watch_minutes=0")?;
+        assert!(installation_interval(Action::Install, dir.path()).is_err());
+        for action in [Action::Status, Action::Uninstall] {
+            installation_interval(action, dir.path())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_status_distinguishes_restricted_views_trigger_faults_and_run_results() -> Result<()>
+    {
+        let timer = "DiskDelta-Timer";
+        let read = |s| WindowsTask::read(timer, s, true, true);
+        let hidden = read("Not installed")?;
+        assert!(hidden.target == Target::Unknown && !hidden.line.contains("未安装"));
+        let healthy = read("Ready\tmatch\tok\t5\t2026-12-26 18:25:00\t0\t2026-12-26 18:30:00")?;
+        assert!(healthy.issue.is_none());
+        for text in ["每 5 分钟", "18:25:00 成功", "下次 2026-12-26 18:30:00"] {
+            assert!(healthy.line.contains(text));
+        }
+        for (value, hint) in [
+            ("Ready\tmatch\taccount\t15", "SYSTEM"),
+            ("Ready\tmatch\tdisabled\t5", "未启用"),
+            ("Ready\tmatch\ttrigger\t15", "触发器异常"),
+            ("Ready\tmatch\tok\t7", "间隔异常"),
+            ("Ready\tmatch\tok\t15\t-\t267011\t-", "无法核实下次"),
+            ("Ready\tmatch\tok\t15\t-\t-\t-", "无法核实上次"),
+            (
+                "Ready\tmatch\tok\t15\t2026-12-26 18:15:00\t1\t2026-12-26 18:30:00",
+                "0x00000001",
+            ),
+        ] {
+            let task = read(value)?;
+            assert!(
+                task.issue.is_some() && task.line.contains(hint),
+                "{}",
+                task.line
+            );
+        }
+        let boot = WindowsTask::read(
+            "DiskDelta-Boot",
+            "Ready\tmatch\tok\t0\t-\t267011\t-",
+            true,
+            true,
+        )?;
+        assert!(
+            boot.issue.is_none() && boot.line.contains("尚未运行") && !boot.line.contains("下次")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn windows_registration_denial_keeps_job_and_rollback_diagnostics() {
         for rollback_fails in [false, true] {
             let undo = Cell::new(false);
             let scheduler = Scheduler {
                 exe: r"C:\DiskDelta\diskdelta.exe",
                 dir: r"C:\Data",
+                interval: 30,
                 verify: false,
                 run: &|cmd| {
                     let mut out = process::Output::default();
@@ -978,6 +1404,7 @@ mod tests {
         let scheduler = Scheduler {
             exe: "/usr/local/bin/diskdelta",
             dir: "/data",
+            interval: 30,
             verify: false,
             run: &|_| {
                 Ok(process::Output {
@@ -1017,6 +1444,7 @@ mod tests {
             let history = root.join("diskdelta.sqlite");
             fs::write(&history, b"retained")?;
             let tasks = RefCell::new(HashMap::<String, String>::new());
+            let registered_interval = Cell::new(30);
             let run = |cmd: &mut Command| {
                 let mut out = process::Output::default();
                 let mut tasks = tasks.borrow_mut();
@@ -1029,7 +1457,7 @@ mod tests {
                             ["enable", "--now", timer] | ["enable", timer] | ["start", timer] => {
                                 tasks.insert(timer.to_string(), String::new());
                             }
-                            ["disable", "--now", timer] => {
+                            ["disable", "--now", timer] | ["stop", timer] => {
                                 tasks.remove(*timer);
                             }
                             ["show", unit, ..] => {
@@ -1146,13 +1574,38 @@ mod tests {
                             }
                         }
                         if script.contains("-Xml $env:DD_XML") {
-                            assert_eq!(get("DD_XML"), "<Task/>");
+                            if name == "DiskDelta-Timer" {
+                                let previous = get("DD_XML")
+                                    .strip_prefix("<Task>")
+                                    .unwrap()
+                                    .strip_suffix("</Task>")
+                                    .unwrap();
+                                registered_interval.set(previous.parse().unwrap());
+                            } else {
+                                assert_eq!(get("DD_XML"), "<Task/>");
+                            }
                             tasks.insert(name.into(), "/Disk & Delta".into());
                         } else if script.contains("Register-ScheduledTask") {
                             assert!(
                                 script.contains("-StartWhenAvailable") && script.contains("-Force")
                             );
-                            assert!(script.contains("PT2M") && script.contains("-Minutes 30"));
+                            assert!(
+                                script.contains("PT2M")
+                                    && script.contains("-Minutes ([int]$env:DD_INTERVAL)")
+                            );
+                            if name == "DiskDelta-Timer" {
+                                registered_interval.set(get("DD_INTERVAL").parse().unwrap());
+                            } else if name == "DiskDelta-Logon" {
+                                for part in [
+                                    "New-ScheduledTaskTrigger -AtLogOn",
+                                    "MSFT_TaskSessionStateChangeTrigger",
+                                    "StateChange = [uint32]8",
+                                    "$trigger = @($logon, $unlock)",
+                                    "$instances = 'Queue'",
+                                ] {
+                                    assert!(script.contains(part), "missing {part}");
+                                }
+                            }
                             assert_eq!(
                                 get("DD_ARGS").ends_with("flush"),
                                 name == "DiskDelta-Logon"
@@ -1164,14 +1617,18 @@ mod tests {
                             assert!(script.contains("$task.State"));
                             if tasks.contains_key(name) {
                                 assert!(script.contains("elseif ($matchesTarget)"));
-                                out.stdout = if matches {
-                                    "Ready\tmatch\r\n"
-                                } else {
-                                    "Ready\tmismatch\r\n"
-                                }
-                                .into();
+                                let timer = name == "DiskDelta-Timer";
+                                let period = if timer { registered_interval.get() } else { 0 };
+                                let target = if matches { "match" } else { "mismatch" };
+                                out.stdout = format!(
+                                    "Ready\t{target}\tok\t{period}\t-\t267011\t2026-12-26 18:30:00\r\n"
+                                );
                                 if get("DD_SAVE") == "1" {
-                                    out.stdout.push_str("<Task/>\r\n");
+                                    if timer {
+                                        out.stdout.push_str(&format!("<Task>{period}</Task>\r\n"));
+                                    } else {
+                                        out.stdout.push_str("<Task/>\r\n");
+                                    }
                                 }
                             } else {
                                 out.stdout = "Not installed\r\n".into();
@@ -1189,6 +1646,7 @@ mod tests {
                 } else {
                     "/data <&> %u $HOME"
                 },
+                interval: 30,
                 verify: false,
                 run: &run,
             };
@@ -1226,6 +1684,131 @@ mod tests {
                     && !args.last().unwrap().contains("$task.State")
             }
         }
+    }
+
+    #[test]
+    fn custom_intervals_update_and_uninstall_independently_of_current_config() -> Result<()> {
+        simulate(|os, root, scheduler, tasks| {
+            let exec = |s: &Scheduler, action| execute_fake(os, root, s, action);
+            let verified = Scheduler {
+                verify: true,
+                ..scheduler
+            };
+            exec(&scheduler, Action::Install)?;
+            let old = exec(&verified, Action::Status)?.join("\n");
+            assert!(old.contains("每 30 分钟唤起"), "{os} {old}");
+            let changed = Scheduler {
+                interval: 5,
+                ..scheduler
+            };
+            exec(&changed, Action::Install)?;
+            let status = exec(&verified, Action::Status)?.join("\n");
+            assert!(
+                status.contains("每 5 分钟唤起") && status.contains("目标匹配"),
+                "{os} {status}"
+            );
+            match os {
+                "linux" => assert!(
+                    fs::read_to_string(root.join("diskdelta-timer.timer"))?
+                        .contains("*:00,05,10,15,20,25,30,35,40,45,50,55:00")
+                ),
+                "macos" => assert_eq!(
+                    fs::read_to_string(root.join("local.diskdelta.timer.plist"))?
+                        .matches("<key>Minute</key>")
+                        .count(),
+                    12
+                ),
+                _ => {}
+            }
+            exec(&verified, Action::Uninstall)?;
+            assert!(tasks.borrow().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn windows_logon_only_can_upgrade_or_uninstall_but_fails_post_install_checks() -> Result<()> {
+        simulate(|os, _, scheduler, tasks| {
+            if os != "windows" {
+                return Ok(());
+            }
+            scheduler.windows(Action::Install)?;
+            let old_registration = tasks.borrow().clone();
+            let legacy_trigger = Cell::new(true);
+            let apply_upgrade = Cell::new(false);
+            let old_logon = |cmd: &mut Command| {
+                let mut out = (scheduler.run)(cmd)?;
+                if cmd
+                    .get_envs()
+                    .any(|(k, v)| k == "DD_NAME" && v == Some("DiskDelta-Logon".as_ref()))
+                {
+                    let script = cmd.get_args().last().unwrap().to_str().unwrap();
+                    if apply_upgrade.get() && script.contains("Register-ScheduledTask") {
+                        legacy_trigger.set(false);
+                    }
+                    if legacy_trigger.get() {
+                        out.stdout = out.stdout.replace("\tmatch\tok\t", "\tmatch\tlogon-only\t");
+                    }
+                }
+                Ok(out)
+            };
+            let legacy = Scheduler {
+                run: &old_logon,
+                ..scheduler
+            };
+            let (lines, status) = legacy.windows_report(Action::Status, false)?;
+            assert!(status.is_none());
+            assert!(lines[2].contains("重新安装计划") && lines[2].contains("解锁"));
+            let error = legacy.windows(Action::Install).unwrap_err().to_string();
+            assert!(error.contains("DiskDelta-Logon") && error.contains("已恢复"));
+            assert_eq!(*tasks.borrow(), old_registration);
+
+            apply_upgrade.set(true);
+            legacy.windows(Action::Install)?;
+            let (lines, status) = legacy.windows_report(Action::Status, false)?;
+            assert!(status == Some(Target::Matching));
+            assert!(lines[2].contains("登录或解锁后补发"));
+
+            legacy_trigger.set(true);
+            let verified = Scheduler {
+                verify: true,
+                ..legacy
+            };
+            verified.windows(Action::Status)?;
+            verified.windows(Action::Uninstall)?;
+            assert!(tasks.borrow().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn windows_rolls_back_if_new_interval_was_not_applied() -> Result<()> {
+        simulate(|os, root, scheduler, _| {
+            if os != "windows" {
+                return Ok(());
+            }
+            execute_fake(os, root, &scheduler, Action::Install)?;
+            let unchanged = |cmd: &mut Command| {
+                if changes_periodic_job(os, cmd)
+                    && cmd
+                        .get_envs()
+                        .any(|(k, v)| k == "DD_UNDO" && v == Some("0".as_ref()))
+                {
+                    return Ok(process::Output::default());
+                }
+                (scheduler.run)(cmd)
+            };
+            let changed = Scheduler {
+                interval: 5,
+                run: &unchanged,
+                ..scheduler
+            };
+            let error = execute_fake(os, root, &changed, Action::Install).unwrap_err();
+            assert!(error.to_string().contains("定时间隔") && error.to_string().contains("已恢复"));
+            let status = execute_fake(os, root, &scheduler, Action::Status)?.join("\n");
+            assert!(status.contains("每 30 分钟唤起"));
+            Ok(())
+        })
     }
 
     #[test]
@@ -1456,6 +2039,7 @@ mod tests {
         let s = Scheduler {
             exe: "/cli",
             dir: "/store",
+            interval: 30,
             verify: false,
             run: &|cmd| {
                 assert_eq!(cmd.get_args().next().unwrap(), "show");
@@ -1476,6 +2060,7 @@ mod tests {
         let s = Scheduler {
             exe: "/cli",
             dir: "/store",
+            interval: 30,
             verify: false,
             run: &|cmd| {
                 assert_eq!(cmd.get_args().next().unwrap(), "print");
@@ -1520,6 +2105,7 @@ mod tests {
         let scheduler = Scheduler {
             exe: "/bin/diskdelta",
             dir: "/data",
+            interval: 30,
             verify: false,
             run: &|_| panic!("unexpected command"),
         };
@@ -1536,6 +2122,7 @@ mod tests {
         let scheduler = Scheduler {
             exe: "/bin/diskdelta",
             dir: "/data",
+            interval: 30,
             verify: false,
             run: &|cmd| {
                 assert_eq!(cmd.get_args().next().unwrap(), "list-unit-files");
@@ -1557,6 +2144,7 @@ mod tests {
         let scheduler = Scheduler {
             exe: "/usr/local/bin/diskdelta",
             dir: "/data",
+            interval: 30,
             verify: false,
             run: &|cmd| {
                 // Only a read-only launchd lookup is expected in the preflight.
@@ -1606,6 +2194,7 @@ mod tests {
         Scheduler {
             exe: path_text(&exe)?,
             dir: "/data $HOME %u",
+            interval: 30,
             verify: false,
             run: &|cmd| {
                 let mut output = process::Output::default();

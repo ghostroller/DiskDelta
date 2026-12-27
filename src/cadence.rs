@@ -60,6 +60,69 @@ pub(crate) fn effective_due(due: i64, retry_at: Option<i64>) -> i64 {
     retry_at.unwrap_or(due)
 }
 
+/// Extra wake-ups for custom frequencies must not turn into a full device
+/// enumeration, a new log run and a notification retry every minute. Keep the
+/// usual local half-hour discovery and log sweep, even after a missed wake-up.
+pub fn timer_needs_work<T: chrono::TimeZone>(
+    db: &Connection,
+    now: chrono::DateTime<T>,
+) -> Result<bool> {
+    use chrono::Timelike;
+    let boundary = now.timestamp() - i64::from(now.minute() % 30) * 60 - i64::from(now.second());
+    let now = now.timestamp();
+    let last = db
+        .query_row(
+            "SELECT at,problem<>'' FROM runs ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    let Some((at, incomplete)) = last else {
+        return Ok(true);
+    };
+    if at < boundary || at > now + 150 {
+        return Ok(true);
+    }
+    // An incomplete scan can leave an overdue slot untouched. Retry such
+    // stale paths at the next regular sweep, without blocking other disks.
+    Ok(db.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM slots s LEFT JOIN disks d ON d.id=s.last_disk
+            WHERE s.present AND coalesce(s.retry_at,d.due,0) <= ?1
+              AND (NOT ?2 OR coalesce(s.retry_at,d.due,0) > ?3)
+        )",
+        params![now, incomplete, at],
+        |r| r.get(0),
+    )?)
+}
+
+#[test]
+fn short_wakeups_only_scan_due_disks_or_crossed_half_hours() -> Result<()> {
+    let db = crate::db::open(std::path::Path::new(":memory:"))?;
+    let needed =
+        |second| timer_needs_work(&db, chrono::DateTime::from_timestamp(second, 0).unwrap());
+    assert!(needed(1)?);
+    db.execute_batch(
+        "INSERT INTO runs(at,trigger,scan,problem) VALUES(100,'manual','','');
+        INSERT INTO disks(identity,due) VALUES('{}',420);
+        INSERT INTO slots(path,kind,present,last_disk) VALUES('/test','',1,1);",
+    )?;
+    assert!(!needed(360)?);
+    assert!(needed(420)?);
+    db.execute("UPDATE slots SET retry_at=1200", [])?;
+    assert!(!needed(420)?);
+    assert!(needed(1200)?);
+    db.execute("UPDATE runs SET problem='missed', at=1200", [])?;
+    assert!(!needed(1260)?);
+    assert!(needed(600)?); // clock rollback
+    db.execute("UPDATE slots SET last_disk=NULL,retry_at=1320", [])?;
+    assert!(needed(1320)?);
+    db.execute("UPDATE slots SET present=0", [])?;
+    assert!(!needed(1320)?);
+    assert!(needed(1860)?); // the 00:30 wake-up was missed
+    Ok(())
+}
+
 #[derive(Copy, Clone, Default)]
 pub struct BootRequest {
     pub requested_at: Option<i64>,

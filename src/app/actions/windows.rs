@@ -1,8 +1,8 @@
-//! A confirmed schedule change can request UAC for the paired CLI only. The window
+//! Confirmed writes can request UAC for the paired CLI only. The window
 //! never asks for credentials, restarts itself or executes a shell command.
 use crate::control::{
     Outcome, Reply,
-    windows::{ScheduleChange, channel::Channel},
+    windows::{DataWrite, ScheduleChange, channel::Channel},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -57,6 +57,13 @@ fn parameters(dir: &Path, change: ScheduleChange, id: u128) -> Result<String> {
 }
 
 pub(super) fn change_schedule(cli: &Path, dir: &Path, change: ScheduleChange) -> Result<Reply> {
+    validate_cli(cli)?;
+    let channel = Channel::create()?;
+    let args = parameters(dir, change, channel.id)?;
+    finish(channel, launch(cli, &args))
+}
+
+fn validate_cli(cli: &Path) -> Result<()> {
     ensure!(
         cli.is_absolute() && cli.file_name() == Some(OsStr::new("diskdelta.exe")) && cli.is_file(),
         "未找到 {}。请将同版本 CLI 和 GUI 放在同一目录。",
@@ -66,9 +73,31 @@ pub(super) fn change_schedule(cli: &Path, dir: &Path, change: ScheduleChange) ->
         !cli.as_os_str().to_string_lossy().contains('%'),
         "Windows 任务程序路径不能包含百分号"
     );
+    crate::protection::program(cli)
+}
+
+pub(super) fn write_data(cli: &Path, dir: &Path, op: DataWrite) -> Result<Reply> {
+    ensure!(
+        crate::protection::is_machine_dir(dir),
+        "仅可授权默认系统数据目录"
+    );
+    validate_cli(cli)?;
+    if dir.try_exists()? {
+        crate::protection::storage(dir)?;
+    }
     let channel = Channel::create()?;
-    let args = parameters(dir, change, channel.id)?;
-    finish(channel, launch(cli, &args))
+    // The CLI resolves ProgramData independently, without a path from the caller.
+    let args = format!(
+        "desktop {} {} --data-reply {}",
+        env!("CARGO_PKG_VERSION"),
+        op.arguments(),
+        channel.id
+    );
+    let reply = finish(channel, launch(cli, &args))?;
+    if op == DataWrite::Check && matches!(reply.outcome, Outcome::Done | Outcome::Partial) {
+        ensure!(reply.run.is_some(), "未返回本次检查的运行编号");
+    }
+    Ok(reply)
 }
 
 fn finish(channel: Channel, launched: io::Result<()>) -> Result<Reply> {
@@ -76,7 +105,7 @@ fn finish(channel: Channel, launched: io::Result<()>) -> Result<Reply> {
         Ok(()) => channel.receive(),
         Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => Ok(Reply::new(
             Outcome::Skipped,
-            vec!["已取消 Windows 管理员授权，未更改计划。".into()],
+            vec!["已取消 Windows 管理员授权，未更改计划或写入数据。".into()],
         )),
         Err(e) => Err(e).context("无法启动或等待管理员 CLI，请检查程序路径和 Windows 授权策略"),
     }
@@ -109,7 +138,7 @@ fn launch(cli: &Path, args: &str) -> io::Result<()> {
         let result = if ShellExecuteExW(&mut info) == 0 {
             Err(io::Error::last_os_error())
         } else if info.hProcess.is_null() {
-            Err(io::Error::other("无法核实计划变更进程，请查询计划状态"))
+            Err(io::Error::other("无法核实授权进程，请刷新后核对结果"))
         } else {
             // SEE_MASK_NOCLOSEPROCESS transfers ownership to us.
             Ok(OwnedHandle::from_raw_handle(info.hProcess))
@@ -130,7 +159,7 @@ fn launch(cli: &Path, args: &str) -> io::Result<()> {
     }
     if exit != 0 {
         return Err(io::Error::other(format!(
-            "管理员 CLI 异常退出（{exit}），请核对配套版本并查询计划状态"
+            "管理员 CLI 异常退出（{exit}），请核对配套版本并刷新"
         )));
     }
     Ok(())
