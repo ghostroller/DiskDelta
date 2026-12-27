@@ -304,9 +304,21 @@ fn diagnostic_error_keeps_completed_checks() {
     };
     let error = diagnostics(&cfg, dir.path()).unwrap_err().to_string();
     assert!(
-        error.contains("SQLite")
-            && error.contains("missing-smartctl")
-            && error.contains("无法启动")
+        error.contains("SQLite") && error.contains("数据目录"),
+        "{error}"
+    );
+    #[cfg(windows)]
+    if crate::schedule::is_windows_admin().unwrap() {
+        // Elevated diagnostics must stop before launching an untrusted collector.
+        assert!(
+            error.contains("系统计划权限检查未通过") && error.contains("已跳过采集器检查"),
+            "{error}"
+        );
+        return;
+    }
+    assert!(
+        error.contains("missing-smartctl") && error.contains("无法启动"),
+        "{error}"
     );
 }
 
